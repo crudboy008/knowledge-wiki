@@ -1,0 +1,32 @@
+# 本机代理、编辑器和环境
+/.agents/
+/.idea/
+/.vscode/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.local
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+*.tsbuildinfo
+
+# 本地演示资料和运行记录
+/samples/*
+!/samples/资料说明.md
+/data/
+/runtime/
+*.db
+*.db-*
+*.sqlite*
+*.log
+Thumbs.db
+.DS_Store
