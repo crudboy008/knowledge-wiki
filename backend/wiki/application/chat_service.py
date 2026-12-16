@@ -26,14 +26,17 @@ _HEARTBEAT_SECONDS = 15  # 空闲 SSE 的注释心跳，不增加事件序号。
 _REFERENCE_MARK = re.compile(r"\[([1-9][0-9]*)\]")
 
 
+AnswerEventKind = Literal["preview", "delta", "done", "failed", "stopped"]
+
+
 class AnswerEvent(TypedDict):
     chat_id: str  # 所属会话编号。
     turn_no: int  # 所属轮次，从一开始。
     mode: Mode  # 本次只读执行所属查询侧。
     stream_id: str  # 本次执行流编号。
     seq: int  # 流内事件序号，从一开始。
-    kind: Literal["delta", "done", "failed", "stopped"]  # 正文增量或最终业务状态。
-    delta: str | None  # 真实正文增量，保留空格和换行。
+    kind: AnswerEventKind  # 临时预览、已核验正文增量或最终业务状态。
+    delta: str | None  # 保留空格和换行，临时预览中的空值表示清除。
     result: Answer | None  # 权威终态快照，仅终态事件携带。
 
 
@@ -45,14 +48,15 @@ class _Flow:
     stream_id: str  # 本次唯一执行流编号。
     stop: asyncio.Event = field(default_factory=asyncio.Event)  # 通知执行引擎结束在途调用。
     changed: asyncio.Event = field(default_factory=asyncio.Event)  # 唤醒订阅者读取新事件。
-    deltas: list[AnswerEvent] = field(default_factory=list)  # 终态提交前保留全部增量。
+    events: list[AnswerEvent] = field(default_factory=list)  # 终态提交前保留预览与已核验正文事件，支持重连。
     final: AnswerEvent | None = None  # 当前订阅者使用的唯一终态。
     started: float | None = None  # 单调时钟的启动点，尚在排队时为空。
     progress: InquiryProgress = field(default_factory=InquiryProgress)  # 仅本流的追踪号和首读补全问题。
     interrupted: bool = False  # 当前无法确认提交状态时关闭订阅，客户端读取快照。
 
-    def event(self, seq: int, *, delta: str | None = None, result: Answer | None = None) -> AnswerEvent:
-        kind: Literal["delta", "done", "failed", "stopped"] = "delta"
+    def event(
+        self, seq: int, *, kind: AnswerEventKind = "delta", delta: str | None = None, result: Answer | None = None,
+    ) -> AnswerEvent:
         if result is not None:
             status = result["status"]
             if status not in ("done", "failed", "stopped"):
@@ -60,6 +64,12 @@ class _Flow:
             kind = status
         return {"chat_id": self.chat_id, "turn_no": self.turn_no, "mode": self.mode,
                 "stream_id": self.stream_id, "seq": seq, "kind": kind, "delta": delta, "result": result}
+
+    def append(self, kind: Literal["preview", "delta"], delta: str | None) -> None:
+        if self.stop.is_set() or self.final is not None:
+            return
+        self.events.append(self.event(len(self.events) + 1, kind=kind, delta=delta))
+        self.changed.set()
 
     def elapsed(self) -> int | None:
         return None if self.started is None else int((monotonic() - self.started) * 1000)
@@ -126,9 +136,10 @@ def _problem(error: Exception, request_id: str) -> Problem:
 
 
 def _validate_result(
-    database: ChatTransaction, request: InquiryRequest, result: InquiryResult, deltas: list[AnswerEvent],
+    database: ChatTransaction, request: InquiryRequest, result: InquiryResult, events: list[AnswerEvent],
 ) -> tuple[InquiryResult, list[Evidence]]:
-    if (not result.answer.strip() or result.answer != "".join(event["delta"] or "" for event in deltas)
+    delivered = "".join(event["delta"] or "" for event in events if event["kind"] == "delta")
+    if (not result.answer.strip() or result.answer != delivered
             or any(not step.strip() for step in result.trace)
             or (result.tokens is not None and (type(result.tokens) is not int or result.tokens < 0))):
         raise _invalid_result()
@@ -305,20 +316,24 @@ class ChatService:
 
     async def _execute(self, flow: _Flow, request: InquiryRequest) -> None:
         async def emit(text: str) -> None:
-            if not flow.stop.is_set() and flow.final is None and text:
-                flow.deltas.append(flow.event(len(flow.deltas) + 1, delta=text))
-                flow.changed.set()
+            if text:
+                flow.append("delta", text)
+
+        async def preview(text: str | None) -> None:
+            if text != "":
+                flow.append("preview", text)
 
         try:
             with self._database.transaction() as database:
                 if not database.start(flow.stream_id):
                     return
             flow.started = monotonic()
+            flow.progress.preview = preview
             result = await self._engine.answer(request, emit, flow.stop)
             if flow.stop.is_set():
                 return
             with self._database.transaction() as database:
-                validated, citations = _validate_result(database, request, result, flow.deltas)
+                validated, citations = _validate_result(database, request, result, flow.events)
                 if not database.complete(flow.chat_id, flow.turn_no, flow.mode, flow.stream_id, request.run_id,
                                          validated, citations, flow.elapsed() or 0):
                     return
@@ -331,6 +346,8 @@ class ChatService:
         except Exception as error:
             if not flow.stop.is_set():
                 self._fail(flow, request.run_id, error)
+        finally:
+            flow.progress.preview = None
 
     def _fail(self, flow: _Flow, run_id: str, error: Exception) -> None:
         problem = _problem(error, flow.progress.request_id)
@@ -358,11 +375,11 @@ class ChatService:
                 })
             except Exception:
                 _LOG.warning("问答诊断收尾失败，记录不完整 追踪号=%s", flow.progress.request_id)
-        sequence = len(flow.deltas) + 1
+        sequence = len(flow.events) + 1
         flow.final = flow.event(sequence, result=answer)
         self._terminal_sequences[flow.chat_id, flow.stream_id] = sequence
         self._active.pop(flow.stream_id, None)
-        flow.deltas = []  # 释放服务缓存，已有订阅者可先送完自己持有的原列表。
+        flow.events = []  # 释放服务缓存，已有订阅者可先送完自己持有的原列表。
         flow.changed.set()
 
     def events(self, chat_id: str, turn_no: int, stream_id: str, after: int) -> AsyncGenerator[AnswerEvent | None, None]:
@@ -377,22 +394,25 @@ class ChatService:
                     raise BuildError(409, "STATE_CHANGED", "事件游标超出目标流，请读取当前轮次。")
                 completed = _Flow(chat_id, turn_no, answer["mode"], stream_id)
                 completed.final = completed.event(terminal, result=answer)
-                return self._follow(completed, completed.deltas, after)
-            if flow is None or flow.interrupted or after > len(flow.deltas):
+                return self._follow(completed, completed.events, after)
+            if flow is None or flow.interrupted or after > len(flow.events):
                 raise BuildError(409, "STATE_CHANGED", "目标流或事件游标不可用，请读取当前轮次。")
-            return self._follow(flow, flow.deltas, after)
+            return self._follow(flow, flow.events, after)
 
     @staticmethod
-    async def _follow(flow: _Flow, deltas: list[AnswerEvent], after: int) -> AsyncGenerator[AnswerEvent | None, None]:
+    async def _follow(flow: _Flow, events: list[AnswerEvent], after: int) -> AsyncGenerator[AnswerEvent | None, None]:
         while True:
-            while after < len(deltas):
-                event = deltas[after]
+            final = flow.final
+            # 停止或失败后，较慢的订阅也直接收到终态，跳过剩余的未完成正文。
+            if final is not None and (final["kind"] in ("failed", "stopped") or after >= len(events)):
+                if final["seq"] > after:
+                    yield final
+                return
+            if after < len(events):
+                event = events[after]
                 after = event["seq"]
                 yield event
-            if flow.final is not None:
-                if flow.final["seq"] > after:
-                    yield flow.final
-                return
+                continue
             if flow.interrupted:
                 return
             flow.changed.clear()

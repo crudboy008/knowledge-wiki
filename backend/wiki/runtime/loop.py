@@ -263,10 +263,11 @@ def _fingerprint(call: ToolCall) -> tuple[str, str]:
 
 
 class InquiryStream(Protocol):
-    """缓冲同一轮的普通文本，在无工具回执后核验并交付。"""
+    """预览同一轮的普通文本，在无工具回执后核验并交付。"""
 
     def open_round(self) -> None: ...
     async def feed(self, delta: str) -> None: ...
+    async def discard_round(self) -> None: ...
     async def close_round(self, content: str | None) -> JsonObject: ...
 
 
@@ -588,6 +589,7 @@ class ToolLoop:
                             raise
                         control.checkpoint()
                         return AttemptResult(final, files.complete_inquiry(), tuple(records), calls)
+                    await inquiry_text.discard_round()
                     premature_finish = next((index for index, call in enumerate(reply.calls, 1) if call.name == "finish"), None)
                     if premature_finish is not None:
                         reason = "当前问答只接受最后一轮的正文，未授权结束工具。"

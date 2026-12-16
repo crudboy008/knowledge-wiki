@@ -439,9 +439,9 @@ export type AnswerEvent = {
   stream_id: string
   /** 流内连续序号，从一开始 */
   seq: number
-  /** 正文增量、成功、失败或已停止 */
-  kind: "delta" | "done" | "failed" | "stopped"
-  /** 仅正文增量携带非空片段，保留换行与空格 */
+  /** 临时正文、已核验正文增量、成功、失败或已停止 */
+  kind: "preview" | "delta" | "done" | "failed" | "stopped"
+  /** 正文片段保留换行与空格。临时正文的空值用于撤回本轮预览 */
   delta: string | null
   /** 仅终态返回本侧完整结果 */
   result: Answer | null

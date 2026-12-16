@@ -41,6 +41,7 @@ class InquiryProgress:
     request_id: str = field(default_factory=lambda: uuid4().hex)  # 关联本次工具诊断与终态错误。
     resolved_question: str | None = None  # 首次成功查读时已接收的补全，失败或停止也能用于对照。
     observer: InquiryObserver | None = field(default=None, repr=False, compare=False)  # 仅本次执行的诊断回调。
+    preview: Callable[[str | None], Awaitable[None]] | None = field(default=None, repr=False, compare=False)  # 临时普通正文，空值清除。
 
 
 @dataclass(frozen=True)

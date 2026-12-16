@@ -157,7 +157,7 @@ test('接口定义允许用单条同时记载双方说法的引文交付冲突',
 test('回答终态的完整快照与事件属于同一执行流', () => {
   // JSON Schema（数据结构）可约束两处字段的类型，流编号相同另作断言。
   for (const { schema, payload: event } of Object.values(samples)) {
-    if (schema === 'AnswerEvent' && event.kind !== 'delta') {
+    if (schema === 'AnswerEvent' && event.result !== null) {
       assert.equal(event.result.stream_id, event.stream_id)
     }
   }
@@ -171,6 +171,8 @@ const invalidCases = [
   ['已终止的构建缺少结束时间', 'build_cancelled', (data) => { data.finished_at = null }],
   ['构建事件使用无时区时间', 'build_published_event', (data) => { data.at = '2026-12-14T09:01:00' }],
   ['增量没有正文片段', 'answer_first_delta', (data) => { data.delta = '' }],
+  ['临时正文不能携带终态', 'answer_preview', (data) => { data.result = payload('answer_done').result }],
+  ['临时正文片段不能是空串', 'answer_preview', (data) => { data.delta = '' }],
   ['对照事件夹带知识回答结果', 'comparison_done_event', (data) => { data.result.mode = 'wiki' }],
   ['停止终态保留了临时正文', 'answer_stopped', (data) => { data.result.answer = '临时正文' }],
   ['失败终态缺少错误详情', 'answer_failed', (data) => { data.result.error = null }],

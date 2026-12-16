@@ -650,6 +650,32 @@
       "items": []
     }
   },
+  "answer_preview": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "chat-sample",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "wiki-sample",
+      "seq": 1,
+      "kind": "preview",
+      "delta": "初始公告约定每股",
+      "result": null
+    }
+  },
+  "answer_preview_reset": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "chat-sample",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "wiki-sample",
+      "seq": 2,
+      "kind": "preview",
+      "delta": null,
+      "result": null
+    }
+  },
   "answer_first_delta": {
     "schema": "AnswerEvent",
     "payload": {

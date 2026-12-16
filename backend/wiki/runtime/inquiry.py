@@ -215,7 +215,7 @@ class InquiryEngine:
         async def verify_citations(ids: tuple[str, ...]) -> tuple[Evidence, ...]:
             return await self._citations(request.run_id, ids, tools, checkpoint)
 
-        terminal = InquiryText(emit, checkpoint, verify_citations)
+        terminal = InquiryText(emit, checkpoint, verify_citations, preview=request.progress.preview)
         attempt = await self._loop.run_tools(tools, system=prompt, task=tool_content(task),
                                              stop=stop, inquiry_text=terminal,
                                              inquiry_id=request.progress.request_id,

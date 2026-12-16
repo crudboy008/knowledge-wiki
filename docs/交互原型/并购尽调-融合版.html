@@ -163,10 +163,26 @@ const demoOptions=new URLSearchParams(location.search)
 function msg(k,text){
  if(k===1&&!data().includes(8))k=5
  current.m.push({k,text,natural:true,wikiFailure:demoOptions.get('answer')==='failed',wikiClarified:demoOptions.get('answer')==='clarify'});current.draft='';page=4;drawer=null
- current.pending={i:current.m.length-1,raw:false,start:Date.now()}
+ const i=current.m.length-1
+ current.pending={i,raw:false,start:Date.now(),preview:samplePreview(current.m[i],i,false)}
  render();bottom()
 }
-// 静态预览等待模拟查证完成才交付自然正文。每个会话只允许一个正在生成的回答。
+// 静态原型用预设正文演示分段显示，不生成真实回答或引证。
+function samplePreview(m,i,raw){
+ if(raw)return rawExample(m.k).summary.replace(/\[\d+\]/g,'')
+ if(m.wikiFailure)return ''
+ if(m.wikiClarified)return '请明确所指的公告或财年。'
+ const sample=document.createElement('template')
+ sample.innerHTML=answer(m.k,i)
+ sample.content.querySelectorAll('button').forEach(el=>el.remove())
+ return sample.content.textContent.trim()
+}
+function partialPreview(job){
+ if(!job)return '模拟查证中…'
+ const fraction=Math.min(1,Math.max(0,(Date.now()-job.start-420)/1220))
+ const shown=Math.floor(job.preview.length*fraction)
+ return shown?'模拟生成中…\n'+job.preview.slice(0,shown):'模拟查证中…'
+}
 function stopPreview(){
  remember()
  const job=current.pending
@@ -181,7 +197,13 @@ function updatePreview(){
  for(const s of sessions){
   const job=s.pending
   if(!job)continue
-  if(Date.now()-job.start<1800)continue
+  if(Date.now()-job.start<1800){
+   if(s===current&&page===4){
+    const text=partialPreview(job)
+    document.querySelectorAll('[data-answer-preview]').forEach(el=>{if(el.textContent!==text)el.textContent=text})
+   }
+   continue
+  }
   if(job.raw){
    const m=s.m[job.i]
    m.rawFailed=job.attempt===1&&demoOptions.get('compare')==='failed'
@@ -287,13 +309,13 @@ function evidence(){
  if(mode===-2)content='<h2>本次检索过程</h2><p>'+esc(m.text)+'</p><small>模拟工具记录 · 仅展示读取操作</small><div class="stack">'+['读取知识索引','定位 Squarespace 公司页面',k===7?'搜索 2026 财年净利润':k===6?'核对交割价格及财年范围':k===2?'搜索 2025 财年收入':k===1?'核对财务指标口径':'查找交易条款和生效日期',refs[k].length?'整理 '+refs[k].length+' 条引用':'未发现有效依据'].map(t=>'<div class="entry">'+t+'</div>').join('')+'</div>'+back
  if(mode===-4){
   const c=rawExample(k)
-  content='<section class="mobile-knowledge"><h2>知识库回答</h2>'+wikiReply(m,i)+'</section><section class="raw-comparison"><h2>原文对照</h2><p>'+esc(m.text)+'</p>'
+   content='<section class="mobile-knowledge"><h2><span class="logo" aria-hidden="true"></span>知识库回答</h2>'+wikiReply(m,i)+'</section><section class="raw-comparison"><h2>原文对照</h2><p>'+esc(m.text)+'</p>'
   if(m.compared){
    const paragraph=esc(c.summary).replace(/\[([1-9]\d*)\]/g,(mark,index)=>c.cite[index-1]===undefined?mark:btn(mark,'openDoc('+c.cite[index-1]+')','chip'))
    content+='<span class="tag">'+(m.natural?citationState(c.cite.length>0):c.state)+'</span><div class="note">'+paragraph+'</div><h2>本侧引用</h2>'+(c.cite.map((id,n)=>btn('['+(n+1)+'] '+files[id][1],'openDoc('+id+')','line')).join('')||'无可引用依据')+'<h2>仅检索</h2>'+(listDocs(recordedReads(c).filter(id=>data().includes(id)&&!c.cite.includes(id)))||'无')
   }else if(m.rawStopped||m.rawFailed){
    content+=(m.rawStopped?'<p>已停止生成。</p>':'<p class="note" role="alert">模拟定位 · 原文检索第 2 次调用未返回有效游标。</p>')+comparisonButton(m.rawStopped?'重新对照':'重试对照','compareTurn('+i+')',Boolean(current.pending))
-  }else content+='<p>模拟查证中…</p>'+btn('停止对照','stopPreview()','chip')
+   }else content+='<p data-answer-preview style="white-space:pre-wrap">'+esc(partialPreview(current.pending))+'</p>'+btn('停止对照','stopPreview()','chip')
   content+='</section>'
  }
  if(mode===-3)content='<h2>资料摘要 · 可进入英文原件</h2>'+(refs[k].map(id=>'<div class="note">'+files[id][3]+'</div>'+btn(files[id][1]+' ↗','panel('+i+','+id+')','link')).join('')||'未找到对应披露。')
@@ -378,7 +400,7 @@ function compareTurn(i){
   // 每次手动发起独立计次，静态预览不生成真实服务端流编号。
   const attempt=(current.m[i].rawAttempt||0)+1
   current.m[i].rawAttempt=attempt
-  current.pending={i,raw:true,start:Date.now(),attempt}
+   current.pending={i,raw:true,start:Date.now(),attempt,preview:samplePreview(current.m[i],i,true)}
  }
  panel(i,-4)
  document.querySelectorAll('.bubble')[i].scrollIntoView({block:'start'})
@@ -398,7 +420,7 @@ function answerActions(i){
 }
 function isPending(i){return current.pending?.i===i&&!current.pending.raw}
 function wikiReply(m,i){
- if(isPending(i))return '模拟查证中…'
+ if(isPending(i))return '<p data-answer-preview style="white-space:pre-wrap">'+esc(partialPreview(current.pending))+'</p>'
  if(m.k<0||m.wikiStopped)return '已停止生成。'
  if(m.wikiFailure)return '<p class="note" role="alert">模拟定位 · 知识检索第 2 次调用未返回有效游标。</p>'
  if(m.wikiClarified)return resultBadge(m)+'请明确所指的公告或财年。'

@@ -2147,17 +2147,18 @@ components:
         kind:
           type: string
           enum:
+          - preview
           - delta
           - done
           - failed
           - stopped
-          description: 正文增量、成功、失败或已停止
+          description: 临时正文、已核验正文增量、成功、失败或已停止
         delta:
           anyOf:
           - type: string
             minLength: 1
           - type: 'null'
-          description: 仅正文增量携带非空片段，保留换行与空格
+          description: 正文片段保留换行与空格。临时正文的空值用于撤回本轮预览
         result:
           anyOf:
           - $ref: '#/components/schemas/Answer'
@@ -2187,7 +2188,26 @@ components:
               minLength: 1
             result:
               type: 'null'
-        else:
+      - if:
+          properties:
+            kind:
+              const: preview
+          required:
+          - kind
+        then:
+          properties:
+            result:
+              type: 'null'
+      - if:
+          properties:
+            kind:
+              enum:
+              - done
+              - failed
+              - stopped
+          required:
+          - kind
+        then:
           properties:
             delta:
               type: 'null'
