@@ -1,0 +1,448 @@
+// 由 python -m scripts.contract_types 根据接口定义生成，请勿手改。
+
+/** 请求失败详情 */
+export type Problem = {
+  /** 稳定错误码，见中文错误表 */
+  code: string
+  /** 可直接展示的中文说明 */
+  message: string
+  /** 请求追踪号 */
+  request_id: string
+  /** 是否可在条件恢复后重试 */
+  retryable: boolean
+  /** 无法读取的文件或字段说明，无则空数组 */
+  items: Array<string>
+}
+
+/** 可读资料条目 */
+export type Doc = {
+  /** 范围内的资料编号 */
+  doc_id: string
+  /** 中文名称 */
+  name: string
+  /** 披露日期，未知为空 */
+  date: string | null
+  /** 是否模拟材料 */
+  synthetic: boolean
+  /** 本版是否有可阅读、已校验的英文定位文本，不代表已归档原始网页 */
+  has_original: boolean
+  /** 中文输入文件字节摘要，不含英文文本 */
+  sha256: string
+}
+
+/** 内置案例 */
+export type Sample = {
+  /** 样例编号 */
+  sample_id: string
+  /** 样例名称 */
+  name: string
+  /** 样例文件清单 */
+  documents: Array<Doc>
+}
+
+/** 可用的内置案例 */
+export type Samples = Array<Sample>
+
+/** 确认资料并启动全量构建 */
+export type Build = {
+  /** 确认本批资料可外发，必须为真 */
+  confirmed: true
+  /** 内置样例编号，与旧版本互斥 */
+  sample_id?: string
+  /** 复用的成功版本编号 */
+  base_run_id?: string
+  /** 从旧版本保留的资料编号，允许空数组 */
+  keep_ids?: Array<string>
+  /** 新增中文文件，可多选 */
+  files?: Array<File>
+  /** 发布时使用的名称 */
+  version_name?: string
+}
+
+/** 本版本未完成核查的正文片段，来源为受理时登记的批次和资料清单 */
+export type UncheckedRange = {
+  /** 同版本文档编号 */
+  doc_id: string
+  /** 资料原始显示名称 */
+  name: string
+  /** 未成功核查的批次编号 */
+  batch_id: string
+  /** 尚未完成核查的片段编号 */
+  fragment_id: string
+  /** 中文标准文本起行，从一开始，含本行 */
+  start: number
+  /** 中文标准文本末行，含本行 */
+  end: number
+}
+
+/** 构建摘要 */
+export type Run = {
+  /** 构建编号，成功后同时为版本编号 */
+  run_id: string
+  /** 状态依次为排队、运行、已发布、失败、不完整、已取消 */
+  status: "queued" | "running" | "ready" | "failed" | "incomplete" | "cancelled"
+  /** 自定义版本名，未命名为空 */
+  version_name: string | null
+  /** 当前阶段，未执行或结束为空 */
+  phase: string | null
+  /** 创建时间 */
+  created_at: string
+  /** 终止时间，未结束为空 */
+  finished_at: string | null
+  /** 已受理取消。排队或运行中表示正在取消，已取消终态保留为真，其他终态为假 */
+  cancel_requested: boolean
+  /** 发布时未完成核查的片段。旧版可省略，完整核查或未发布时为空列表 */
+  unchecked?: Array<UncheckedRange>
+}
+
+/** 构建历史，含失败和取消 */
+export type Runs = Array<Run>
+
+/** 计划步骤 */
+export type Step = {
+  /** 步骤编号 */
+  id: string
+  /** 提取、解疑、核查或整理角色 */
+  agent: "extractor" | "resolver" | "analyzer" | "organizer"
+  /** 中文任务 */
+  task: string
+  /** 输入批次编号，列表为分派顺序，完成可交错 */
+  inputs: Array<string>
+  /** 前置步骤编号 */
+  depends_on: Array<string>
+}
+
+/** 通过校验的模型计划 */
+export type Plan = {
+  /** 有序步骤 */
+  steps: Array<Step>
+}
+
+/** 单次构建中一个角色的累计用量，跨批次和补跑 */
+export type RoleUsage = {
+  /** 角色，依次为规划、提取、解疑、核查、整理 */
+  agent: "builder" | "extractor" | "resolver" | "analyzer" | "organizer"
+  /** 已发起请求数，含超时、中断及补跑 */
+  requests: number
+  /** 输入和输出均有网关用量回执的请求数 */
+  reported_requests: number
+  /** 网关已返回的输入词元合计，完全未返回为空 */
+  input_tokens: number | null
+  /** 网关已返回的输出词元合计，完全未返回为空，已包含推理 */
+  output_tokens: number | null
+  /** 所有请求均返回推理用量才展示累计值，未调用或存在缺报为空，不另计入总数 */
+  reasoning_tokens: number | null
+  /** 未结算输入估算及输出预留合计，已结算部分不重复计入 */
+  estimated_tokens: number
+  /** 本角色累计等待模型的毫秒数，含请求失败，不含本地工具 */
+  elapsed_ms: number
+}
+
+/** 一次构建截至当前进度的完整累计快照，角色不重复，读取时不得与旧快照相加 */
+export type BuildUsage = {
+  /** 本次构建的总请求上限，无单独限制时为空 */
+  request_limit: number | null
+  /** 本次构建的本地词元上限，无单独限制时为空 */
+  token_limit: number | null
+  /** 截至采样的累计构建费用上限，单位微元，旧记录可空或省略 */
+  cost_limit_micro_cny?: number | null
+  /** 含历史的累计已结算保守估算，单位微元，非官方账单，旧记录可空或省略 */
+  cost_used_micro_cny?: number | null
+  /** 累计在途和缺失回执的预留，单位微元，旧记录可空或省略 */
+  cost_reserved_micro_cny?: number | null
+  /** 本次构建图总时限，毫秒 */
+  time_limit_ms: number
+  /** 构建图从规划至当前采样点的实际耗时，毫秒，含本地工作 */
+  elapsed_ms: number
+  /** 五个构建角色各一行，未调用也保留 */
+  roles: Array<RoleUsage>
+}
+
+/** 可重放的构建事件 */
+export type Event = {
+  /** 当前任务连续递增序号，从一开始 */
+  seq: number
+  /** 构建编号 */
+  run_id: string
+  /** 状态依次为排队、运行、已发布、失败、不完整、已取消 */
+  status: "queued" | "running" | "ready" | "failed" | "incomplete" | "cancelled"
+  /** 阶段，无则空 */
+  phase: string | null
+  /** 执行角色，无则空 */
+  agent: string | null
+  /** 本条事件所属批次编号，无则空 */
+  batch: string | null
+  /** 批次尝试序号，旧记录或全局事件可省略 */
+  attempt?: number
+  /** 尝试状态依次为启动、完成、失败、中断。普通工具事件及旧记录可省略 */
+  batch_state?: "started" | "succeeded" | "failed" | "interrupted"
+  /** 本次涉及的资料编号 */
+  doc_ids: Array<string>
+  /** 中文操作、结果或失败摘要 */
+  message: string
+  /** 工具名，非工具事件为空 */
+  tool: string | null
+  /** 耗时毫秒，未结束或未知为空 */
+  elapsed_ms: number | null
+  /** 发生时间 */
+  at: string
+  /** 当次进度的累计用量，缺省或为空时保留前一快照 */
+  usage?: BuildUsage | null
+}
+
+/** 构建结论 */
+export type Report = {
+  /** 应处理片段数 */
+  expected: number
+  /** 提取及核查均完成的不同片段数，允许小于应处理数 */
+  covered: number
+  /** 按实际未核查批次列出的片段。旧报告或尚无核查结果时可省略 */
+  unchecked?: Array<UncheckedRange>
+  /** 阻断发布的失败原因及批次，可继续的解疑或核查失败写入检查说明 */
+  failures: Array<string>
+  /** 只读摘要，已解决项从疑问页链接到答案所在知识页。已合入的构建疑问，每项含中文处置状态、编号、问题和结论或原因。含核查新增的未处理项，不含问答缺口 */
+  issues: Array<string>
+  /** 已执行检查、实际成功批次、解疑或核查失败原因和待补链接摘要。按 03 的本机构建档案核验，不能仅据此认定覆盖 */
+  checks: Array<string>
+}
+
+/** 进度快照及历史详情 */
+export type RunDetail = {
+  /** 当前任务 */
+  run: Run
+  /** 本次全部材料 */
+  documents: Array<Doc>
+  /** 已校验计划，生成前或非法为空 */
+  plan: Plan | null
+  /** 核查报告，尚无报告为空 */
+  report: Report | null
+  /** 本次构建最近的用量快照，未进入构建图或旧任务无记录时为空或缺省 */
+  usage?: BuildUsage | null
+  /** 截至快照的完整脱敏事件 */
+  events: Array<Event>
+  /** 快照最后序号，尚无事件为零 */
+  last_seq: number
+}
+
+/** 修改显示名称 */
+export type Rename = {
+  /** 去空白后的新名称 */
+  name: string
+}
+
+/** 可跳转的知识条目 */
+export type PageLink = {
+  /** 版本内页面编号 */
+  page_id: string
+  /** 页面标题 */
+  title: string
+  /** 中文分类 */
+  category: string
+  /** 搜索片段，无则空 */
+  snippet: string | null
+}
+
+/** 目录或搜索结果 */
+export type Pages = Array<PageLink>
+
+/** 只读知识详情 */
+export type Page = {
+  /** 当前页面 */
+  page: PageLink
+  /** 按 04 将唯一解析的裸名转为双括号内按路径段编码的页面编号，仅在正文副本替换，净化后只跳同版关联页。引用另定位原文 */
+  markdown: string
+  /** 关联页 */
+  links: Array<PageLink>
+  /** 版本内引用编号 */
+  citations: Array<string>
+}
+
+/** 同一份材料中的行定位 */
+export type Locator = {
+  /** 起始行，从一开始 */
+  start: number
+  /** 结束行，包含本行 */
+  end: number
+  /** 对应文本片段 */
+  excerpt: string
+}
+
+/** 单条引用 */
+export type Evidence = {
+  /** 版本内引用编号 */
+  cid: string
+  /** 来源资料编号 */
+  doc_id: string
+  /** 中文定位 */
+  zh: Locator
+  /** 同一资料的英文文本独立行段，未配对时为空 */
+  original: Locator | null
+  /** 事实截至日期，未知为空 */
+  as_of: string | null
+  /** 统计口径，不适用为空 */
+  basis: string | null
+}
+
+/** 按资料加载原文 */
+export type Text = {
+  /** 资料编号 */
+  doc_id: string
+  /** 中文或英文 */
+  lang: "zh" | "en"
+  /** 按原顺序保留空行，数组首项为第一行 */
+  lines: Array<string>
+  /** 已登记的官方链接，无则空 */
+  url: string | null
+}
+
+/** 新会话 */
+export type NewChat = {
+  /** 绑定的已发布版本编号 */
+  run_id: string
+}
+
+/** 服务运行期的对话 */
+export type Chat = {
+  /** 对话编号 */
+  chat_id: string
+  /** 绑定版本编号 */
+  run_id: string
+  /** 展示名称 */
+  title: string
+  /** 最近更新时间 */
+  updated_at: string
+}
+
+/** 当前版本的会话列表 */
+export type Chats = Array<Chat>
+
+/** 用户提交的单次问题 */
+export type Ask = {
+  /** 去空白后的问题 */
+  question: string
+  /** 已确认问题允许外发 */
+  confirmed: true
+}
+
+/** 某一查询模式的执行快照 */
+export type Answer = {
+  /** 知识库或原文 */
+  mode: "wiki" | "raw"
+  /** 排队、执行中、完成、失败或已停止 */
+  status: "queued" | "running" | "done" | "failed" | "stopped"
+  /** 自然语言正文。真实引用按首次出现排序，未成功为空 */
+  answer: string | null
+  /** 程序核对引文后填写。cited（引文已核验）或 unverified（没有或存在未核验引文），仅证明来源定位。保留旧五态，未成功为空 */
+  evidence: "cited" | "unverified" | "supported" | "partial" | "conflict" | "missing" | "clarify" | null
+  /** 仅列当前回答的已读证据，按正文首次出现排序去重 */
+  citations: Array<Evidence>
+  /** 实际耗时毫秒，未知为空 */
+  elapsed_ms: number | null
+  /** 实际总词元数，未返回为空 */
+  tokens: number | null
+  /** 仅失败时有错误详情 */
+  error: Problem | null
+  /** 本模式的脱敏检索步骤摘要 */
+  trace: Array<string>
+  /** 本次执行的流编号，重试生成新编号 */
+  stream_id: string
+}
+
+/** 一轮问答和独立原文对照 */
+export type Turn = {
+  /** 会话编号 */
+  chat_id: string
+  /** 会话内轮次，从一开始 */
+  turn_no: number
+  /** 用户原始问题 */
+  question: string
+  /** 补全后的完整问题，未补全时可为空。原文对照此时使用本轮原问题 */
+  resolved_question: string | null
+  /** 知识库执行结果 */
+  wiki: Answer
+  /** 用户尚未启动对照时为空 */
+  raw: Answer | null
+  /** 旧版部分或全部未找到时保留的缺口。新回答由正文说明，字段为空 */
+  gap: string | null
+}
+
+/** 按轮次从早到晚返回 */
+export type Turns = Array<Turn>
+
+/** 单轮资料使用情况 */
+export type Use = {
+  /** 轮次编号 */
+  turn_no: number
+  /** 知识库或原文对照 */
+  mode: "wiki" | "raw"
+  /** 是否有真实原文命中或读取记录 */
+  retrieved: boolean
+  /** 此轮此模式是否引用 */
+  cited: boolean
+}
+
+/** 会话级资料聚合 */
+export type Source = {
+  /** 原始资料 */
+  document: Doc
+  /** 涉及轮次和模式 */
+  uses: Array<Use>
+  /** 已引用或仅检索 */
+  category: "cited" | "retrieved"
+}
+
+/** 资料汇总 */
+export type Sources = {
+  /** 检索记录是否完备，否时保留已核实的引用和检索记录，提示仅统计已确认资料 */
+  complete: boolean
+  /** 按资料去重的清单 */
+  items: Array<Source>
+}
+
+/** 版本内的待解决问题 */
+export type Gap = {
+  /** 构建发现或会话发现 */
+  origin: "build" | "chat"
+  /** 构建问题或知识侧未找到的信息和建议材料，对照后保留原说明 */
+  message: string
+  /** 原会话编号，构建发现为空 */
+  chat_id: string | null
+  /** 原轮次，构建发现为空 */
+  turn_no: number | null
+}
+
+/** 按来源展示的知识缺口 */
+export type Gaps = Array<Gap>
+
+/** 独立准备的演示材料 */
+export type Archive = {
+  /** 标题 */
+  title: string
+  /** 原始记录时间 */
+  recorded_at: string
+  /** 已脱敏的历史演示内容，禁止作为实时回复 */
+  markdown: string
+}
+
+/** 仅包含单独准备的历史材料 */
+export type Archives = Array<Archive>
+
+/** 单一回答执行的流消息 */
+export type AnswerEvent = {
+  /** 会话编号 */
+  chat_id: string
+  /** 轮次 */
+  turn_no: number
+  /** 知识库或原文对照 */
+  mode: "wiki" | "raw"
+  /** 本次执行唯一标识，重试时重新分配 */
+  stream_id: string
+  /** 流内连续序号，从一开始 */
+  seq: number
+  /** 正文增量、成功、失败或已停止 */
+  kind: "delta" | "done" | "failed" | "stopped"
+  /** 仅正文增量携带非空片段，保留换行与空格 */
+  delta: string | null
+  /** 仅终态返回本侧完整结果 */
+  result: Answer | null
+}

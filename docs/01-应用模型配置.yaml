@@ -1,0 +1,17 @@
+# 2026-12-14 负责人指定 DeepSeek V4.1 Flash。应用角色沿用原高档。只改应用模型，不影响开发代理。
+model: deepseek-flash  # 直连官方接口，不回退到旧渠道。变更后重启单体。
+roles:                             # 运行期角色
+  builder:                         # 构建规划
+    reasoning_effort: high         # 思考强度（高）
+  extractor:                       # 知识提取
+    reasoning_effort: high         # 思考强度（高）
+  resolver:                        # 解疑与冲突消解
+    reasoning_effort: high         # 思考强度（高）
+  analyzer:                        # 知识核查
+    reasoning_effort: high         # 思考强度（高）
+  organizer:                       # 知识整理
+    reasoning_effort: high         # 思考强度（高）
+  analyst:                         # 知识库问答
+    reasoning_effort: high         # 思考强度（高）
+  baseline:                        # 原文对照问答
+    reasoning_effort: high         # 思考强度（高）

@@ -1,0 +1,294 @@
+"""构建状态、事件日志、报告和发布候选文件的持久化适配。"""
+
+import json
+import logging
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+from os import replace
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from pydantic import ValidationError
+
+from ..application.build_ports import Progress, ReleaseEvidence
+from ..application.build_service import BuildFailure, BuildReport, EventBatch, EventData, FailureStatus
+from ..domain.build_usage import BuildUsage
+from ..domain.materials import BuildError, PreparedRun, RunRecord, digest, doc_summary
+from .knowledge_store import KnowledgeStore, now, unavailable
+from .build_records import LocalRecords
+from .material_files import _safe_path, json_bytes
+
+_LOG = logging.getLogger(__name__)
+_ACTIVE = {"queued", "running"}
+_TERMINAL = {"ready", "failed", "incomplete", "cancelled"}
+_EVENT_KEYS = {
+    "run_id", "seq", "status", "phase", "agent", "batch", "doc_ids", "message", "tool", "elapsed_ms", "at",
+}
+
+
+@contextmanager
+def _local_storage() -> Iterator[None]:
+    try:
+        yield
+    except (OSError, sqlite3.Error, ValueError):
+        raise unavailable() from None
+
+
+def _read_events(path: Path, run: RunRecord) -> tuple[EventData, ...]:
+    result: list[EventData] = []
+    with path.open("rb") as stream:
+        for sequence, line in enumerate(stream, 1):
+            if not line.endswith(b"\n"):
+                raise ValueError("进度事件末行写入不完整。")
+            event = json.loads(line)
+            if (not isinstance(event, dict) or set(event) - {"usage", "attempt", "batch_state"} != _EVENT_KEYS or event["run_id"] != run.run_id
+                    or type(event["seq"]) is not int or event["seq"] != sequence
+                    or not isinstance(event["status"], str) or event["status"] not in _ACTIVE | _TERMINAL
+                    or result and result[-1]["status"] in _TERMINAL):
+                raise ValueError("进度事件的字段、编号或顺序无效。")
+            _check_attempt(event)
+            if event.get("usage") is not None:
+                try:
+                    BuildUsage.model_validate(event["usage"])
+                except ValidationError:
+                    event.pop("usage")  # 可选用量损坏时保留事件和原有序号，禁止回传未知字段。
+            result.append(event)
+    if not result or (result[-1]["status"] in _TERMINAL and result[-1]["status"] != run.status):
+        raise ValueError("进度事件与任务登记状态不一致。")
+    return tuple(result)
+
+
+def _check_attempt(event: EventData) -> None:
+    if "attempt" not in event and "batch_state" not in event:
+        return  # 旧版及全局事件没有尝试字段。
+    attempt = event.get("attempt")
+    if (event["status"] != "running" or type(attempt) is not int or attempt not in (1, 2)
+            or not isinstance(event["batch"], str) or not event["batch"]
+            or (event["agent"], event["phase"]) not in (("extractor", "提取"), ("analyzer", "核查"))
+            or ("batch_state" in event and (event["tool"] is not None or event["batch_state"] not in
+                                             ("started", "succeeded", "failed", "interrupted")))):
+        raise ValueError("批次事件不符合尝试、阶段或状态约束。")
+
+
+def _append_event(path: Path, run: RunRecord, progress: Progress, docs: list[str] | None = None) -> None:
+    sequence = len(_read_events(path, run)) + 1
+    event: EventData = {
+        "run_id": run.run_id, "seq": sequence, "status": run.status, "phase": run.phase,
+        "agent": progress.agent, "batch": progress.batch, "doc_ids": docs or [], "message": progress.message,
+        "tool": progress.tool, "elapsed_ms": progress.elapsed_ms, "at": now(),
+    }
+    if progress.attempt is not None:
+        event["attempt"] = progress.attempt
+    if progress.batch_state is not None:
+        event["batch_state"] = progress.batch_state
+    _check_attempt(event)
+    if progress.usage is not None:
+        event["usage"] = progress.usage.model_dump(mode="json")
+    with path.open("ab") as stream:
+        stream.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _read_usage(connection: sqlite3.Connection, run_id: str) -> BuildUsage | None:
+    row = connection.execute("SELECT snapshot_json FROM build_usage WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return BuildUsage.model_validate_json(row[0])
+    except ValidationError:
+        return None  # 损坏的可选快照不影响任务状态、报告和订阅。
+
+
+def _write_usage(connection: sqlite3.Connection, run_id: str, usage: BuildUsage | None) -> None:
+    if usage is not None:
+        connection.execute(
+            "INSERT INTO build_usage (run_id, snapshot_json) VALUES (?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET snapshot_json=excluded.snapshot_json "
+            "WHERE build_usage.snapshot_json <> excluded.snapshot_json",
+            (run_id, usage.model_dump_json()),
+        )
+
+
+def _write_artifact(path: Path, data: bytes) -> str:
+    """完整写入临时文件后替换，避免快照观察到半个 JSON。"""
+    temporary_path = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+        replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return digest(data)
+
+
+class BuildRepository:
+    def __init__(self, store: KnowledgeStore) -> None:
+        self._store = store  # 与资料入库和发布复用同一写事务及本机连接。
+
+    def records(self, run_id: str) -> LocalRecords:
+        return LocalRecords(self._store.path(run_id))
+
+    def current(self, run_id: str) -> RunRecord:
+        with _local_storage():
+            return self._store.get_run(run_id)
+        raise AssertionError("无法取得构建状态。")
+
+    def _snapshot_events(self, run: RunRecord, usage: BuildUsage | None = None) -> tuple[EventData, ...]:
+        if run.status in _TERMINAL:
+            self._store._reconcile_terminal_event(run)
+        events = _read_events(_safe_path(self._store.path(run.run_id), "events.jsonl"), run)
+        if run.status in _TERMINAL and usage is not None:
+            # 终态事件的原序号与文件保留，接口补入与详情同一事务读取的权威快照。
+            events[-1]["usage"] = usage.model_dump(mode="json")
+        return events
+
+    def detail(self, run_id: str) -> dict[str, object]:
+        with _local_storage(), self._store.transaction() as connection:
+            run = self._store.find_run(connection, run_id)
+            root = self._store.path(run_id)
+            usage = _read_usage(connection, run_id)
+            events = self._snapshot_events(run, usage)
+            package = connection.execute(
+                "SELECT sources_sha256 FROM run_packages WHERE run_id=?", (run_id,),
+            ).fetchone()
+            if run.status == "ready" or (package is not None and package[0] is not None):
+                lookup = self._store.published_sources if run.status == "ready" else self._store._sources
+                manifest, sources = lookup(connection, run_id)
+                documents = [doc_summary(entry.doc_id, source) for entry, source
+                             in zip(manifest.documents, sources, strict=True)]
+            else:
+                documents = json.loads(_safe_path(root, "selection.json").read_bytes())
+                if not isinstance(documents, list) or not documents:
+                    raise ValueError("选材快照缺少已确认的资料。")
+            return {
+                "run": asdict(run), "documents": documents, "plan": self._optional_json(root, "plan.json"),
+                "report": self._optional_json(root, "report.json"), "events": events, "last_seq": len(events),
+                "usage": None if usage is None else usage.model_dump(mode="json"),
+            }
+        raise AssertionError("无法取得构建详情。")
+
+    @staticmethod
+    def _optional_json(root: Path, name: str) -> dict[str, object] | None:
+        try:
+            data = json.loads(_safe_path(root, name).read_bytes())
+        except FileNotFoundError:
+            return None
+        if not isinstance(data, dict):
+            raise ValueError("构建快照内容不是有效的对象。")
+        return data
+
+    def rename(self, run_id: str, name: str) -> RunRecord:
+        name = name.strip()
+        if not name:
+            raise BuildError(422, "INVALID_INPUT", "新名称不能为空。")
+        with _local_storage(), self._store.transaction() as connection:
+            state = self._store.find_run(connection, run_id)
+            if state.status != "ready":
+                raise BuildError(409, "RUN_NOT_READY", "只有已发布版本可以修改名称。")
+            connection.execute("UPDATE runs SET version_name=? WHERE run_id=? AND status='ready'", (name, run_id))
+            return self._store.find_run(connection, run_id)
+        raise AssertionError("无法读取修改名称后的构建状态。")
+
+    def request_cancel(self, run_id: str) -> RunRecord:
+        with _local_storage(), self._store.transaction() as connection:
+            state = self._store.find_run(connection, run_id)
+            if state.status not in _ACTIVE or state.cancel_requested:
+                raise BuildError(409, "STATE_CHANGED", "当前任务已进入取消处理或已经结束。")
+            connection.execute("UPDATE runs SET cancel_requested=1 WHERE run_id=? AND status=? AND cancel_requested=0",
+                               (run_id, state.status))
+            current = self._store.find_run(connection, run_id)
+            try:
+                path = _safe_path(self._store.path(run_id), "events.jsonl")
+                _append_event(path, current, Progress(state.phase or "准备资料", "已接受取消，将在安全边界停止。"))
+            except (OSError, ValueError):
+                _LOG.error("构建 %s 的取消事件写入异常，取消标记仍按业务登记生效。", run_id)
+            return current
+        raise AssertionError("无法读取请求取消后的构建状态。")
+
+    def events(self, run_id: str, after: int) -> EventBatch:
+        with _local_storage(), self._store.transaction() as connection:
+            run = self._store.find_run(connection, run_id)
+            terminal = run.status in _TERMINAL
+            usage = _read_usage(connection, run_id) if terminal else None
+            events = self._snapshot_events(run, usage)
+            if after > len(events):
+                raise BuildError(409, "STATE_CHANGED", "构建事件游标已越界，请重新读取快照。")
+            return EventBatch(events[after:], len(events), terminal)
+        raise AssertionError("无法取得构建事件。")
+
+    def progress(self, run: PreparedRun, progress: Progress) -> str | None:
+        with _local_storage(), self._store.transaction() as connection:
+            status = self._store.find_run(connection, run.run_id)
+            if progress.batch is not None and progress.batch not in {b.batch_id for b in run.batches}:
+                raise ValueError("构建事件指向了未分派批次。")
+            if status.status != "running" or (status.cancel_requested and progress.batch_state != "interrupted"):
+                raise BuildError(409, "STATE_CHANGED", "当前构建已停止接收执行进度。")
+            root = self._store.path(run.run_id)
+            plan_sha = None
+            if progress.plan is not None:
+                path = _safe_path(root, "plan.json")
+                if path.exists():
+                    raise ValueError("本次构建已经登记过实际计划。")
+                plan_sha = _write_artifact(path, json_bytes(progress.plan))
+            docs = list(dict.fromkeys(
+                fragment.doc_id for batch in run.batches if batch.batch_id == progress.batch
+                for fragment in batch.fragments
+            ))
+            connection.execute("UPDATE runs SET phase=? WHERE run_id=?", (progress.phase, run.run_id))
+            _write_usage(connection, run.run_id, progress.usage)
+            current = self._store.find_run(connection, run.run_id)
+            _append_event(_safe_path(root, "events.jsonl"), current, progress, docs)
+            return plan_sha
+        raise AssertionError("无法登记构建进度。")
+
+    def write_candidate(self, run_id: str, report: BuildReport, pages: bytes) -> dict[str, str]:
+        with _local_storage(), self._store.transaction() as connection:
+            state = self._store.find_run(connection, run_id)
+            if state.status != "running" or state.cancel_requested:
+                raise BuildError(409, "STATE_CHANGED", "当前构建已停止写入发布候选。")
+            root = self._store.path(run_id)
+            return {
+                "report.json": _write_artifact(_safe_path(root, "report.json"), json_bytes(report.payload())),
+                "pages.json": _write_artifact(_safe_path(root, "pages.json"), pages),
+            }
+        raise AssertionError("无法写入发布候选。")
+
+    def publish(self, run_id: str, proof: ReleaseEvidence) -> RunRecord:
+        with _local_storage():
+            run = self._store.publish(run_id, proof)
+            with self._store.transaction():
+                self._store._reconcile_terminal_event(run)
+            return run
+        raise AssertionError("无法读取发布结果。")
+
+    def finish(self, run_id: str, status: FailureStatus, report: BuildReport, usage: BuildUsage | None = None) -> RunRecord:
+        with _local_storage():
+            with self._store.transaction() as connection:
+                state = self._store.find_run(connection, run_id)
+                if state.status not in _ACTIVE:
+                    return state
+                terminal = "cancelled" if state.cancel_requested else status
+                failures = report.failures
+                try:
+                    target = _safe_path(self._store.path(run_id), "report.json")
+                    _write_artifact(target, json_bytes(report.payload()))
+                except (OSError, ValueError):
+                    if not state.cancel_requested:
+                        terminal = "failed"
+                        failures = (*failures, BuildFailure(state.phase or "准备资料", None, "构建报告无法完整写入。"))
+                    _LOG.error("构建 %s 的诊断报告写入异常。", run_id)
+                _write_usage(connection, run_id, usage)
+                connection.execute(
+                    "UPDATE runs SET status=?,phase=NULL,finished_at=?,failures_json=? "
+                    "WHERE run_id=? AND status=? AND cancel_requested=?",
+                    (terminal, now(), json.dumps([asdict(item) for item in failures], ensure_ascii=False), run_id,
+                     state.status, state.cancel_requested),
+                )
+                finished = self._store.find_run(connection, run_id)
+            with self._store.transaction():
+                self._store._reconcile_terminal_event(finished)
+            return finished
+        raise AssertionError("无法读取构建收尾结果。")

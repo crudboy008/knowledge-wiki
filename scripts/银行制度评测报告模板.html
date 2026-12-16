@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>银行制度问答评测 · 首轮复核</title>
+<style>
+:root{color-scheme:light;--ink:#172e35;--soft:#526975;--line:#d5e0df;--accent:#006555;--warm:#a1451e;--paper:#fff;--mist:#f1f6f5}
+*{box-sizing:border-box}body{margin:0;font:15px/1.7 'Microsoft YaHei UI',system-ui,sans-serif;color:var(--ink);background:var(--mist);font-variant-numeric:tabular-nums}header{background:#10343b;color:white;border-top:5px solid #55ccb0}
+main,.wrap{width:min(1140px,93%);margin:auto;padding:26px 0}h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,4vw,39px);line-height:1.45;margin:8px 0;letter-spacing:.02em}h2{font-size:21px;margin:24px 0 10px}h3{font-size:16px;margin:14px 0 5px}small,.muted{color:var(--soft);font-size:13px}.kicker{font-size:13px;letter-spacing:.14em;color:#85eacb}header p{color:#d1e9e8;overflow-wrap:anywhere}main{padding-top:0}section{margin-top:20px}.panel,.metrics,details{background:var(--paper);border:1px solid var(--line);border-radius:10px}
+.panel{overflow:auto}.metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;background:var(--line);overflow:hidden}.metric{background:white;padding:17px}.metric b{display:block;color:var(--accent);font-size:clamp(19px,2.8vw,31px);line-height:1.35;overflow-wrap:anywhere}.metric span{color:var(--soft);font-weight:500}.note{margin:12px 0;color:var(--soft);font-size:14px}
+table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{text-align:right;padding:10px 15px;border-bottom:1px solid #e5ecec}th{font-weight:500;background:#e3efed;color:#37565b}tr:last-child td{border:0}td:first-child,th:first-child{text-align:left}.filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}select,input,button{font:inherit;padding:7px 10px;border:1px solid #b1c7c4;border-radius:6px;background:white;color:var(--ink)}button{cursor:pointer}input{flex:auto;min-width:160px}details{margin:8px 0}summary{display:grid;gap:12px;grid-template-columns:84px 1fr 85px 78px;align-items:center;padding:15px;cursor:pointer}summary:hover,details[open] summary{background:#f7fbfb}summary:focus-visible{outline:3px solid #4f9487}.num{color:var(--soft);font:600 14px monospace}.num:before{content:'＋ ';font:14px sans-serif}details[open] .num:before{content:'－ '}summary strong{font-weight:600}summary em{font-style:normal;text-align:right;font-size:14px}.ok{color:var(--accent)}.bad{color:var(--warm)}.body{padding:12px 20px 24px;border-top:1px solid var(--line);overflow-wrap:anywhere}.body p,.body li{white-space:pre-wrap}.evidence{margin:10px 0 0;border-left:3px solid #6c9897;padding:7px 13px;background:var(--mist)}.body ul{margin:3px 0;padding-left:22px}.breakdown{display:flex;gap:9px;flex-wrap:wrap;margin:9px 0}.breakdown span{background:var(--mist);padding:4px 8px;border-radius:5px}footer{font-size:13px;color:var(--soft);padding:25px 0 6px}
+@media(max-width:720px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.metric:first-child{grid-column:1/3}.metric{padding:12px 14px}summary{grid-template-columns:1fr auto auto;gap:5px 12px;padding:12px}summary strong{grid-row:2;grid-column:1/-1}td,th{padding:9px 10px}input{width:100%}select{max-width:100%}.body{padding:10px 13px}}
+.build-detail summary{display:block}
+@media(min-width:1050px){.metrics{grid-template-columns:1.75fr 1fr .8fr .9fr .9fr}.metric b{font-size:clamp(21px,2.25vw,29px)}}
+.quick{margin:18px 0 22px;background:#e3efed;border-left:4px solid #188278;padding:14px 18px;border-radius:4px}
+.quick p{font-size:15px;line-height:1.75}.quick a{color:#005b56;text-underline-offset:4px}
+#review-links{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+#review-links button{font-size:14px;color:#124e4b}#review-links button:hover{border-color:#188278;background:#f8fdfc}
+#review-links:empty{display:none}#items details,#questions{scroll-margin-top:18px}
+</style>
+<header><div class="wrap"><div class="kicker">知识库验证　 /　模拟制度　 /　首轮</div><h1>银行制度问答评测</h1><p id="intro"></p></div></header>
+<main>
+<section id="metrics" class="metrics"></section>
+<p class="note" id="criteria"></p>
+<section class="quick" aria-label="复核入口">
+<p id="high-mark"></p><p><a href="#types">题型表现</a>　<a href="#usage">用量与耗时</a>　<a href="#questions">逐题查阅</a></p>
+<div id="review-links"></div></section>
+<h2>构建过程</h2><p class="note" id="recovery"></p><div id="build" class="panel"></div>
+<div id="build-notes"></div>
+<h2>题型表现</h2><div id="types" class="panel"></div>
+<p class="note" id="checks"></p>
+<h2>模型调用与已报告用量</h2><div id="usage" class="panel"></div>
+<h3>分段用量</h3><div id="segment-usage" class="panel"></div>
+<h3>提交未收到完整用量回执</h3><div id="unreceived" class="panel"></div>
+<p class="note" id="meter"></p>
+<h2 id="questions">逐题核对</h2>
+<div class="filters">
+<input id="search" placeholder="搜索题号、问题或实际回答" aria-label="搜索题号、问题或实际回答">
+<select id="type" aria-label="按题型筛选"><option value="">所有题型</option></select>
+<select id="result" aria-label="按结果筛选"><option value="">所有结果</option><option>合格</option><option>未合格</option><option>否决</option><option>系统失败</option><option>待处理</option><option>合格但证据为零</option><option>合格且证据满分</option></select>
+<button id="reset">重置</button><span id="count" class="muted" aria-live="polite"></span>
+</div><div id="items"></div>
+<footer id="foot"></footer>
+</main>
+<script>
+const dataset=/*REPORT_DATA*/null;
+const {概要:s,明细:rows}=dataset,a=s.全体,$=id=>document.getElementById(id);
+function el(tag,txt,cls){const node=document.createElement(tag);if(txt!==undefined)node.textContent=txt;if(cls)node.className=cls;return node}
+function pct(o){return o.待处理?o.确认合格率下界+'% – '+o.可能合格率上界+'%':o.确认合格率下界+'%'}
+function num(v){return v==null?'—':v.toLocaleString('zh-CN')}
+function table(id,heads,data){const t=el('table'),tr=el('tr');for(const h of heads)tr.append(el('th',h));t.append(tr);for(const r of data){const tr=el('tr');r.forEach(v=>tr.append(el('td',num(v))));t.append(tr)}$(id).append(t)}
+$('intro').textContent=s.核验.正文+' 份制度 · '+(s.批次==null?'批次待核对':s.批次+' 批')+' · '+(s.已发布?'已发布 '+num(s.发布页数)+' 页':'未发布')+' · '+s.核验.独立已提问会话+' 个独立提问会话';
+for(const [title,n] of [[a.待处理?'合格率区间':'合格率',pct(a)],['确认合格',a.合格+' / '+a.题数],['否决',a.否决],['系统失败',a.系统失败],['待处理',a.待处理]]){
+ const part=el('div',undefined,'metric');part.append(el('span',title),el('b',n));$('metrics').append(part)}
+$('criteria').textContent='第 1 版裁判手册规定，总分至少 80、核心结论 40 分且无否决才合格。否决和系统失败计入未合格。'+(a.待处理?'区间下界仅计确认合格，上界假设待处理题全部合格。':'')+'原始均分 '+num(a.平均分)+'，纳入 '+a.已判含系统失败+' 题。';
+const stateLabels={queued:'已排队',running:'执行中',ready:'已发布',failed:'失败',incomplete:'未完成',cancelled:'已取消'};
+const buildRows=Object.entries(s.构建分段);
+if(s.已发布&&s.构建分段.核查接续&&s.构建分段.整理接续){
+ $('recovery').textContent='本次只提交一次构建。首段将本机工具循环拦截误判为渠道异常，核查接续段在整理时再次遇到本机拦截。两次中断后，评测主控均修正了程序反馈，保留已提交内容，换用新上下文继续未完成的阶段。以下保留各段原始诊断。';
+}
+table('build',['构建片段','状态','批次','核查通过 / 预计片段','已发布页数','本段构建秒数'],buildRows.map(([name,v])=>[
+ name,stateLabels[v.终态]??'未有状态记录',v.批次,v.已核查片段==null?'—':v.已核查片段+' / '+num(v.预计覆盖片段),v.发布页数,v.构建耗时秒
+]));
+for(const [name,v] of buildRows){
+ if(v.失败原因.length){
+  const list=el('ul');for(const reason of v.失败原因)list.append(el('li',reason));
+  const note=el('div',undefined,'note');note.append(el('h3',name+'失败记录'),list);$('build-notes').append(note);
+ }
+ if(v.未通过核查的片段.length){
+  const d=el('details',undefined,'build-detail');const title=el('summary',name+'未通过核查的 '+v.未通过核查的片段.length+' 个片段');
+  const body=el('div',undefined,'body');const list=el('ul');
+  for(const item of v.未通过核查的片段)list.append(el('li',item.name+' · 第 '+item.start+'–'+item.end+' 行'));
+  body.append(list);d.append(title,body);$('build-notes').append(d);
+ }
+ if(v.完整性检查.length){
+  const d=el('details',undefined,'build-detail');const body=el('div',undefined,'body');const list=el('ul');
+  for(const item of v.完整性检查)list.append(el('li',item));
+  body.append(list);d.append(el('summary',name+'构建检查记录'),body);$('build-notes').append(d);
+ }
+}
+if(buildRows.length>1)$('build-notes').append(el('p',buildRows.map(([name])=>name).join('、')+'共用同一构建编号。各段状态和失败记录分别保留。','note'));
+table('types',['题型','题数','合格','合格率','否决','系统失败','待处理','证据满分','原始均分'],[...Object.entries(s.分题型),['整体',a]].map(([k,v])=>[k,v.题数,v.合格,pct(v),v.否决,v.系统失败,v.待处理,v.证据满分,v.平均分]));
+$('checks').textContent='合格且证据满分 '+a.合格证据满分+' 题，合格但证据为零 '+a.合格证据零分+' 题。实际回答中有 '+s.核验.可见引用逐行匹配+' 条引文摘录与原文行段一致，另有 '+s.核验.可见引用定位异常.length+' 条定位异常。摘录匹配只核对来源，内容能否支持结论见逐题判定。';
+const usageHeads=['阶段','提交／送题','完整用量回执','输入词元','缓存读取','输出词元','已报告推理','经过秒数'];
+function usageRow(name,v){
+ return [name,v.请求,v.完整回执,v.完整回执?v.输入:null,v.完整回执?v.缓存读取:null,
+  v.完整回执?v.输出:null,v.完整回执?v.已报告推理:null,v.墙钟秒]
+}
+table('usage',usageHeads,['应用累计','构建','问答','判卷','合成预检'].map(k=>usageRow(k,s.用量[k])));
+const segments=Object.entries(s.用量分段);
+table('segment-usage',usageHeads,segments.flatMap(([name,v])=>[
+ usageRow(name+'合计',v),usageRow(name+'构建',v.构建),usageRow(name+'问答',v.问答)
+]));
+table('unreceived',['片段','缺完整回执','代理本地拒绝','上游中断','上游其他失败','未核对提交'],
+ [...segments,['应用累计',s.用量.应用累计]].map(([name,v])=>[
+  name,v.缺失回执,v.代理本地拒绝,v.上游中断,v.上游其他失败,v.未核对提交
+ ]));
+function limits(e){return e?['5 hours','7 days','Month'].map(k=>e.剩余百分比[k]+'%').join(' / '):'无记录'}
+const sampling=segments.map(([name,v])=>name+' '+limits(v.订阅首次采样)+' → '+limits(v.订阅末次采样));
+const appUsage=s.用量.应用累计;
+const proxyEvidence=appUsage.完整回执?'完整回执的代理记录均为 OpenCode Go 的 DeepSeek V4.1 Flash 常规版及高推理档。模型响应独立回显推理档位 '+appUsage.上游回显档位+' 条。':'';
+const observed=segments.flatMap(([name,v])=>{
+ const span=v.构建.首末请求或回执跨度秒;
+ return span==null?[]:[name+'构建首末已记录请求或回执相隔 '+num(span)+' 秒。'];
+}).join('');
+$('meter').textContent='应用累计含'+segments.map(([name])=>name).join('、')+'。合成预检及独立判卷分列。词元合计只取完整回执。代理本地拒绝未发往上游，上游中断、其他失败及未核对提交的词元消耗未知。缓存属于输入，推理属于输出。实际金额未知。'+proxyEvidence+observed+'订阅剩余按 5 小时、周、月窗口分别采样，'+sampling.join('，')+'。采样为账户读数，无法精确归因到某笔调用。';
+for(let t of Object.keys(s.分题型))$('type').append(el('option',t));
+function show(){
+ const term=$('search').value.toLowerCase().trim(),type=$('type').value,r=$('result').value;
+ let count=0;$('items').replaceChildren();
+ for(const x of rows){
+  const v=x.判定,id=x.案例编号;
+  if(type&&x.题型!==type)continue;
+  if(term&&![id,x.问题,x.回答].join(' ').toLowerCase().includes(term))continue;
+  const status=x.合格===null?'待处理':x.合格?'合格':'未合格';
+  const labels=[status,x.状态];if(x.否决)labels.push('否决');if(x.合格&&v.证据支持===0)labels.push('合格但证据为零');if(x.合格&&v.证据支持===20)labels.push('合格且证据满分');
+  if(r&&!labels.includes(r))continue;count++;
+  const d=el('details'),title=el('summary'),body=el('div',undefined,'body');d.id=id;
+  title.append(el('span',id,'num'),el('strong',x.问题),el('em',v?.原始总分!=null?v.原始总分+' 分':'—'),el('em',x.否决?'否决':x.状态==='系统失败'?x.状态:status,x.合格?'ok':'bad'));d.append(title,body);
+  body.append(el('p',x.题型+' · '+x.组别+'组 · '+x.状态+' · 问答请求 '+x.问答用量.请求+' 次 · 问答耗时 '+(x.问答耗时毫秒==null?'未知':(x.问答耗时毫秒/1000).toFixed(2)+' 秒'),'muted'));
+  if(v){
+   const details=el('div',undefined,'breakdown');for(const k of ['核心结论','适用条件','证据支持','有据陈述','回答行为'])details.append(el('span',k+' '+num(v[k])));body.append(details,el('p',v.简要理由));
+   for(const z of v.否决记录)body.append(el('h3','否决依据','bad'),el('p',z.触发规则+'\n原句“'+z.回答原句+'”\n'+z.正文定位及依据));
+  }
+  body.append(el('h3','实际回答'),el('p',x.回答||'无可见回答。'));
+  if(x.错误)body.append(el('p',typeof x.错误==='string'?x.错误:(x.错误.message||x.错误.说明||'有待核对的错误记录。'),'bad'));
+  if(v)for(const key of ['命中要点','缺漏与错误','证据对应'])if(v[key]?.length){let ul=el('ul');for(const z of v[key])ul.append(el('li',z));body.append(el('h3',key),ul)}
+  if(x.引用.length)body.append(el('h3','可见引用及原文定位'));
+  x.引用.forEach((c,i)=>{let loc=x.原文定位[i],block=el('div',undefined,'evidence');block.append(el('small',(i+1)+' · '+loc.引用编号+' · '+(loc.文件名||'映射缺失')+' · '+(loc.原文行号?'第 '+loc.原文行号.join('–')+' 行':'待复核')),el('p',c.zh.excerpt));body.append(block)});
+  $('items').append(d)
+ }
+ $('count').textContent=count+' / '+rows.length+' 题';
+}
+for(const id of ['search','type','result'])$(id).addEventListener('input',show);
+$('reset').onclick=()=>{for(const id of ['search','type','result'])$(id).value='';show()};
+$('foot').textContent='本地修订版模拟评测，仅用于技术方案验证。原始题库来自上海交通大学苏州人工智能研究院和上交致微（苏州）信息技术有限公司，按 CC BY 4.0 授权。本地选材、修订与评分口径见评测包。版本编号 '+s.版本编号+'。生成于 '+s.生成时间;
+const highVeto=rows.filter(x=>x.否决&&x.判定?.原始总分>=80);
+if(highVeto.length)$('high-mark').textContent='有 '+highVeto.length+' 题的原始分达到 80 分或以上，仍触发一票否决。展开题目可对照回答原句、制度依据与裁判理由。';
+for(const x of rows.filter(x=>x.状态==='待复核'||x.状态==='系统失败')){
+ const action=el('button',x.案例编号+' · '+x.状态);
+ action.onclick=()=>{$('reset').click();const item=$(x.案例编号);item.open=true;item.scrollIntoView();item.querySelector('summary').focus({preventScroll:true})};
+ $('review-links').append(action);
+}
+show();const target=$(location.hash.slice(1));if(target?.tagName==='DETAILS'){target.open=true;target.scrollIntoView()}
+</script></html>

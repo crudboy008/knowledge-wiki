@@ -48,21 +48,21 @@
     {
       "id": "f2",
       "doc_id": "d2",
-      "batch": "b2",
+      "batch": "b1",
       "start": 1,
       "end": 2
     },
     {
       "id": "f3",
       "doc_id": "d3",
-      "batch": "b2",
+      "batch": "b1",
       "start": 1,
       "end": 2
     },
     {
       "id": "f4",
       "doc_id": "d3",
-      "batch": "b2",
+      "batch": "b1",
       "start": 3,
       "end": 4
     }
@@ -73,8 +73,7 @@
         "id": "extractor",
         "agent": "extractor",
         "inputs": [
-          "b1",
-          "b2"
+          "b1"
         ],
         "depends_on": [],
         "task": "分批提取带来源的交易事实"
@@ -92,8 +91,7 @@
         "id": "analyzer",
         "agent": "analyzer",
         "inputs": [
-          "b1",
-          "b2"
+          "b1"
         ],
         "depends_on": [
           "resolver"
@@ -315,7 +313,7 @@
       "stream_id": "w1",
       "mode": "wiki",
       "status": "done",
-      "answer": "初始现金对价为每股 8 美元。[1]",
+      "answer": "【历史值】2024-05-01 起，初始现金对价为每股 8 美元。[1]",
       "evidence": "supported",
       "citations": [
         {

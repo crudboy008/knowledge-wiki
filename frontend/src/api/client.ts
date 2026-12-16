@@ -1,0 +1,213 @@
+import type {
+  Answer, Archives, Ask, Build, Chat, Chats, Evidence, Gaps, Page, Pages, Problem, Run,
+  RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
+} from './contracts'
+
+export class ApiError extends Error {
+  constructor(
+    /** HTTP 状态码，未收到响应为零。 */
+    readonly status: number,
+    /** 服务端返回的结构化错误，无有效报文时为空。 */
+    readonly problem: Problem | null,
+    /** 写入收到成功状态，但未得到契约规定的可读回执。 */
+    private readonly invalidReceipt = false,
+  ) {
+    super(invalidReceipt ? '提交回执无法读取。' : problem?.message ?? (status === 404
+      ? '服务暂未提供此接口，请确认后端已启动后重试。'
+      : '暂时无法连接服务，请检查后端后重试。'))
+  }
+
+  get receiptUncertain() {
+    return this.invalidReceipt || this.status === 0
+      || (this.status >= 500 && this.problem?.code !== 'MODEL_UNAVAILABLE')
+  }
+}
+
+function endpoint(path: string, query: Record<string, string | number> = {}) {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) params.set(key, String(value))
+  return `/api/v1${path}${params.size ? `?${params}` : ''}`
+}
+
+type Receipt<T> = {
+  /** 服务端受理或完成该动作的约定状态码。 */
+  status: number
+  /** 核对后续读取资源所需的回执字段，删除成功时省略。 */
+  validate?: (value: unknown) => value is T
+}
+
+async function request<T>(url: string, init?: RequestInit, receipt?: Receipt<T>): Promise<T> {
+  let response
+  try {
+    response = await fetch(url, { ...init, cache: 'no-store' })
+  } catch {
+    throw new ApiError(0, null)
+  }
+  if (receipt?.status === 204 && response.status === 204) return undefined as T
+  const body: unknown = await response.json().catch(() => null)
+  if (response.ok && receipt && (response.status !== receipt.status || !receipt.validate?.(body))) {
+    throw new ApiError(response.status, null, true)
+  }
+  if (!response.ok || body === null) {
+    const problem = isProblem(body) ? body : null
+    throw new ApiError(response.status, problem)
+  }
+  return body as T
+}
+
+const record = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value && typeof value === 'object' && !Array.isArray(value))
+const text = (value: unknown) => typeof value === 'string'
+const identifier = (value: unknown) => typeof value === 'string' && value.length > 0
+const positiveInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const nullableText = (value: unknown) => value === null || text(value)
+const nullableCount = (value: unknown) => value === null || value === 0 || positiveInteger(value)
+
+function isProblem(value: unknown): value is Problem {
+  return record(value) && identifier(value.code) && text(value.message) && identifier(value.request_id)
+    && typeof value.retryable === 'boolean' && Array.isArray(value.items) && value.items.every(text)
+}
+
+function isRun(value: unknown): value is Run {
+  return record(value) && identifier(value.run_id) && typeof value.status === 'string'
+    && ['queued', 'running', 'ready', 'failed', 'incomplete', 'cancelled'].includes(value.status)
+    && nullableText(value.version_name) && nullableText(value.phase)
+    && identifier(value.created_at) && nullableText(value.finished_at) && typeof value.cancel_requested === 'boolean'
+}
+
+function isChat(value: unknown): value is Chat {
+  return record(value) && identifier(value.chat_id) && identifier(value.run_id)
+    && text(value.title) && identifier(value.updated_at)
+}
+
+function isLocator(value: unknown) {
+  return record(value) && positiveInteger(value.start) && positiveInteger(value.end)
+    && value.start <= value.end && text(value.excerpt)
+}
+
+function isEvidence(value: unknown): value is Evidence {
+  return record(value) && identifier(value.cid) && identifier(value.doc_id)
+    && isLocator(value.zh) && (value.original === null || isLocator(value.original))
+    && nullableText(value.as_of) && nullableText(value.basis)
+}
+
+export function isAnswer(value: unknown, mode: Answer['mode']): value is Answer {
+  if (!record(value) || value.mode !== mode || !identifier(value.stream_id)
+    || typeof value.status !== 'string' || !['queued', 'running', 'done', 'failed', 'stopped'].includes(value.status)
+    || !Array.isArray(value.citations) || !value.citations.every(isEvidence)
+    || !nullableCount(value.elapsed_ms) || !nullableCount(value.tokens)
+    || !Array.isArray(value.trace) || !value.trace.every(identifier)) return false
+  if (value.status !== 'done') {
+    return value.answer === null && value.evidence === null && value.citations.length === 0
+      && (value.status === 'failed' ? isProblem(value.error) : value.error === null)
+  }
+  if (!identifier(value.answer) || value.error !== null) return false
+  const count = value.citations.length
+  if (new Set(value.citations.map(citation => citation.cid)).size !== count) return false
+  switch (value.evidence) {
+    case 'unverified': return true // 无引用或有部分未核验，已核验的部分仍可查看。
+    case 'cited':
+    case 'supported':
+    case 'partial':
+    case 'conflict': return count > 0
+    case 'missing':
+    case 'clarify': return count === 0
+    default: return false
+  }
+}
+
+function isTurn(value: unknown): value is Turn {
+  if (!record(value) || !identifier(value.chat_id) || !positiveInteger(value.turn_no) || !identifier(value.question)
+    || (value.resolved_question !== null && !identifier(value.resolved_question)) || !isAnswer(value.wiki, 'wiki')) return false
+  const hasGap = value.wiki.status === 'done' && (value.wiki.evidence === 'partial' || value.wiki.evidence === 'missing')
+  if (hasGap ? !identifier(value.gap) : value.gap !== null) return false
+  return value.raw === null || (['done', 'failed', 'stopped'].includes(value.wiki.status)
+    && isAnswer(value.raw, 'raw') && value.wiki.stream_id !== value.raw.stream_id)
+}
+
+function json(method: 'POST' | 'PATCH', body?: object, key?: string): RequestInit {
+  const headers = new Headers()
+  if (key) headers.set('Idempotency-Key', key)
+  if (!body) return { method, headers }
+  headers.set('Content-Type', 'application/json')
+  return { method, headers, body: JSON.stringify(body) }
+}
+
+export function actionKey() {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16).padStart(8, '0')).join('')
+}
+
+export function buildForm(input: Build) {
+  if (input.confirmed !== true) throw new Error('提交构建前必须确认资料可以外发。')
+  const form = new FormData()
+  form.append('confirmed', 'true')
+  if (input.sample_id !== undefined) form.append('sample_id', input.sample_id)
+  if (input.base_run_id !== undefined) {
+    form.append('base_run_id', input.base_run_id)
+    for (const id of input.keep_ids?.length ? input.keep_ids : ['']) form.append('keep_ids', id)
+  }
+  for (const file of input.files ?? []) form.append('files', file)
+  if (input.version_name) form.append('version_name', input.version_name)
+  return form
+}
+
+const run = (id: string) => `/runs/${encodeURIComponent(id)}`
+const chat = (id: string) => `/chats/${encodeURIComponent(id)}`
+const turn = (id: string, no: number) => `${chat(id)}/turns/${no}`
+
+export const api = {
+  samples: () => request<Samples>(endpoint('/samples')),
+  runs: () => request<Runs>(endpoint('/runs')),
+  run: (id: string) => request<RunDetail>(endpoint(run(id))),
+  build: (input: Build, key: string) => request<Run>(endpoint('/runs'), {
+    method: 'POST', headers: { 'Idempotency-Key': key }, body: buildForm(input),
+  }, { status: 202, validate: isRun }),
+  renameVersion: (id: string, name: string) => request<Run>(endpoint(run(id)), json('PATCH', { name }),
+    { status: 200, validate: (value): value is Run => isRun(value) && value.run_id === id }),
+  cancel: (id: string, key: string) => request<Run>(endpoint(`${run(id)}/cancel`), json('POST', undefined, key),
+    { status: 202, validate: (value): value is Run => isRun(value) && value.run_id === id }),
+  runEvents: (id: string, after: number) => endpoint(`${run(id)}/events`, { after }),
+  text: (id: string, doc: string, lang: Text['lang']) =>
+    request<Text>(endpoint(`${run(id)}/documents/${encodeURIComponent(doc)}`, { lang })),
+  citation: (id: string, citation: string) => request<Evidence>(endpoint(`${run(id)}/citations/${encodeURIComponent(citation)}`)),
+  pages: (id: string, q = '') => request<Pages>(endpoint(`${run(id)}/pages`, q ? { q } : {})),
+  page: (id: string, page: string) => request<Page>(endpoint(`${run(id)}/pages/${encodeURIComponent(page)}`)),
+  gaps: (id: string) => request<Gaps>(endpoint(`${run(id)}/gaps`)),
+  chats: (id: string) => request<Chats>(endpoint('/chats', { run_id: id })),
+  chat: (id: string) => request<Chat>(endpoint(chat(id))),
+  newChat: (id: string, key: string) => request<Chat>(endpoint('/chats'), json('POST', { run_id: id }, key),
+    { status: 201, validate: (value): value is Chat => isChat(value) && value.run_id === id }),
+  renameChat: (id: string, name: string) => request<Chat>(endpoint(chat(id)), json('PATCH', { name }),
+    { status: 200, validate: (value): value is Chat => isChat(value) && value.chat_id === id }),
+  deleteChat: (id: string) => request<void>(endpoint(chat(id)), { method: 'DELETE' }, { status: 204 }),
+  sources: (id: string) => request<Sources>(endpoint(`${chat(id)}/sources`)),
+  turns: async (id: string): Promise<Turns> => {
+    const value: unknown = await request(endpoint(`${chat(id)}/turns`))
+    if (!Array.isArray(value) || !value.every(item => isTurn(item) && item.chat_id === id)) {
+      throw new Error('会话轮次无法核对。')
+    }
+    return value
+  },
+  turn: async (id: string, no: number): Promise<Turn> => {
+    const value: unknown = await request(endpoint(turn(id, no)))
+    if (!isTurn(value) || value.chat_id !== id || value.turn_no !== no) throw new Error('轮次详情无法核对。')
+    return value
+  },
+  ask: (id: string, input: Ask, key: string) => request<Turn>(endpoint(`${chat(id)}/turns`), json('POST', input, key),
+    { status: 202, validate: (value): value is Turn => isTurn(value) && value.chat_id === id }),
+  compare: (id: string, no: number, key: string) =>
+    request<Turn>(endpoint(`${turn(id, no)}/compare`), json('POST', undefined, key), {
+      status: 202,
+      validate: (value): value is Turn => isTurn(value) && value.chat_id === id && value.turn_no === no && value.raw !== null,
+    }),
+  stop: (id: string, no: number, stream: string, key: string) =>
+    request<Turn>(endpoint(`${turn(id, no)}/stop`, { stream_id: stream }), json('POST', undefined, key), {
+      status: 202,
+      validate: (value): value is Turn => isTurn(value) && value.chat_id === id && value.turn_no === no
+        && (value.wiki.stream_id === stream || value.raw?.stream_id === stream),
+    }),
+  answerEvents: (id: string, no: number, stream: string, after: number) =>
+    endpoint(`${turn(id, no)}/events`, { stream_id: stream, after }),
+  archives: () => request<Archives>(endpoint('/archives')),
+}

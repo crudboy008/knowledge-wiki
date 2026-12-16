@@ -1,0 +1,179 @@
+"""真实首轮档案仅作只读夹具，模拟后续核查不调用外部模型。"""
+
+import asyncio
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from backend.tests.test_knowledge import Command, KnowledgeFixtureModel, Script
+from backend.wiki.application.build_ports import Progress, StageTask
+from backend.wiki.application.build_records import recording
+from backend.wiki.domain.materials import PreparedRun, SourceInput, digest
+from backend.wiki.domain.preparation import prepare_batches, prepare_document
+from backend.wiki.infrastructure.material_files import SourceManifest, write_preparation, write_snapshots
+from backend.wiki.runtime.knowledge import KnowledgeWorker
+from backend.wiki.runtime.loop import ToolLoop
+from backend.wiki.runtime.protocol import RuntimeFailure
+
+
+_SOURCE = (Path(__file__).resolve().parents[2] / "artifacts/evaluations/银行制度14份81题/首轮/data/runs"
+           / "r-585ac75f8a20431581d838f87af550dd")
+_ORGANIZER_SOURCE = _SOURCE.parents[2] / "核查接续/data/runs" / _SOURCE.name
+
+
+class _ReadOnlyContinuation(KnowledgeFixtureModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: list[Command] = []  # 本次核查必须重新取得的知识页查读回执。
+
+    def _stage(self, role: str, task: dict[str, Any]) -> Script:
+        if role == "organizer":
+            yield from self._organizer()
+            return
+        self._require_fixture(role == "analyzer")
+        answer, = yield (("read_lines", task["规范读取入口"]),)
+        self._require_fixture(answer["ok"])
+        for part in task["本批入口"]:
+            for start in range(part["start"], part["end"] + 1, 30):
+                args = {"scope": "raw", "target": part["doc_id"], "start": start, "end": min(start + 29, part["end"])}
+                answer, = yield (("read_lines", args),)
+                self._require_fixture(answer["ok"])
+        for start in range(0, len(self.reads), 6):
+            answers = yield tuple(self.reads[start:start + 6])
+            self._require_fixture(all(answer["ok"] for answer in answers))
+        yield (("finish", {"result": {}}),)
+
+    def _organizer(self) -> Script:
+        issues = yield from self._issues()
+        pages = yield from self._pages()
+        reads: list[Command] = []
+        for page in pages:
+            for start in range(1, page["line_count"] + 1, 30):
+                reads.append(("read_lines", {"scope": "wiki", "target": page["page_id"], "start": start,
+                                             "end": min(start + 29, page["line_count"])}))
+        for start in range(0, len(reads), 3):
+            answers = yield tuple(reads[start:start + 3])
+            self._require_fixture(all(answer["ok"] for answer in answers))
+        challenged = {issue["related_issue"] for issue in issues if issue["related_issue"] is not None}
+        yield (("finish", {"result": {
+            "pages": [page["page_id"] for page in pages],
+            "issues": [q["issue_id"] for q in issues if q["outcome"] != "resolved" or q["issue_id"] in challenged],
+        }}),)
+
+
+@unittest.skipUnless((_SOURCE / "records/trace.jsonl").is_file(), "本机没有真实评测首轮失败档案")
+class ResolvedRestoreTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        sources = SourceManifest.model_validate_json((_SOURCE / "sources.json").read_bytes())
+        documents = tuple(prepare_document(doc.doc_id, SourceInput(doc.name, (_SOURCE / doc.snapshot.path).read_bytes()),
+                                           batch_chars=doc.batch_chars) for doc in sources.documents)
+        self.run_input: PreparedRun = prepare_batches(_SOURCE.name, documents, batch_chars=6000)
+        self.target = Path(self.enterContext(TemporaryDirectory()))
+        write_snapshots(self.target, self.run_input)
+        write_preparation(self.target, self.run_input)
+        self.model = _ReadOnlyContinuation()
+
+        async def emit(_: Progress) -> None:
+            pass
+
+        self.worker = KnowledgeWorker(ToolLoop(self.model), self.run_input, self.target / "text", self.target / "wiki", emit)
+
+    async def test_restores_and_executes_only_pending_analyzer(self) -> None:
+        before = {_SOURCE / name: digest((_SOURCE / name).read_bytes())
+                  for name in ("report.json", "events.jsonl", "records/trace.jsonl")}
+        records: list[tuple[str, dict[str, object]]] = []
+        with recording(lambda kind, data: records.append((kind, data))):
+            self.worker.restore_resolved(_SOURCE)
+        kind, restored = records[0]
+        self.assertEqual(kind, "接续恢复已解疑候选")
+        self.assertEqual(restored["checkpoint_seq"], 1136)
+        self.assertEqual(restored["carried_sequences"], [1665, 1667, 1673, 1675, 1723, 1758, 1768, 1769, 1770])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(self.model.requests, [])
+
+        audit = self.worker.audit()
+        self.assertEqual(audit.digests, restored["snapshot"])
+        self.assertEqual(list(audit.issues), json.loads((_SOURCE / "report.json").read_bytes())["issues"])
+        self.assertEqual(len(audit.issues), 12)
+        self.assertFalse(audit.checked)
+        self.assertTrue(all(digest(path.read_bytes()) == expected for path, expected in before.items()))
+        with self.assertRaises(RuntimeFailure):
+            await self.worker.execute(StageTask("resolver", "已完成的解疑", None, 1), asyncio.Event())
+        with self.assertRaises(RuntimeFailure):
+            await self.worker.execute(StageTask("extractor", "已完成的提取", "b0001", 1), asyncio.Event())
+        self.assertEqual(self.model.requests, [])
+
+        batch = self.run_input.batches[0]
+        evidence = {cid for part in batch.fragments for cid in part.citation_ids}
+        for page in json.loads(audit.pages)["pages"]:
+            if page["page_id"].startswith("questions-"):
+                continue
+            rows = [item["start"] for item in page["evidence"] if item["cid"] in evidence]
+            if rows:
+                for start in range(min(rows), max(rows) + 1, 30):
+                    self.model.reads.append(("read_lines", {"scope": "wiki", "target": page["page_id"],
+                                                           "start": start, "end": min(start + 29, max(rows))}))
+        await self.worker.execute(StageTask("analyzer", "按已恢复候选核查本批", batch.batch_id, 1), asyncio.Event())
+        self.assertEqual(self.worker.audit().checked, {part.fragment_id for part in batch.fragments})
+        self.assertEqual({request.role for request in self.model.requests}, {"analyzer"})
+        self.assertEqual(self.worker.audit().digests, restored["snapshot"])
+        await self.worker.execute(StageTask("organizer", "汇总实际通过的一批核查", None, 1, (batch.batch_id,)), asyncio.Event())
+        self.assertFalse(self.worker.audit().failures)
+        self.assertEqual({request.role for request in self.model.requests}, {"analyzer", "organizer"})
+        self.assertTrue(any("处置依据定位" in page.read_text("utf-8")
+                            for page in (self.target / "wiki/open_questions").glob("*.md")))
+
+    def test_mismatched_input_rejected_before_writing_wiki(self) -> None:
+        path = self.target / "source/d0001/zh.input"
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "实际资料字节不同"):
+            self.worker.restore_resolved(_SOURCE)
+        self.assertFalse((self.target / "wiki").exists())
+        self.assertEqual(self.model.requests, [])
+
+    @unittest.skipUnless((_ORGANIZER_SOURCE / "records/trace.jsonl").is_file(), "本机没有整理中断档案")
+    async def test_continues_existing_organizer_after_all_checks(self) -> None:
+        before = {_ORGANIZER_SOURCE / name: digest((_ORGANIZER_SOURCE / name).read_bytes())
+                  for name in ("report.json", "events.jsonl", "records/trace.jsonl")}
+        records: list[tuple[str, dict[str, object]]] = []
+        with recording(lambda kind, data: records.append((kind, data))):
+            self.worker.restore_organizing(_ORGANIZER_SOURCE)
+        kind, restored = records[0]
+        self.assertEqual(kind, "接续恢复整理候选")
+        self.assertEqual(restored["checkpoint_seq"], 3123)
+        self.assertEqual(len(records), 1)
+        audit = self.worker.audit()
+        self.assertEqual(audit.digests, restored["snapshot"])
+        self.assertEqual(len(audit.digests), 61)
+        self.assertEqual(audit.extracted, audit.checked)
+        self.assertEqual(len(audit.checked), 14)
+        self.assertEqual(list(audit.issues), json.loads((_ORGANIZER_SOURCE / "report.json").read_bytes())["issues"])
+        self.assertEqual(audit.failures, ("全局整理尚未通过候选校验",))
+
+        stop = asyncio.Event()
+        with self.assertRaises(RuntimeFailure):
+            await self.worker.execute(StageTask("analyzer", "已完成的核查", "b0001", 1), stop)
+        with self.assertRaises(RuntimeFailure):
+            await self.worker.execute(StageTask("organizer", "未经校验的整理尝试", None, 2), stop)
+        self.assertEqual(self.model.requests, [])
+        organizer = StageTask("organizer", "继续同一次整理", None, 1, tuple(batch.batch_id for batch in self.run_input.batches))
+        with recording(lambda kind, data: records.append((kind, data))):
+            await self.worker.execute(organizer, stop)
+        self.assertFalse(self.worker.audit().failures)
+        self.assertEqual({request.role for request in self.model.requests}, {"organizer"})
+        prompt = json.loads(str(self.model.requests[0].messages[1]["content"]))["同一整理尝试接续"]
+        self.assertEqual(prompt["已提交编辑的页面"], ["metrics-d0007", "escalations"])
+        self.assertEqual(sorted(prompt["已成功工具次数（不含重放）"].values()), [1, 2, 4, 63])
+        self.assertIn("追加时省略起止行", prompt["上次编辑拒绝"])
+        self.assertTrue(all(digest(path.read_bytes()) == expected for path, expected in before.items()))
+        self.assertTrue(all(data.get("operation") != "初始化候选" for _, data in records))
+        with self.assertRaises(RuntimeFailure):
+            await self.worker.execute(organizer, stop)
+
+    def test_organizer_restore_requires_completed_analyzers(self) -> None:
+        with self.assertRaisesRegex(ValueError, "核查仍有中断批次"):
+            self.worker.restore_organizing(_SOURCE)
+        self.assertFalse((self.target / "wiki").exists())
+        self.assertEqual(self.model.requests, [])

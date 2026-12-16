@@ -1,0 +1,23 @@
+{
+  "name": "knowledge-wiki-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "node": "24.14.0", "npm": "11.12.1" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "build": "npm run typecheck && vite build"
+  },
+  "dependencies": {
+    "dompurify": "3.5.1",
+    "marked": "17.0.6"
+  },
+  "devDependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "yaml": "^2.8.2",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  }
+}

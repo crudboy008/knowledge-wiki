@@ -1,0 +1,18 @@
+# 2026-12-16 · 依据 12《银行制度评测交接提示词》。仅在 WIKI_BANK_EVAL（独立评测开关）为 1 时加载。
+# 由本机 Magpie 转发到 OpenCode Go 订阅渠道。响应档位仅以上游回显为准。
+model: opencode-go/deepseek-v4.1-flash  # DeepSeek V4.1 Flash（常规版）的固定路由。
+roles:                             # 运行期角色
+  builder:                         # 构建规划
+    reasoning_effort: high         # 推理强度（高）
+  extractor:                       # 知识提取
+    reasoning_effort: high         # 推理强度（高）
+  resolver:                        # 解疑与冲突消解
+    reasoning_effort: high         # 推理强度（高）
+  analyzer:                        # 知识核查
+    reasoning_effort: high         # 推理强度（高）
+  organizer:                       # 知识整理
+    reasoning_effort: high         # 推理强度（高）
+  analyst:                         # 知识库问答
+    reasoning_effort: high         # 推理强度（高）
+  baseline:                        # 原文对照角色的配置定义，本轮评测不发起原文对照
+    reasoning_effort: high         # 推理强度（高）

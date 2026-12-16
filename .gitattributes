@@ -1,0 +1,4 @@
+# 冻结评测文件按原始字节留存，避免换行符转换导致摘要核验失败。
+benchmarks/** -text
+scripts/bank_judge.py -text
+scripts/银行制度评测报告模板.html -text
