@@ -3,7 +3,7 @@ import type { Answer, AnswerEvent, Chat, Doc, Evidence, Sources, Turn, Turns } f
 import { connectStream } from './api/stream'
 import { button, Dialog, icon, loading, node, pressed, problem } from './dom'
 import { markdown } from './markdown'
-import { modelUnavailable, readModelRoute } from './model-route'
+import { readModelRoute } from './model-route'
 import { documentReader, evidenceReader } from './reading'
 
 const isActive = (answer: Answer | null | undefined) => answer?.status === 'queued' || answer?.status === 'running'
@@ -315,7 +315,7 @@ export class Conversation {
     send.setAttribute('aria-label', '发送问题')
     send.append(icon('send'))
     const consent = node('label', 'check compose-consent', confirm, '我确认问题可外发')
-    const outbound = this.model.ready ? `问题将发送至${this.model.destination}。` : modelUnavailable
+    const outbound = this.model.ready ? `问题将发送至${this.model.destination}。` : this.model.unavailable
     consent.title = outbound
     form.append(input, node('div', 'row', node('div', 'consent',
       consent, node('small', '', outbound)), send))

@@ -2,3 +2,5 @@
 benchmarks/** -text
 scripts/bank_judge.py -text
 scripts/银行制度评测报告模板.html -text
+
+启动演示.cmd text eol=crlf

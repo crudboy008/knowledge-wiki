@@ -4,7 +4,7 @@ import { connectStream } from './api/stream'
 import { buildProgress, isBuildEvent, roleName } from './build-progress'
 import { isBuildUsage, modelUsagePanel } from './build-usage'
 import { button, dateTime, Dialog, icon, loading, node, problem } from './dom'
-import { modelUnavailable, readModelRoute } from './model-route'
+import { readModelRoute } from './model-route'
 import { uncheckedLabel, uncheckedNotice, uncheckedRanges } from './unchecked'
 
 export const runLabels: Record<Run['status'], string> = {
@@ -164,7 +164,7 @@ export class Builds {
         const names = [...docs.map(doc => doc.name), ...files.map(file => file.name)]
         outbound.replaceChildren(node('strong', '', '核对外发资料'),
           node('p', this.model.ready ? 'muted' : 'notice', this.model.ready
-            ? `公开或合成资料的正文将发送至${this.model.destination}。` : modelUnavailable),
+            ? `公开或合成资料的正文将发送至${this.model.destination}。` : this.model.unavailable),
           names.length ? node('ul', 'plain-list', ...names.map(name => node('li', '', name))) : node('p', 'muted', '请先选择资料。'),
           node('label', 'check', confirm, '我确认清单内资料均可外发'),
         )
@@ -551,7 +551,7 @@ export class Builds {
         const retry = button('重新选材构建', () => this.choose(undefined, detail), 'chip')
         retry.disabled = !this.model.ready
         actions.append(retry)
-        if (!this.model.ready) actions.append(node('p', 'notice', modelUnavailable))
+        if (!this.model.ready) actions.append(node('p', 'notice', this.model.unavailable))
       }
       const status = this.streamState.get(id)
       wrap.append(this.back(), node('div', 'row', node('h1', '', `构建 #${id}`), runBadge(run),

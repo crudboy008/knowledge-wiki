@@ -247,13 +247,20 @@ test('构建外发提示采用页面配置，缺少密钥时选材仍可读且�
   const dialog = { show: (_, content) => { form = content; form.isConnected = true }, close() {} }
 
   const destination = 'DeepSeek 官方 API · DeepSeek V4.1 Flash'
-  for (const [route, ready, wording] of [
-    [destination, 'true', destination],
-    [destination, 'false', '填写本机 .env 后重启服务。已有知识可阅读。'],
-    [undefined, undefined, '当前配置的模型服务'],
+  const magpieUnavailable = 'Magpie 或 OpenCode Go 暂不可用。已有知识可阅读。'
+  for (const [route, ready, unavailable, wording] of [
+    [destination, 'true', undefined, destination],
+    [destination, 'false', undefined, '填写本机 .env 后重启服务。已有知识可阅读。'],
+    ['Magpie → OpenCode Go', 'false', magpieUnavailable, magpieUnavailable],
+    [undefined, undefined, undefined, '当前配置的模型服务'],
   ]) {
+    const metadata = {
+      'meta[name="wiki-model-route"]': route,
+      'meta[name="wiki-model-ready"]': ready,
+      'meta[name="wiki-model-unavailable"]': unavailable,
+    }
     document.querySelector = selector => {
-      const content = selector.includes('wiki-model-route') ? route : ready
+      const content = metadata[selector]
       return content ? { content } : null
     }
     new Builds(host, dialog).choose()

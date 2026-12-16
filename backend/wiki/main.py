@@ -87,10 +87,15 @@ def create_app(
     reading: ReadingService | None = None  # 只允许访问经复验的已发布包。
 
     model_ready = False  # 仅表示当前渠道具备发送条件，不代表曾联网验证。
+    unavailable_message = (
+        "Magpie 或 OpenCode Go 暂不可用。请确认本机代理和订阅后重启演示。已有知识可阅读。"
+        if BANK_EVAL
+        else "DeepSeek V4.1 Flash 官方密钥未配置，填写本机 .env 后重启服务。已有知识可阅读。"
+    )
 
     def check_model() -> None:
         if not model_ready:
-            raise BuildError(403, "ACCESS_DENIED", "未配置 DeepSeek 官方密钥。请填写本机 .env 后重启服务。")
+            raise BuildError(403, "ACCESS_DENIED", unavailable_message)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -188,7 +193,8 @@ def create_app(
             raise HTTPException(status_code=503, detail="前端尚未构建，构建完成后请重启服务。")
         # 向页面传递固定渠道显示名和可用状态，不传递凭据、网关地址或配置文件。
         meta = (f'<meta name="wiki-model-route" content="{escape(ROUTE_LABEL)}">'
-                f'<meta name="wiki-model-ready" content="{str(model_ready).lower()}">')
+                f'<meta name="wiki-model-ready" content="{str(model_ready).lower()}">'
+                f'<meta name="wiki-model-unavailable" content="{escape(unavailable_message)}">')
         html = INDEX_FILE.read_text(encoding="utf-8").replace("</head>", meta + "</head>", 1)
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
