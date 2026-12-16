@@ -164,6 +164,111 @@ function control(root, label) {
 }
 
 const finalEvent = samples.answer_done.payload
+const previewEvent = (seq, delta) => ({
+  ...samples.answer_first_delta.payload, seq, kind: 'preview', delta,
+})
+
+test('知识库标题在主区域和对照抽屉使用同一标志，预览仅以文本追加、撤回并由正文替换', async context => {
+  const { connections } = localStream(context)
+  const raw = samples.comparison_done_event.payload.result
+  const view = conversation({ ...running, raw })
+  const talk = localTalk(context, view)
+  view.side = document.createElement('section')
+  view.drawer = { kind: 'comparison', turn: running.turn_no, mode: 'raw' }
+  context.mock.method(api, 'turn', async () => ({ ...done, raw }))
+  view.resume()
+  view.render()
+  const progress = root => root.descendants.find(child => child.className === 'reply preview')
+  const titles = root => root.descendants.filter(child => child.className === 'answer-label')
+  const [connection] = connections
+
+  for (const title of [...titles(talk), titles(view.side)[0]]) {
+    assert.equal(title.textContent, '知识库回答')
+    assert.equal(title.descendants.find(child => child.tag === 'img').src, '/assets/wiki.png')
+    assert.equal(title.descendants.find(child => child.tag === 'img').alt, '')
+  }
+  assert.equal(titles(view.side)[1].textContent, '原文对照')
+  assert.equal(titles(view.side)[1].descendants.length, 0)
+
+  connection.deliver(previewEvent(1, '<b>临时文字</b>'))
+  connection.deliver(previewEvent(1, '重复序号'))
+  connection.deliver(previewEvent(2, '\n下一段 [1]'))
+  for (const root of [talk, view.side]) {
+    assert.equal(progress(root).textContent, '<b>临时文字</b>\n下一段 [1]')
+    assert.equal(progress(root).descendants.length, 0)
+    assert.match(root.textContent, /生成中的文字 · 待核验/)
+  }
+  connection.deliver(previewEvent(3, null))
+  assert.equal(progress(talk).textContent, '')
+  assert.equal(progress(view.side).textContent, '')
+  assert.match(talk.textContent, /处理中/)
+  connection.deliver(previewEvent(4, '另一段临时文字'))
+  connection.deliver({ ...samples.answer_first_delta.payload, seq: 5 })
+  connection.deliver({ ...samples.answer_next_delta.payload, seq: 6 })
+  assert.equal(progress(talk).textContent, '每股八美元。[1]')
+  assert.ok(!talk.textContent.includes('待核验'))
+
+  connection.deliver({ ...finalEvent, seq: 7 })
+  await settle()
+  assert.equal(progress(talk), undefined)
+  assert.equal(titles(talk)[0].descendants.find(child => child.tag === 'img').src, '/assets/wiki.png')
+  assert.deepEqual(view.turns, [{ ...done, raw }])
+})
+
+test('预览断线使用最后连续位置恢复，换流快照丢弃旧文字与迟到片段', async context => {
+  const { connections, timers } = localStream(context)
+  let latest = running
+  context.mock.method(api, 'turn', async () => latest)
+  const view = conversation()
+  const talk = localTalk(context, view)
+  view.resume()
+  view.render()
+  const [original] = connections
+  original.deliver(previewEvent(1, '第一段'))
+  original.deliver(previewEvent(3, '跳号'))
+  await settle()
+  assert.equal(view.activity.text, '第一段')
+  assert.match(talk.textContent, /正在恢复… 当前文字待核验。/)
+  const [timer, reconnect] = timers.entries().next().value
+  timers.delete(timer)
+  reconnect()
+  const second = connections[1]
+  assert.match(second.url, /after=1$/)
+  second.onopen()
+  second.deliver(previewEvent(2, '第二段'))
+  assert.equal(view.activity.text, '第一段第二段')
+  latest = { ...running, wiki: { ...running.wiki, stream_id: 'new-stream' } }
+  second.onerror()
+  await settle()
+  const third = connections[2]
+  assert.match(third.url, /stream_id=new-stream&after=0$/)
+  second.deliver(previewEvent(3, '已关闭连接的文字'))
+  third.deliver(previewEvent(1, '其他流的文字'))
+  assert.equal(view.activity.text, '')
+  third.deliver({ ...previewEvent(1, '新流的文字'), stream_id: 'new-stream' })
+  assert.equal(view.activity.text, '新流的文字')
+})
+
+for (const state of ['failed', 'stopped']) {
+  test(`知识侧${state === 'failed' ? '失败' : '停止'}快照清除预览并保留独立原文对照入口`, async context => {
+    const { connections } = localStream(context)
+    const terminal = samples[`answer_${state}`].payload
+    context.mock.method(api, 'turn', async () => ({ ...running, wiki: terminal.result }))
+    const view = conversation()
+    const talk = localTalk(context, view)
+    view.resume()
+    view.render()
+    connections[0].deliver(previewEvent(1, '不能进入历史的预览'))
+    assert.match(talk.textContent, /不能进入历史的预览/)
+    connections[0].deliver({ ...terminal, seq: 2 })
+    await settle()
+    assert.equal(view.activity, null)
+    assert.ok(!talk.textContent.includes('不能进入历史的预览'))
+    assert.equal(control(talk, '原文对照').disabled, false)
+    assert.deepEqual(view.turns, [{ ...running, wiki: terminal.result }])
+  })
+}
+
 const reportedConflict = {
   ...finalEvent.result,
   evidence: 'conflict',

@@ -12,6 +12,11 @@ const labels: Record<NonNullable<Answer['evidence']>, string> = {
   supported: '有依据', partial: '部分有依据', conflict: '存在冲突', missing: '本侧未找到', clarify: '需要澄清',
 }
 const modeName = (mode: Answer['mode']) => mode === 'wiki' ? '知识库回答' : '原文对照'
+const progressLabels = {
+  queued: '排队中', running: '处理中', preview: '生成中的文字 · 待核验', verified: '正在交付正文',
+}
+
+type ProgressNodes = { label: HTMLElement, text: HTMLElement }
 
 type Activity = {
   /** 正在呈现的原始轮次。 */
@@ -20,14 +25,21 @@ type Activity = {
   mode: Answer['mode']
   /** 服务端本次执行唯一标识。 */
   stream: string
-  /** 暂时正文，只供进行中的回答显示。 */
+  /** 流内当前可见文字，首次已核验增量替换临时预览。 */
   text: string
+  /** 排队、查证、临时预览或核验后交付正文的阶段。 */
+  phase: keyof typeof progressLabels
   /** 连接异常时展示的短说明，正常时为空。 */
   notice: string
   /** 连接关闭后等待用户重读当前会话。 */
   blocked: boolean
   /** 关闭当前只读订阅的方法。 */
   close: () => void
+}
+
+function progressLabel(activity: Activity) {
+  if (!activity.notice) return progressLabels[activity.phase]
+  return activity.phase === 'preview' ? activity.notice + ' 当前文字待核验。' : activity.notice
 }
 
 type Drawer =
@@ -90,10 +102,11 @@ export class Conversation {
   private rawError: { turn: number, error: unknown } | null = null
   /** 用户从证据或缺口入口定位到的原始轮次。 */
   private located: number | undefined
-  /** 主回答或原文对照详情显示的临时文本节点。 */
-  private preview: HTMLElement | null = null
-  /** 只在确有正文增量后将此侧标为生成中。 */
-  private previewLabel: HTMLElement | null = null
+  /** 主区域与查证栏各自的活动回答，窄屏可能同时呈现同一流。 */
+  private mainProgress: ProgressNodes | null = null
+  private drawerProgress: ProgressNodes | null = null
+  /** 对照栏收起时，在输入区上方展示其状态。 */
+  private rawProgressLabel: HTMLElement | null = null
   /** 桌面和窄屏共用的查证栏背景。 */
   private shade: HTMLButtonElement | null = null
   /** 收起查证栏后，始终可见的原文执行入口。 */
@@ -150,7 +163,7 @@ export class Conversation {
     this.activity = null
     this.target = this.talk = this.side = null
     this.rawControls = null
-    this.preview = this.previewLabel = null
+    this.mainProgress = this.drawerProgress = this.rawProgressLabel = null
     this.chat = null
     this.drawer = null
     this.sources = null
@@ -541,6 +554,7 @@ export class Conversation {
     if (!answer) return
     const activity: Activity = {
       turn: turn.turn_no, mode: answer.mode, stream: answer.stream_id, text: '', notice: '', blocked: false, close: () => {},
+      phase: answer.status === 'queued' ? 'queued' : 'running',
     }
     this.activity = activity
     const scope = this.revision
@@ -552,15 +566,20 @@ export class Conversation {
         const event = data as AnswerEvent
         if (event.chat_id !== turn.chat_id || event.turn_no !== turn.turn_no ||
           event.mode !== activity.mode || event.stream_id !== activity.stream) return 'ignore'
-        if (event.kind === 'delta') {
-          if (sequence !== after + 1 || typeof event.delta !== 'string' || !event.delta.length || event.result !== null) return 'recover'
-          activity.text += event.delta
-          if (this.previewLabel) this.previewLabel.textContent = '生成中'
-          if (this.preview) {
-            const atBottom = this.talk && this.talk.scrollHeight - this.talk.scrollTop - this.talk.clientHeight < 40
-            this.preview.textContent = activity.text
-            if (atBottom && this.talk && activity.mode === 'wiki') this.talk.scrollTop = this.talk.scrollHeight
+        if (event.kind === 'preview' || event.kind === 'delta') {
+          if (sequence !== after + 1 || event.result !== null) return 'recover'
+          const piece = event.delta
+          if (event.kind === 'preview' && activity.phase === 'verified') return 'recover'
+          if (event.kind === 'preview' && piece === null) {
+            activity.text = ''
+            activity.phase = 'running'
+          } else {
+            if (typeof piece !== 'string' || !piece.length) return 'recover'
+            if (event.kind === 'delta' && activity.phase !== 'verified') activity.text = ''
+            activity.text += piece
+            activity.phase = event.kind === 'preview' ? 'preview' : 'verified'
           }
+          this.renderProgress(activity)
           return 'advance'
         }
         const result = event.result
@@ -578,7 +597,11 @@ export class Conversation {
         if (!current()) return null
         if (updated.chat_id !== turn.chat_id || updated.turn_no !== turn.turn_no) throw new Error('轮次快照与当前回答不一致。')
         this.setTurn(updated)
-        if (rejected && after > 0 && current()) activity.text = ''
+        if (rejected && after > 0 && current()) {
+          activity.text = ''
+          const latest = activity.mode === 'wiki' ? updated.wiki : updated.raw
+          activity.phase = latest?.status === 'queued' ? 'queued' : 'running'
+        }
         this.render()
         return current() ? rejected ? 0 : after : null
       },
@@ -594,6 +617,19 @@ export class Conversation {
         this.render()
       },
     })
+  }
+
+  private renderProgress(activity: Activity) {
+    const talk = activity.mode === 'wiki' ? this.talk : null
+    const atBottom = talk && talk.scrollHeight - talk.scrollTop - talk.clientHeight < 40
+    const label = progressLabel(activity)
+    for (const progress of [this.mainProgress, this.drawerProgress]) {
+      if (!progress) continue
+      progress.label.textContent = label
+      progress.text.textContent = activity.text
+    }
+    if (this.rawProgressLabel && activity.mode === 'raw') this.rawProgressLabel.textContent = `原文对照 · ${label}`
+    if (talk && atBottom) talk.scrollTop = talk.scrollHeight
   }
 
   private async refreshTurn(chatId: string, number: number, scope: number) {
@@ -659,14 +695,23 @@ export class Conversation {
   private answer(turn: Turn, answer: Answer, comparisonCard = false) {
     const block = node('section', comparisonCard ? 'comparison-card' : 'answer')
     const mode = answer.mode
-    block.append(node('div', 'answer-label', modeName(mode)))
+    const title = node('div', 'answer-label')
+    if (mode === 'wiki') {
+      const image = node('img')
+      image.src = '/assets/wiki.png'
+      image.alt = ''
+      title.append(node('span', 'brand-mark', image))
+    }
+    title.append(modeName(mode))
+    block.append(title)
     if (isActive(answer)) {
-      const activity = this.activity?.stream === answer.stream_id ? this.activity : null
-      const label = node('span', 'tag', activity?.notice || (activity?.text ? '生成中' : answer.status === 'queued' ? '排队中' : '处理中'))
+      const activity = this.activity?.stream === answer.stream_id && this.activity.turn === turn.turn_no
+        && this.activity.mode === mode ? this.activity : null
+      const label = node('span', 'tag', activity ? progressLabel(activity) : answer.status === 'queued' ? '排队中' : '处理中')
       const text = node('p', 'reply preview', activity?.text ?? '')
       if (activity) {
-        this.preview = text
-        this.previewLabel = label
+        if (comparisonCard) this.drawerProgress = { label, text }
+        else this.mainProgress = { label, text }
       }
       block.append(label, text)
       const stop = button('停止生成', () => void this.stop(turn, answer), 'chip')
@@ -773,6 +818,7 @@ export class Conversation {
   private renderDrawer() {
     const side = this.side
     const drawer = this.drawer
+    this.drawerProgress = null
     if (!side) return
     side.hidden = !drawer
     if (this.shade) this.shade.hidden = !drawer
@@ -842,7 +888,7 @@ export class Conversation {
     if (!talk || !this.chat) return
     const top = talk.scrollTop
     const nearEnd = talk.scrollHeight - top - talk.clientHeight < 40
-    this.preview = this.previewLabel = null
+    this.mainProgress = null
     const items = this.turns.map(turn => {
       const bubble = node('p', `bubble${this.located === turn.turn_no ? ' located' : ''}`, turn.question)
       bubble.dataset.turn = String(turn.turn_no)
@@ -863,6 +909,7 @@ export class Conversation {
 
   private renderRawControls() {
     const controls = this.rawControls
+    this.rawProgressLabel = null
     if (!controls) return
     const turn = this.turns.find(item => isActive(item.raw))
     const raw = turn?.raw
@@ -871,7 +918,9 @@ export class Conversation {
     if (!turn || !raw || controls.hidden) return
     const stop = button('停止原文对照', () => void this.stop(turn, raw), 'chip')
     stop.disabled = this.pending
-    controls.append(node('span', 'muted', this.activity?.notice || (this.activity?.text ? '原文对照生成中' : '原文对照处理中')),
+    const label = this.activity ? progressLabel(this.activity) : raw.status === 'queued' ? '排队中' : '处理中'
+    this.rawProgressLabel = node('span', 'muted', `原文对照 · ${label}`)
+    controls.append(this.rawProgressLabel,
       button('查看生成中的对照', () => void this.compare(turn), 'chip'), stop)
     if (this.activity?.blocked) controls.append(button('重新读取回答状态', () => this.reload(), 'chip'))
   }

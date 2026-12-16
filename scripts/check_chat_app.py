@@ -78,15 +78,15 @@ def publish(data: Path) -> tuple[str, str]:
 
 
 class _BrowserScript(_Script):
-    """模型送出第一帧后检查页面仍在等待，终轮结束后才可显示正文。"""
+    """模型送出第一帧后暂停，让浏览器在终答前核对临时文字。"""
 
     ready = True  # 隔离测试不需要真实模型密钥。
 
     def __init__(self, citation: str) -> None:
         self.wiki_frame = Event()  # 模型已输出第一帧，正文尚未确定。
         self.raw_frame = Event()  # 原文模型已输出第一帧。
-        self.wiki_visible = Event()  # 浏览器已检查知识回答等待状态及整页刷新。
-        self.raw_visible = Event()  # 浏览器已检查原文侧等待状态及两侧隔离。
+        self.wiki_visible = Event()  # 浏览器已检查知识侧预览及整页刷新。
+        self.raw_visible = Event()  # 浏览器已检查原文侧预览及两侧隔离。
         ending = ANSWER_END.replace("[1]", f"[{citation}]")
         super().__init__(
             (ModelReply(calls=(_call(1, "read_lines", scope="wiki", target="_index", start=1, end=60),)),),
@@ -149,14 +149,21 @@ def check_browser(browser: Browser, base: str, script: _BrowserScript, run_id: s
         send.click()
         primary = page.locator(".answer")
         assert script.wiki_frame.wait(10)
-        expect(primary.locator(".preview")).to_have_text("")
+        expect(primary.locator(".preview")).to_have_text(WIKI_START)
+        expect(primary.locator(".tag")).to_have_text("生成中的文字 · 待核验")
+        primary_logo = primary.locator(".answer-label img")
+        expect(primary_logo).to_be_visible()
+        expect(primary_logo).to_have_attribute("src", "/assets/wiki.png")
+        expect(primary_logo).to_have_attribute("alt", "")
+        expect(primary_logo).not_to_have_js_property("naturalWidth", 0)
         expect(primary.get_by_role("button", name="查看引用 [1]", exact=True)).to_have_count(0)
         assert len(script.requests) == 3
 
         with page.expect_request(lambda request: urlsplit(request.url).path == events) as resumed:
             page.reload(wait_until="load")
         assert parse_qs(urlsplit(resumed.value.url).query)["after"] == ["0"]
-        expect(primary.locator(".preview")).to_have_text("")
+        expect(primary.locator(".preview")).to_have_text(WIKI_START)
+        expect(primary.locator(".tag")).to_have_text("生成中的文字 · 待核验")
         assert calls["GET", events] == 2
         assert len(script.requests) == 3
         page.screenshot(path=OUTPUT / "P7-chat-mock-生成中刷新.png")
@@ -165,6 +172,8 @@ def check_browser(browser: Browser, base: str, script: _BrowserScript, run_id: s
         inline = primary.get_by_role("button", name="查看引用 [1]", exact=True)
         expect(inline).to_be_visible()
         expect(primary.locator(".reply")).to_contain_text(WIKI_START + ANSWER_END)
+        expect(primary.locator(".preview")).to_have_count(0)
+        expect(primary_logo).to_be_visible()
         with page.expect_response(lambda response: urlsplit(response.url).path
                                   == f"/api/v1/runs/{run_id}/citations/{citation}") as proof:
             inline.click()
@@ -182,8 +191,18 @@ def check_browser(browser: Browser, base: str, script: _BrowserScript, run_id: s
         click(page, "原文对照")
         raw = page.locator(".side > .comparison-card")
         assert script.raw_frame.wait(10)
-        expect(raw.locator(".preview")).to_have_text("")
+        expect(raw.locator(".preview")).to_have_text(RAW_START)
+        expect(raw.locator(".tag")).to_have_text("生成中的文字 · 待核验")
+        expect(raw.locator(".answer-label img")).to_have_count(0)
         expect(primary.locator(".reply")).to_contain_text(WIKI_START + ANSWER_END)
+        page.set_viewport_size({"width": 390, "height": 844})
+        mobile_logo = page.locator(".side .mobile-knowledge .answer-label img")
+        expect(mobile_logo).to_be_visible()
+        expect(mobile_logo).to_have_attribute("src", "/assets/wiki.png")
+        expect(page.locator(".side .mobile-knowledge .answer-label")).to_have_text("知识库回答")
+        expect(raw.locator(".preview")).to_have_text(RAW_START)
+        page.screenshot(path=OUTPUT / "P7-chat-mock-窄屏对照生成中.png")
+        page.set_viewport_size({"width": 1440, "height": 900})
         assert len(script.requests) == 6
         script.raw_visible.set()
         expect(raw.locator(".reply")).to_contain_text(RAW_START + ANSWER_END)
@@ -207,7 +226,7 @@ def check_browser(browser: Browser, base: str, script: _BrowserScript, run_id: s
         assert WIKI_START not in json.dumps([r.messages for r in script.requests[3:]], ensure_ascii=False)
         assert not outside and not errors, (outside, errors)
         print(f"合成版本 {run_id}，会话 {chat_id}，第 1 轮，引用 {citation}")
-        print("中间文字隔离、生成中刷新后的只读重接、双语行段、双侧结果、会话资料分类与原轮高亮通过。")
+        print("临时文字、刷新的只读重接、桌面及窄屏标题标志、双语行段、双侧结果、会话资料分类与原轮高亮通过。")
         print("浏览器实测：1 次新建、1 次提问、1 次对照、3 次流订阅，内存桩 6 次（两侧各 3 次）。")
         print("生成中和完成后各刷新 1 次，引用阅读及再次打开对照结果均未新增模型桩请求。")
     finally:

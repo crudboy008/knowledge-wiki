@@ -43,10 +43,12 @@ class InquiryText:
     def __init__(
         self, emit: Callable[[str], Awaitable[None]], checkpoint: Callable[[], None],
         verify_citations: Callable[[tuple[str, ...]], Awaitable[tuple[Evidence, ...]]],
+        *, preview: Callable[[str | None], Awaitable[None]] | None = None,
     ) -> None:
         self._emit = emit  # 最后一轮和引证都核实后交付正文。
         self._checkpoint = checkpoint  # 检查本侧停止和总时限。
         self._verify_citations = verify_citations  # 检查本侧查读回执及当前发布版本。
+        self._preview = preview  # 暂时显示普通正文，带工具回执时清除。
         self._frames: list[str] = []  # 只暂存本轮普通文本，用于核对完整回执。
         self.result: ParsedAnswer | None = None  # 仅最终回执交付完成时设置。
 
@@ -56,6 +58,15 @@ class InquiryText:
     async def feed(self, delta: str) -> None:
         self._checkpoint()
         self._frames.append(delta)
+        if delta and self._preview is not None:
+            await self._preview(delta)
+
+    async def discard_round(self) -> None:
+        if self._preview is not None and any(self._frames):
+            self._checkpoint()
+            await self._preview(None)
+            self._checkpoint()
+        self._frames.clear()
 
     async def close_round(self, content: str | None) -> JsonObject:
         self._checkpoint()
