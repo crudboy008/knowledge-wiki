@@ -193,7 +193,9 @@ class ConcurrentBudgetTests(unittest.IsolatedAsyncioTestCase):
         async def handle(_: httpx.Request) -> httpx.Response:
             return httpx.Response(200, stream=stream)
 
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "backend.wiki.runtime.gateway.MODEL", OFFICIAL_MODEL,
+        ), patch("backend.wiki.runtime.protocol.MODEL", OFFICIAL_MODEL):
             config = Path(directory) / "合成路由.yaml"
             config.write_text(json.dumps({
                 "model": OFFICIAL_MODEL, "roles": {role: {"reasoning_effort": "high"} for role in ROLES},

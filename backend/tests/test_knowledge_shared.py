@@ -7,12 +7,12 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
-from backend.tests.test_knowledge import KnowledgeFixtureModel
+from backend.tests.test_knowledge import KnowledgeFixtureModel, LegacyKnowledgeWorker
 from backend.wiki.application.build_ports import Progress
 from backend.wiki.domain.materials import BilingualMap, LineMapping, SourceInput, digest
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
 from backend.wiki.runtime.files import FileTools, PageInfo, PageSnapshot, ResolutionFailure, RuntimeContext, StaleRevision
-from backend.wiki.runtime.knowledge import KnowledgeWorker, _SharedAttempt
+from backend.wiki.runtime.knowledge import _SharedAttempt
 from backend.wiki.runtime.knowledge_editor import KnowledgeEditor, header, links_for, references
 from backend.wiki.runtime.knowledge_pages import initial_pages, issue_summaries, render_pages, snapshot_bytes, split_long_pages
 from backend.wiki.runtime.loop import ToolLoop, _tool_reason
@@ -50,7 +50,7 @@ class SharedKnowledgeTest(TestCase):
             pass
 
         model = KnowledgeFixtureModel()
-        self.worker = KnowledgeWorker(ToolLoop(model), self.prepared, self.raw, root / "wiki", emit)
+        self.worker = LegacyKnowledgeWorker(ToolLoop(model), self.prepared, self.raw, root / "wiki", emit)
         self.worker._files.initialize()
         self.worker._commit(initial_pages(), {}, "隔离夹具初始化")
         self.addCleanup(lambda: self.assertEqual(model.requests, []))
@@ -681,7 +681,7 @@ class SharedKnowledgeTest(TestCase):
         doc = self.prepared.documents[3]
         prepared = prepare_batches("fixture", (doc,), batch_chars=4)
         self.assertEqual(len(prepared.batches), 2)
-        self.worker = KnowledgeWorker(self.worker._loop, prepared, self.raw, self.raw.parent / "split", self.worker._emit)
+        self.worker = LegacyKnowledgeWorker(self.worker._loop, prepared, self.raw, self.raw.parent / "split", self.worker._emit)
         self.worker._files.initialize()
         self.worker._commit(initial_pages(), {}, "独立分段资料")
         for ordinal, batch in enumerate(prepared.batches, 1):

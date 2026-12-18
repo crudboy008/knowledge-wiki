@@ -186,7 +186,7 @@ class FragmentLimitsTest(unittest.TestCase):
                 self.assertEqual(data["citations"], evidence)
 
     def test_starbridge_fixture_has_four_pieces_in_one_actual_batch(self) -> None:
-        samples = json.loads((Path(__file__).parents[2] / "docs/06-07-修订公告契约样例.json").read_text(encoding="utf-8"))
+        samples = json.loads((Path(__file__).parents[2] / "contracts/examples/修订公告契约样例.json").read_text(encoding="utf-8"))
         documents, layouts = [], {}
         for item in samples["documents"]:
             key = item["doc_id"]

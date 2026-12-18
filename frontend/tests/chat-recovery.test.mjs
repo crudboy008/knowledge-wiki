@@ -14,11 +14,21 @@ function moduleUrl(path, imports = {}) {
 
 const clientUrl = moduleUrl('../src/api/client.ts')
 const domUrl = moduleUrl('../src/dom.ts', { './api/client': clientUrl })
-const { api, ApiError } = await import(clientUrl)
+const { api, ApiError, isAnswer } = await import(clientUrl)
 const { Conversation } = await import(moduleUrl('../src/chat.ts', {
   './api/client': clientUrl,
   './api/stream': moduleUrl('../src/api/stream.ts', { './client': clientUrl }),
   './dom': domUrl,
+  './chat-motion.css': scriptUrl(''),
+  './chat-timing': moduleUrl('../src/chat-timing.ts', { './dom': domUrl }),
+  './motion': scriptUrl(`import { node } from ${JSON.stringify(domUrl)}
+export function orb(state, startedAt) {
+  const ball = node('span', 'orb')
+  ball.dataset.motion = state
+  ball.dataset.started = startedAt
+  return ball
+}`),
+  './pager': moduleUrl('../src/pager.ts'),
   // 执行对话提供的引用匹配规则，Markdown 分词和净化由阅读用例另验。
   './markdown': scriptUrl(`import { button, node } from ${JSON.stringify(domUrl)}
 export function markdown(value, reference) {
@@ -37,7 +47,7 @@ export function markdown(value, reference) {
   './reading': scriptUrl(`import { node } from ${JSON.stringify(domUrl)}
 export const documentReader = null, evidenceReader = (run, citation) => node('p', '', run + ' / ' + citation)`),
 }))
-const samples = JSON.parse(readFileSync(new URL('../../docs/04-契约样例.json', import.meta.url), 'utf8'))
+const samples = JSON.parse(readFileSync(new URL('../../contracts/examples/接口契约样例.json', import.meta.url), 'utf8'))
 const chat = samples.chat_created.payload
 const running = samples.turn_running.payload
 const done = { ...running, wiki: samples.answer_done.payload.result }
@@ -65,7 +75,6 @@ test('密钥未配置时拦截提问、新对照及重试，保留已有对照�
   const compare = context.mock.method(api, 'compare', async () => assert.fail('不能发起对照'))
   const view = conversation({ ...done, raw: null })
   view.input = { value: '收购金额是多少？' }
-  view.confirm = { checked: true }
   view.send = {}
   view.updateComposer()
   assert.equal(view.send.disabled, true)
@@ -105,6 +114,7 @@ function localStream(context) {
     EventSource,
     navigator: { onLine: true },
     window: {
+      innerWidth: 1440, innerHeight: 900,
       setTimeout(fn) {
         timers.set(++timerNo, fn)
         return timerNo
@@ -130,13 +140,34 @@ function localTalk(context, view) {
     scrollTop = 0
     scrollHeight = 0
     clientHeight = 0
-    classList = { add: name => { this.className += ` ${name}` } }
+    classList = {
+      add: name => { this.className += ` ${name}` },
+      contains: name => this.className?.split(' ').includes(name),
+      toggle: () => {},
+    }
+    attributes = {}
+    attached = false
 
     constructor(tag) { super(); this.tag = tag }
-    append(...children) { this.children.push(...children) }
-    replaceChildren(...children) { this.children = children }
-    setAttribute() {}
+    append(...children) {
+      for (const child of children) if (child instanceof Element) child.parentElement = this
+      this.children.push(...children)
+    }
+    replaceChildren(...children) {
+      for (const child of this.children) if (child instanceof Element) child.parentElement = null
+      this.children = []
+      this.append(...children)
+    }
+    setAttribute(name, value) { this.attributes[name] = value }
     querySelector() { return null }
+    scrollIntoView() { this.scrolled = true }
+    closest(selector) {
+      const candidates = selector.split(', ').map(item => item.slice(1))
+      if (candidates.some(name => this.classList.contains(name))) return this
+      return this.parentElement?.closest(selector)
+    }
+    get isConnected() { return this.attached || Boolean(this.parentElement?.isConnected) }
+    getBoundingClientRect() { return this.bounds ?? { top: 1, bottom: 100, left: 1, right: 100, width: 99, height: 99 } }
     get childNodes() { return this.children }
     get descendants() { return this.children.flatMap(child => child instanceof Element ? [child, ...child.descendants] : []) }
     get textContent() {
@@ -144,7 +175,10 @@ function localTalk(context, view) {
     }
     set textContent(value) { this.replaceChildren(value) }
   }
-  const globals = { document: { createElement: tag => new Element(tag) }, requestAnimationFrame: fn => fn() }
+  const globals = {
+    document: { createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag), querySelector: () => null },
+    requestAnimationFrame: fn => fn(),
+  }
   for (const [name, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, name)
     Object.defineProperty(globalThis, name, { configurable: true, value })
@@ -162,6 +196,93 @@ function control(root, label) {
   assert.ok(found, `找不到按钮「${label}」`)
   return found
 }
+
+function mountComposer(context, view) {
+  localTalk(context, view)
+  view.target = document.createElement('main')
+  view.target.attached = true
+  view.mountChat()
+  const form = view.target.descendants.find(child => child.tag === 'form')
+  return {
+    form,
+    type(value) {
+      view.input.value = value
+      view.input.dispatchEvent(new Event('input'))
+    },
+    submit: () => form.dispatchEvent(new Event('submit', { cancelable: true })),
+  }
+}
+
+test('首问直接发送正文，空白、正在提交和生成中均拦截', async context => {
+  const { connections } = localStream(context)
+  const receipt = Promise.withResolvers()
+  const send = context.mock.method(api, 'ask', () => receipt.promise)
+  const view = conversation()
+  view.turns = []
+  const composer = mountComposer(context, view)
+  assert.match(composer.form.textContent, /问题将发送至当前配置的模型服务/)
+  assert.equal(view.input.rows, 1)
+  assert.equal(view.input.attributes['aria-describedby'], 'chat-compose-destination')
+  assert.doesNotMatch(composer.form.textContent, /回车发送|回车换行/)
+  assert.ok(!composer.form.descendants.some(child => child.type === 'checkbox'))
+  assert.equal(view.send.disabled, true)
+
+  composer.type(' \n\t ')
+  assert.equal(view.send.disabled, true)
+  composer.submit()
+  assert.equal(send.mock.callCount(), 0)
+
+  const question = '收购金额是多少？'
+  composer.type(` ${question}\n`)
+  assert.equal(view.send.disabled, false)
+  composer.submit()
+  assert.equal(view.send.disabled, true)
+  composer.submit()
+  assert.equal(send.mock.callCount(), 1)
+  assert.deepEqual(send.mock.calls[0].arguments.slice(0, 2), [chat.chat_id, { question }])
+
+  receipt.resolve({ ...running, question })
+  await settle()
+  assert.equal(view.input.value, '')
+  assert.equal(connections.length, 1)
+  composer.type('能给出处吗？')
+  assert.equal(view.send.disabled, true)
+  composer.submit()
+  assert.equal(send.mock.callCount(), 1)
+})
+
+test('提问回执和快照均不可读时停用发送，核对已受理轮次后只恢复订阅', async context => {
+  const { connections } = localStream(context)
+  const question = '收购金额是多少？'
+  const accepted = { ...running, question }
+  const send = context.mock.method(api, 'ask', async () => { throw new ApiError(0, null) })
+  let reachable = false
+  const turns = context.mock.method(api, 'turns', async () => {
+    if (!reachable) throw new ApiError(0, null)
+    return [accepted]
+  })
+  const view = conversation()
+  view.turns = []
+  const composer = mountComposer(context, view)
+  composer.type(question)
+  composer.submit()
+  await settle()
+
+  assert.match(view.talk.textContent, /回执待核实/)
+  assert.equal(view.input.value, question)
+  assert.equal(view.send.disabled, true)
+  composer.submit()
+  assert.equal(send.mock.callCount(), 1)
+
+  reachable = true
+  control(view.talk, '重试').dispatchEvent(new Event('click'))
+  await settle()
+  assert.equal(turns.mock.callCount(), 2)
+  assert.equal(send.mock.callCount(), 1)
+  assert.deepEqual(view.turns, [accepted])
+  assert.equal(view.input.value, '')
+  assert.equal(connections.length, 1)
+})
 
 const finalEvent = samples.answer_done.payload
 const previewEvent = (seq, delta) => ({
@@ -184,11 +305,10 @@ test('知识库标题在主区域和对照抽屉使用同一标志，预览仅�
 
   for (const title of [...titles(talk), titles(view.side)[0]]) {
     assert.equal(title.textContent, '知识库回答')
-    assert.equal(title.descendants.find(child => child.tag === 'img').src, '/assets/wiki.png')
-    assert.equal(title.descendants.find(child => child.tag === 'img').alt, '')
+    assert.equal(title.descendants.filter(child => child.className === 'orb').length, 1)
   }
   assert.equal(titles(view.side)[1].textContent, '原文对照')
-  assert.equal(titles(view.side)[1].descendants.length, 0)
+  assert.equal(titles(view.side)[1].descendants.filter(child => child.className === 'orb').length, 1)
 
   connection.deliver(previewEvent(1, '<b>临时文字</b>'))
   connection.deliver(previewEvent(1, '重复序号'))
@@ -201,7 +321,7 @@ test('知识库标题在主区域和对照抽屉使用同一标志，预览仅�
   connection.deliver(previewEvent(3, null))
   assert.equal(progress(talk).textContent, '')
   assert.equal(progress(view.side).textContent, '')
-  assert.match(talk.textContent, /处理中/)
+  assert.match(talk.textContent, /正在检索/)
   connection.deliver(previewEvent(4, '另一段临时文字'))
   connection.deliver({ ...samples.answer_first_delta.payload, seq: 5 })
   connection.deliver({ ...samples.answer_next_delta.payload, seq: 6 })
@@ -211,7 +331,7 @@ test('知识库标题在主区域和对照抽屉使用同一标志，预览仅�
   connection.deliver({ ...finalEvent, seq: 7 })
   await settle()
   assert.equal(progress(talk), undefined)
-  assert.equal(titles(talk)[0].descendants.find(child => child.tag === 'img').src, '/assets/wiki.png')
+  assert.equal(titles(talk)[0].descendants.find(child => child.className === 'orb').dataset.motion, 'idle')
   assert.deepEqual(view.turns, [{ ...done, raw }])
 })
 
@@ -247,6 +367,108 @@ test('预览断线使用最后连续位置恢复，换流快照丢弃旧文字�
   assert.equal(view.activity.text, '')
   third.deliver({ ...previewEvent(1, '新流的文字'), stream_id: 'new-stream' })
   assert.equal(view.activity.text, '新流的文字')
+})
+
+test('检索事件按轮、按侧默认收起，保持步骤顺序和纯文本，失败或停止后可回查', context => {
+  const stopped = samples.turn_stopped.payload
+  const raw = samples.comparison_done_event.payload.result
+  const failed = samples.answer_failed.payload.result
+  const turn = {
+    ...stopped,
+    wiki: { ...stopped.wiki, trace: ['旧摘要'], retrieval_events: [
+      { title: '知识侧搜索', detail: '搜索词：交易\n范围：知识库', call_id: 'wiki-read-1' },
+      { title: '知识侧读取', detail: '第 4–6 行\n<img src=x onerror=alert(1)>' },
+    ] },
+    raw: { ...failed, mode: 'raw', stream_id: raw.stream_id, retrieval_events: [
+      { title: '原文侧回执失败', detail: '游标无效。' },
+    ] },
+  }
+  const view = conversation(turn)
+  const talk = localTalk(context, view)
+  const side = view.side = document.createElement('section')
+  view.render()
+  assert.equal(side.hidden, true)
+  assert.match(talk.textContent, /已停止生成/)
+  control(talk, '检索过程').dispatchEvent(new Event('click'))
+  assert.equal(side.hidden, false)
+  assert.match(side.textContent, /知识侧搜索[\s\S]*知识侧读取/)
+  assert.match(side.textContent, /调用编号 wiki-read-1/)
+  assert.doesNotMatch(side.textContent, /原文侧回执失败|旧摘要/)
+  const read = side.descendants.filter(child => child.className === 'retrieval-detail')[1]
+  assert.equal(read.textContent, '第 4–6 行\n<img src=x onerror=alert(1)>')
+  assert.equal(read.descendants.length, 0)
+  const first = control(side, '1 · 知识侧搜索')
+  const second = control(side, '2 · 知识侧读取')
+  assert.equal(first.attributes['aria-expanded'], 'true')
+  assert.equal(second.attributes['aria-expanded'], 'false')
+  second.dispatchEvent(new Event('click'))
+  assert.equal(second.attributes['aria-expanded'], 'true')
+  assert.equal(read.parentElement.open, true)
+  assert.equal(read.parentElement.children[0].scrolled, true)
+  second.dispatchEvent(new Event('click'))
+  assert.equal(read.parentElement.open, false)
+
+  control(side, '收起').dispatchEvent(new Event('click'))
+  control(talk, '查看对照状态').dispatchEvent(new Event('click'))
+  const rawCard = side.descendants.filter(child => child.className === 'comparison-card')[1]
+  control(rawCard, '检索过程').dispatchEvent(new Event('click'))
+  assert.match(side.textContent, /原文侧回执失败/)
+  assert.doesNotMatch(side.textContent, /知识侧搜索/)
+  control(side, '← 返回原文对照').dispatchEvent(new Event('click'))
+  assert.equal(view.drawer.kind, 'comparison')
+})
+
+test('旧快照沿用检索摘要，缺失记录保持未知，接口拒绝畸形检索事件', context => {
+  const { retrieval_events: _, ...legacy } = done.wiki
+  const view = conversation({ ...done, wiki: { ...legacy, trace: ['旧摘要'] } })
+  const talk = localTalk(context, view)
+  const side = view.side = document.createElement('section')
+  assert.equal(isAnswer(legacy, 'wiki'), true)
+  for (const retrieval_events of [null, {}, [{ title: '读取', detail: '' }],
+    [{ title: '读取', detail: '返回', call_id: '' }]]) {
+    assert.equal(isAnswer({ ...legacy, retrieval_events }, 'wiki'), false)
+  }
+  view.render()
+  control(talk, '检索过程').dispatchEvent(new Event('click'))
+  assert.match(side.textContent, /本侧仅有检索摘要。旧摘要/)
+  view.turns = [{ ...done, wiki: { ...legacy, trace: [] } }]
+  view.render()
+  assert.match(side.textContent, /本侧暂无可显示的检索记录/)
+  assert.doesNotMatch(side.textContent, /零命中|0 条/)
+  assert.equal(side.descendants.some(child => child.className === 'answer-trace-nodes'), false)
+})
+
+test('原文换流后仅在当前轮遗留面板分别折叠过往失败和停止的明细', context => {
+  const raw = samples.comparison_done_event.payload.result
+  const failed = { stream_id: 'raw-failed', status: 'failed', elapsed_ms: 340, retrieval_events: [
+    { title: '上次查读失败', detail: '<img src=x> 游标无效' },
+  ] }
+  const stopped = { stream_id: 'raw-stopped', status: 'stopped', retrieval_events: [] }
+  const previous_retrievals = [failed, stopped]
+  const answer = { ...raw, retrieval_events: [{ title: '本次读取完成', detail: '第 8 行\n交付正文' }], previous_retrievals }
+  assert.equal(isAnswer(answer, 'raw'), true)
+  assert.equal(isAnswer({ ...answer, previous_retrievals: [failed, failed] }, 'raw'), false)
+  assert.equal(isAnswer({ ...answer, previous_retrievals: [{ ...failed, stream_id: raw.stream_id }] }, 'raw'), false)
+  assert.equal(isAnswer({ ...answer, previous_retrievals: [{ ...failed, status: 'done' }] }, 'raw'), false)
+  assert.equal(isAnswer({ ...done.wiki, previous_retrievals }, 'wiki'), false)
+  const turn = { ...done, raw: answer }
+  const view = conversation(turn)
+  const talk = localTalk(context, view)
+  const side = view.side = document.createElement('section')
+  view.render()
+  control(talk, '查看对照结果').dispatchEvent(new Event('click'))
+  const rawCard = side.descendants.filter(child => child.className === 'comparison-card')[1]
+  control(rawCard, '检索过程').dispatchEvent(new Event('click'))
+  const history = side.descendants.filter(child => child.tag === 'details' && child.children[0].textContent.startsWith('过往执行'))
+  assert.equal(history.length, 2)
+  assert.match(history[0].textContent, /过往执行 1 · 失败.*执行编号 raw-failed/)
+  assert.match(history[0].textContent, /后端耗时 0.34 秒/)
+  assert.match(history[1].textContent, /过往执行 2 · 已停止.*后端耗时 未采集.*该次执行暂无可显示的检索记录/)
+  const current = side.descendants.find(child => child.classList.contains('answer-trace-events'))
+  assert.match(current.textContent, /本次读取完成/)
+  assert.doesNotMatch(current.textContent, /上次查读失败/)
+  assert.equal(history[0].descendants.some(child => child.tag === 'img'), false)
+  assert.doesNotMatch(talk.textContent, /过往执行|上次查读失败/)
 })
 
 for (const state of ['failed', 'stopped']) {
@@ -564,10 +786,13 @@ test('旧版会话内追问保留前轮，终态按正文顺序交付同一资�
   const completed = { ...pending, resolved_question: '这笔交易在修订前后的口径各是什么？', wiki: result }
   const details = context.mock.method(api, 'turn', async () => completed)
   const view = conversation(previous)
-  view.confirm = { checked: true }
-  await view.ask(question)
-  assert.deepEqual(send.mock.calls[0].arguments.slice(0, 2), [chat.chat_id, { question, confirmed: true }])
-  assert.equal(view.confirm.checked, false)
+  const composer = mountComposer(context, view)
+  composer.type(question)
+  assert.equal(view.send.disabled, false)
+  composer.submit()
+  await settle()
+  assert.deepEqual(send.mock.calls[0].arguments.slice(0, 2), [chat.chat_id, { question }])
+  assert.equal(view.input.value, '')
   assert.deepEqual(view.turns, [previous, pending])
   const [connection] = connections
   const url = new URL(connection.url, 'http://localhost')
@@ -627,3 +852,312 @@ for (const state of ['stopped', 'failed']) {
     assert.deepEqual(view.turns, [final])
   })
 }
+test('实时检索按同流连续序号绘制，跳号重接后保留已显示的节点，结束只反光一次', async context => {
+  const { connections, timers } = localStream(context)
+  const view = conversation()
+  const talk = localTalk(context, view)
+  const search = { title: '搜索知识页', detail: '查询词：交易\n<img src=x>', call_id: 'lookup-1' }
+  const read = { title: '读取知识页', detail: '第 1–2 行' }
+  const terminal = { ...finalEvent.result, retrieval_events: [search, read] }
+  let latest = running
+  context.mock.method(api, 'turn', async () => latest)
+  view.resume()
+  view.render()
+  const [first] = connections
+  const trace = () => talk.descendants.find(child => child.className === 'answer-trace')
+  const ball = () => talk.descendants.find(child => child.className === 'orb')
+  const retrieval = (seq, row) => ({ ...previewEvent(seq, null), kind: 'retrieval', retrieval: row })
+  assert.equal(ball().dataset.motion, 'idle')
+  first.deliver(retrieval(1, search))
+  trace().open = true
+  const jumping = ball()
+  assert.equal(jumping.dataset.motion, 'jumping')
+  assert.match(trace().textContent, /正在检索.*搜索知识页.*调用编号 lookup-1/)
+  assert.equal(trace().descendants.some(child => child.tag === 'img'), false)
+  first.deliver(retrieval(1, read))
+  first.deliver({ ...retrieval(2, read), stream_id: 'earlier-answer' })
+  assert.doesNotMatch(trace().textContent, /读取知识页/)
+  first.deliver(retrieval(3, read))
+  await settle()
+  assert.equal(first.readyState, 2)
+  assert.equal(trace().open, true)
+  assert.match(trace().textContent, /搜索知识页/)
+  const [timer, reconnect] = timers.entries().next().value
+  timers.delete(timer)
+  reconnect()
+  const next = connections[1]
+  assert.match(next.url, /after=1$/)
+  next.deliver(retrieval(2, read))
+  assert.match(trace().textContent, /搜索知识页[\s\S]*读取知识页/)
+  assert.equal(ball().dataset.started, jumping.dataset.started)
+  next.deliver({ ...previewEvent(3, null), kind: 'retrieval_done' })
+  const reflected = ball().dataset.started
+  assert.equal(ball().dataset.motion, 'success')
+  assert.match(trace().textContent, /检索结束/)
+  next.deliver({ ...previewEvent(4, '正文') })
+  assert.equal(ball().dataset.started, reflected)
+  latest = { ...done, wiki: terminal }
+  next.deliver({ ...finalEvent, seq: 5, result: terminal })
+  await settle()
+  assert.equal(ball().dataset.motion, 'success')
+  assert.equal(ball().dataset.started, reflected)
+  assert.match(talk.textContent, /检索过程/)
+  assert.deepEqual(view.turns, [latest])
+})
+
+test('回车与发送共用提交，输入法、Shift 换行与长按重复不发送', async context => {
+  localStream(context)
+  const view = conversation()
+  view.turns = []
+  const composer = mountComposer(context, view)
+  const receipt = Promise.withResolvers()
+  const ask = context.mock.method(api, 'ask', () => receipt.promise)
+  const key = flags => Object.assign(new Event('keydown', { cancelable: true }), { key: 'Enter', ...flags })
+  const text = '先查交易价格。\n再列出证据。'
+  composer.type(text)
+  for (const event of [key({ shiftKey: true }), key({ isComposing: true }), key({ keyCode: 229 })]) {
+    view.input.dispatchEvent(event)
+    assert.equal(event.defaultPrevented, false)
+  }
+  view.input.dispatchEvent(new Event('compositionstart'))
+  const composing = key({})
+  view.input.dispatchEvent(composing)
+  assert.equal(composing.defaultPrevented, false)
+  view.input.dispatchEvent(new Event('compositionend'))
+  const repeated = key({ repeat: true })
+  view.input.dispatchEvent(repeated)
+  assert.equal(repeated.defaultPrevented, true)
+  assert.equal(ask.mock.callCount(), 0)
+  const send = key({})
+  view.input.dispatchEvent(send)
+  assert.equal(send.defaultPrevented, true)
+  assert.equal(ask.mock.callCount(), 1)
+  assert.deepEqual(ask.mock.calls[0].arguments.slice(0, 2), [chat.chat_id, { question: text }])
+  composer.submit()
+  assert.equal(ask.mock.callCount(), 1)
+  receipt.resolve({ ...running, question: text })
+  await settle()
+  assert.match(view.talk.textContent, /先查交易价格。\n再列出证据。/)
+})
+
+test('两侧独立记录公布时点，原文重试使用新计时，刷新保留已经测得的读数', async context => {
+  const { connections } = localStream(context)
+  const storage = new Map()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+  })
+  context.after(() => {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original)
+    else delete globalThis.sessionStorage
+  })
+  let now = 1000
+  context.mock.method(performance, 'now', () => now)
+  const view = conversation()
+  view.turns = []
+  const composer = mountComposer(context, view)
+  const question = '按实际到达帧计时'
+  const initial = { ...running, question }
+  const completed = { ...done, question, wiki: { ...done.wiki, tokens: 0, elapsed_ms: 250 } }
+  const rawFailedEvent = samples.comparison_failed.payload
+  const rawDoneEvent = samples.comparison_done_event.payload
+  const inProgressRaw = { ...rawFailedEvent.result, status: 'running', error: null }
+  const inProgressRetry = { ...inProgressRaw, stream_id: rawDoneEvent.stream_id }
+  let latest = initial
+  context.mock.method(api, 'ask', async () => initial)
+  context.mock.method(api, 'turn', async () => latest)
+  const rawAttempts = [inProgressRaw, inProgressRetry]
+  const compare = context.mock.method(api, 'compare', async () => ({
+    ...completed, raw: rawAttempts.shift(),
+  }))
+  composer.type(question)
+  composer.submit()
+  await settle()
+  const row = root => root.descendants.find(child => child.className.includes('answer-clock'))
+  assert.match(row(view.talk).textContent, /首段响应 等待正文.*词元待返回/)
+  now = 1200
+  connections[0].deliver({ ...previewEvent(1, null), kind: 'retrieval',
+    retrieval: { title: '搜索知识页', detail: '搜索请求' } })
+  assert.match(row(view.talk).textContent, /首段响应 等待正文.*总耗时 0.20 秒/)
+  now = 1500
+  connections[0].deliver(previewEvent(2, '   '))
+  assert.match(row(view.talk).textContent, /首段响应 等待正文/)
+  now = 1750
+  connections[0].deliver(previewEvent(3, '首段正文'))
+  assert.match(row(view.talk).textContent, /首段响应 0.75 秒.*总耗时 0.75 秒/)
+  now = 2600
+  latest = completed
+  connections[0].deliver({ ...finalEvent, seq: 4, result: completed.wiki })
+  await settle()
+  assert.match(row(view.talk).textContent, /首段响应 0.75 秒.*总耗时 1.60 秒.*0 词元/)
+  assert.doesNotMatch(view.talk.textContent, /后端耗时/)
+  control(view.talk, '检索过程').dispatchEvent(new Event('click'))
+  assert.match(view.side.textContent, /后端耗时 0.25 秒/)
+  view.closeDrawer()
+
+  const rawClock = () => {
+    const rows = view.side.descendants.filter(child => child.className.includes('answer-clock'))
+    return rows.at(-1).textContent
+  }
+  now = 3000
+  await view.compare(view.turns[0])
+  assert.match(rawClock(), /等待正文.*0.00 秒.*词元待返回/)
+  now = 3550
+  latest = { ...completed, raw: rawFailedEvent.result }
+  connections[1].deliver(rawFailedEvent)
+  await settle()
+  assert.match(rawClock(), /首段响应 无正文.*总耗时 0.55 秒.*词元未返回/)
+  assert.equal(view.side.descendants.filter(child => child.className === 'orb').at(-1).dataset.motion, 'failed')
+  now = 3900
+  await view.compare(view.turns[0])
+  assert.match(rawClock(), /等待正文.*0.00 秒.*词元待返回/)
+  now = 5050
+  latest = { ...completed, raw: rawDoneEvent.result }
+  connections[2].deliver(rawDoneEvent)
+  await settle()
+  assert.match(rawClock(), /首段响应 1.15 秒.*总耗时 1.15 秒/)
+  assert.match(row(view.talk).textContent, /首段响应 0.75 秒.*总耗时 1.60 秒/)
+  const target = view.target
+  view.mount(target, chat, chat.run_id, undefined, [latest])
+  assert.match(row(view.talk).textContent, /首段响应 0.75 秒.*总耗时 1.60 秒.*0 词元/)
+  await view.compare(view.turns[0])
+  assert.match(rawClock(), /首段响应 1.15 秒.*总耗时 1.15 秒/)
+  assert.equal(compare.mock.callCount(), 2)
+})
+
+test('页内曾看见的首段保持原读数，后台收到的终态耗时显示未采集', async context => {
+  const { connections } = localStream(context)
+  const view = conversation()
+  view.turns = []
+  const composer = mountComposer(context, view)
+  const question = '检查后台收包'
+  const initial = { ...running, question }
+  const complete = { ...done, question }
+  let now = 1000
+  context.mock.method(performance, 'now', () => now)
+  context.mock.method(api, 'ask', async () => initial)
+  context.mock.method(api, 'turn', async () => complete)
+  composer.type(question)
+  composer.submit()
+  await settle()
+  now += 500
+  connections[0].deliver(previewEvent(1, '可见首段'))
+  now += 700
+  document.hidden = true
+  connections[0].deliver({ ...finalEvent, seq: 2 })
+  await settle()
+  document.hidden = false
+  view.render()
+  const row = view.talk.descendants.find(child => child.className.includes('answer-clock'))
+  assert.match(row.textContent, /首段响应 0.50 秒.*总耗时 未采集/)
+})
+
+for (const mode of ['wiki', 'raw']) {
+  for (const outcome of ['done', 'failed']) {
+    const side = mode === 'wiki' ? '知识库' : '原文对照'
+    const result = outcome === 'done' ? '完成' : '失败'
+    test(`${side}正文出现时暂停弹跳，正文撤回或再查读继续 · ${result}`, async context => {
+      const { connections } = localStream(context)
+      const terminal = mode === 'wiki' ? samples[`answer_${outcome}`].payload
+        : samples[outcome === 'done' ? 'comparison_done_event' : 'comparison_failed'].payload
+      const answer = { ...terminal.result, status: 'running', answer: null, evidence: null, citations: [], error: null }
+      const turn = mode === 'wiki' ? { ...running, wiki: answer } : { ...done, raw: answer }
+      const completed = { ...turn, [mode]: terminal.result }
+      const view = conversation(turn)
+      localTalk(context, view)
+      const root = mode === 'wiki' ? view.talk : (view.side = document.createElement('section'))
+      if (mode === 'raw') view.drawer = { kind: 'comparison', turn: turn.turn_no, mode }
+      context.mock.method(api, 'turn', async () => completed)
+      view.resume()
+      view.render()
+      const [connection] = connections
+      const phase = () => root.descendants.filter(child => child.className === 'orb').at(-1).dataset
+      const trace = () => root.descendants.find(child => child.className === 'answer-trace')
+      const base = {
+        chat_id: turn.chat_id, turn_no: turn.turn_no, mode, stream_id: answer.stream_id, result: null,
+      }
+      let seq = 0
+      const retrieval = title => connection.deliver({
+        ...base, seq: ++seq, kind: 'retrieval', delta: null, retrieval: { title, detail: '脱敏记录' },
+      })
+      const preview = delta => connection.deliver({ ...base, seq: ++seq, kind: 'preview', delta })
+
+      retrieval('发送模型请求')
+      assert.equal(phase().motion, 'jumping')
+      preview('  ')
+      assert.equal(phase().motion, 'jumping')
+      preview('临时正文')
+      assert.equal(phase().motion, 'idle')
+      assert.match(trace().textContent, /正在生成正文/)
+      retrieval('模型回执')
+      assert.equal(phase().motion, 'idle')
+      preview(null)
+      assert.equal(phase().motion, 'jumping')
+      retrieval('读取授权行段')
+      preview('续写正文')
+      assert.equal(phase().motion, 'idle')
+      retrieval('关键词搜索')
+      assert.equal(phase().motion, 'jumping')
+      preview('末段正文')
+      assert.equal(phase().motion, 'idle')
+      let successAt
+      if (outcome === 'done') {
+        connection.deliver({ ...base, seq: ++seq, kind: 'retrieval_done', delta: null })
+        assert.equal(phase().motion, 'success')
+        successAt = phase().started
+        connection.deliver({ ...base, seq: ++seq, kind: 'delta', delta: '已校验正文' })
+        assert.equal(phase().started, successAt)
+      }
+      connection.deliver({ ...terminal, seq: ++seq })
+      await settle()
+      assert.equal(phase().motion, outcome === 'done' ? 'success' : 'failed')
+      if (outcome === 'done') assert.equal(phase().started, successAt)
+      assert.deepEqual(view.turns, [completed])
+    })
+  }
+}
+
+test('生成中刷新保留已观察的首段，重放正文和终态不补算丢失的起点', async context => {
+  const { connections } = localStream(context)
+  const saved = new Map()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) },
+  })
+  context.after(() => {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original)
+    else delete globalThis.sessionStorage
+  })
+  const view = conversation()
+  view.turns = []
+  const composer = mountComposer(context, view)
+  const question = '验证生成中刷新'
+  const initial = { ...running, question }
+  const complete = { ...done, question }
+  const ask = context.mock.method(api, 'ask', async () => initial)
+  context.mock.method(api, 'turn', async () => complete)
+  let now = 1000
+  context.mock.method(performance, 'now', () => now)
+  composer.type(question)
+  composer.submit()
+  await settle()
+  now = 1800
+  const preview = previewEvent(1, '刷新前可见的临时文本')
+  connections[0].deliver(preview)
+  const metrics = () => view.talk.descendants.find(child => child.className.includes('answer-clock')).textContent
+  assert.match(metrics(), /首段响应 0.80 秒.*总耗时 0.80 秒/)
+  const target = view.target
+  view.mount(target, chat, chat.run_id, undefined, [initial])
+  assert.equal(connections.length, 2)
+  assert.equal(connections[0].readyState, 2)
+  assert.match(connections[1].url, /after=0$/)
+  assert.match(metrics(), /首段响应 0.80 秒.*总耗时 未采集.*词元待返回/)
+  now = 2500
+  connections[1].deliver(preview)
+  connections[1].deliver({ ...finalEvent, seq: 2 })
+  await settle()
+  assert.match(metrics(), /首段响应 0.80 秒.*总耗时 未采集/)
+  assert.equal(ask.mock.callCount(), 1)
+})

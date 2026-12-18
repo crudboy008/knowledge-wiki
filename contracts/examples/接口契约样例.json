@@ -1,0 +1,1232 @@
+{
+  "build_from_sample": {
+    "schema": "Build",
+    "payload": {
+      "confirmed": true,
+      "sample_id": "demo"
+    }
+  },
+  "build_from_version": {
+    "schema": "Build",
+    "payload": {
+      "confirmed": true,
+      "base_run_id": "r1",
+      "keep_ids": [
+        "d1"
+      ]
+    }
+  },
+  "build_accepted": {
+    "schema": "Run",
+    "payload": {
+      "run_id": "r1",
+      "status": "queued",
+      "version_name": "演示",
+      "phase": null,
+      "created_at": "2026-12-14T09:00:00+08:00",
+      "finished_at": null,
+      "cancel_requested": false
+    }
+  },
+  "build_usage_partial": {
+    "schema": "Event",
+    "payload": {
+      "run_id": "r1",
+      "seq": 1,
+      "status": "running",
+      "phase": "提取",
+      "agent": "extractor",
+      "batch": "b0001",
+      "attempt": 1,
+      "batch_state": "started",
+      "doc_ids": [
+        "d1"
+      ],
+      "message": "正在提取合成材料，部分用量未返回。",
+      "tool": null,
+      "elapsed_ms": 10020,
+      "at": "2026-12-14T09:00:13+08:00",
+      "usage": {
+        "request_limit": 48,
+        "token_limit": 320000,
+        "time_limit_ms": 300000,
+        "elapsed_ms": 12710,
+        "roles": [
+          {
+            "agent": "builder",
+            "requests": 1,
+            "reported_requests": 1,
+            "input_tokens": 101,
+            "output_tokens": 19,
+            "reasoning_tokens": 7,
+            "estimated_tokens": 0,
+            "elapsed_ms": 1230
+          },
+          {
+            "agent": "extractor",
+            "requests": 1,
+            "reported_requests": 0,
+            "input_tokens": 200,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "estimated_tokens": 4096,
+            "elapsed_ms": 10020
+          },
+          {
+            "agent": "resolver",
+            "requests": 0,
+            "reported_requests": 0,
+            "input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "estimated_tokens": 0,
+            "elapsed_ms": 0
+          },
+          {
+            "agent": "analyzer",
+            "requests": 0,
+            "reported_requests": 0,
+            "input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "estimated_tokens": 0,
+            "elapsed_ms": 0
+          },
+          {
+            "agent": "organizer",
+            "requests": 0,
+            "reported_requests": 0,
+            "input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "estimated_tokens": 0,
+            "elapsed_ms": 0
+          }
+        ]
+      }
+    }
+  },
+  "build_usage_funds": {
+    "schema": "BuildUsage",
+    "payload": {
+      "request_limit": null,
+      "token_limit": null,
+      "cost_limit_micro_cny": 20000000,
+      "cost_used_micro_cny": 1180316,
+      "cost_reserved_micro_cny": 0,
+      "time_limit_ms": 12600000,
+      "elapsed_ms": 145000,
+      "roles": [
+        {
+          "agent": "builder",
+          "requests": 1,
+          "reported_requests": 1,
+          "input_tokens": 1200,
+          "output_tokens": 800,
+          "reasoning_tokens": 500,
+          "estimated_tokens": 0,
+          "elapsed_ms": 2750
+        },
+        {
+          "agent": "extractor",
+          "requests": 12,
+          "reported_requests": 12,
+          "input_tokens": 68000,
+          "output_tokens": 16000,
+          "reasoning_tokens": 9000,
+          "estimated_tokens": 0,
+          "elapsed_ms": 68470
+        },
+        {
+          "agent": "resolver",
+          "requests": 3,
+          "reported_requests": 3,
+          "input_tokens": 15000,
+          "output_tokens": 4000,
+          "reasoning_tokens": 2500,
+          "estimated_tokens": 0,
+          "elapsed_ms": 16110
+        },
+        {
+          "agent": "analyzer",
+          "requests": 8,
+          "reported_requests": 8,
+          "input_tokens": 42000,
+          "output_tokens": 8000,
+          "reasoning_tokens": 5000,
+          "estimated_tokens": 0,
+          "elapsed_ms": 35470
+        },
+        {
+          "agent": "organizer",
+          "requests": 2,
+          "reported_requests": 2,
+          "input_tokens": 8000,
+          "output_tokens": 3000,
+          "reasoning_tokens": 1800,
+          "estimated_tokens": 0,
+          "elapsed_ms": 10600
+        }
+      ]
+    }
+  },
+  "build_usage_complete": {
+    "schema": "BuildUsage",
+    "payload": {
+      "request_limit": 48,
+      "token_limit": 320000,
+      "time_limit_ms": 300000,
+      "elapsed_ms": 145000,
+      "roles": [
+        {
+          "agent": "builder",
+          "requests": 1,
+          "reported_requests": 1,
+          "input_tokens": 1200,
+          "output_tokens": 800,
+          "reasoning_tokens": 500,
+          "estimated_tokens": 0,
+          "elapsed_ms": 2750
+        },
+        {
+          "agent": "extractor",
+          "requests": 12,
+          "reported_requests": 12,
+          "input_tokens": 68000,
+          "output_tokens": 16000,
+          "reasoning_tokens": 9000,
+          "estimated_tokens": 0,
+          "elapsed_ms": 68470
+        },
+        {
+          "agent": "resolver",
+          "requests": 3,
+          "reported_requests": 3,
+          "input_tokens": 15000,
+          "output_tokens": 4000,
+          "reasoning_tokens": 2500,
+          "estimated_tokens": 0,
+          "elapsed_ms": 16110
+        },
+        {
+          "agent": "analyzer",
+          "requests": 8,
+          "reported_requests": 8,
+          "input_tokens": 42000,
+          "output_tokens": 8000,
+          "reasoning_tokens": 5000,
+          "estimated_tokens": 0,
+          "elapsed_ms": 35470
+        },
+        {
+          "agent": "organizer",
+          "requests": 2,
+          "reported_requests": 2,
+          "input_tokens": 8000,
+          "output_tokens": 3000,
+          "reasoning_tokens": 1800,
+          "estimated_tokens": 0,
+          "elapsed_ms": 10600
+        }
+      ]
+    }
+  },
+  "build_published_event": {
+    "schema": "Event",
+    "payload": {
+      "run_id": "r1",
+      "seq": 1,
+      "status": "ready",
+      "phase": null,
+      "agent": null,
+      "batch": null,
+      "doc_ids": [
+        "d1"
+      ],
+      "message": "发布完成",
+      "tool": null,
+      "elapsed_ms": 60000,
+      "at": "2026-12-14T09:01:00+08:00"
+    }
+  },
+  "build_cancelled": {
+    "schema": "Run",
+    "payload": {
+      "run_id": "r1",
+      "status": "cancelled",
+      "version_name": "演示",
+      "phase": null,
+      "created_at": "2026-12-14T09:00:00+08:00",
+      "finished_at": "2026-12-14T09:01:00+08:00",
+      "cancel_requested": true
+    }
+  },
+  "create_chat": {
+    "schema": "NewChat",
+    "payload": {
+      "run_id": "r1"
+    }
+  },
+  "chat_created": {
+    "schema": "Chat",
+    "payload": {
+      "chat_id": "c1",
+      "run_id": "r1",
+      "title": "价格核对",
+      "updated_at": "2026-12-14T09:00:00+08:00"
+    }
+  },
+  "ask_question": {
+    "schema": "Ask",
+    "payload": {
+      "question": "修订后每股多少钱？"
+    }
+  },
+  "turn_running": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "question": "修订后每股多少钱？",
+      "resolved_question": "修订后每股多少钱？",
+      "wiki": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "running",
+        "answer": null,
+        "evidence": null,
+        "citations": [],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": null,
+        "trace": []
+      },
+      "raw": null,
+      "gap": null
+    }
+  },
+  "turn_supported": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "question": "修订后每股多少钱？",
+      "resolved_question": "修订后每股多少钱？",
+      "wiki": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "每股八美元。[1]",
+        "evidence": "supported",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "每股现金对价"
+          }
+        ],
+        "elapsed_ms": 840,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "按交易条款查到修订记录"
+        ]
+      },
+      "raw": null,
+      "gap": null
+    }
+  },
+  "comparison_done": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "question": "修订后每股多少钱？",
+      "resolved_question": "修订后每股多少钱？",
+      "wiki": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "每股八美元。[1]",
+        "evidence": "supported",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "每股现金对价"
+          }
+        ],
+        "elapsed_ms": 840,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "按交易条款查到修订记录"
+        ]
+      },
+      "raw": {
+        "stream_id": "a1",
+        "mode": "raw",
+        "status": "done",
+        "answer": "每股八美元。[1]",
+        "evidence": "supported",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "每股现金对价"
+          }
+        ],
+        "elapsed_ms": 1050,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "读取原文第一行"
+        ]
+      },
+      "gap": null
+    }
+  },
+  "turn_missing": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 2,
+      "question": "下一财年的收入是多少？",
+      "resolved_question": "下一财年的收入是多少？",
+      "wiki": {
+        "stream_id": "w2",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "当前知识中未找到下一财年收入，建议核对相应年度报告。",
+        "evidence": "missing",
+        "citations": [],
+        "elapsed_ms": 840,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "查阅年度指标索引"
+        ]
+      },
+      "raw": null,
+      "gap": "下一财年收入在当前知识中未找到，建议核对相应年度报告。"
+    }
+  },
+  "turn_conflict": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "question": "修订后每股多少钱？",
+      "resolved_question": "修订后每股多少钱？",
+      "wiki": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "两份材料分别为八美元和九美元，待核实。[1][2]",
+        "evidence": "conflict",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "每股现金对价"
+          },
+          {
+            "cid": "e2",
+            "doc_id": "d2",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "每股九美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "每股现金对价"
+          }
+        ],
+        "elapsed_ms": 840,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "按交易条款查到修订记录"
+        ]
+      },
+      "raw": null,
+      "gap": null
+    }
+  },
+  "turn_stopped": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "question": "修订后每股多少钱？",
+      "resolved_question": "修订后每股多少钱？",
+      "wiki": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "stopped",
+        "answer": null,
+        "evidence": null,
+        "citations": [],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": null,
+        "trace": []
+      },
+      "raw": null,
+      "gap": null
+    }
+  },
+  "turn_failed": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "question": "修订后每股多少钱？",
+      "resolved_question": "修订后每股多少钱？",
+      "wiki": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "failed",
+        "answer": null,
+        "evidence": null,
+        "citations": [],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": {
+          "code": "MODEL_UNAVAILABLE",
+          "message": "模型网关不可用",
+          "request_id": "req1",
+          "retryable": true,
+          "items": []
+        },
+        "trace": []
+      },
+      "raw": null,
+      "gap": null
+    }
+  },
+  "turn_history": {
+    "schema": "Turns",
+    "payload": [
+      {
+        "chat_id": "c1",
+        "turn_no": 1,
+        "question": "修订后每股多少钱？",
+        "resolved_question": "修订后每股多少钱？",
+        "wiki": {
+          "stream_id": "w1",
+          "mode": "wiki",
+          "status": "done",
+          "answer": "每股八美元。[1]",
+          "evidence": "supported",
+          "citations": [
+            {
+              "cid": "e1",
+              "doc_id": "d1",
+              "zh": {
+                "start": 1,
+                "end": 1,
+                "excerpt": "收购价为每股八美元。"
+              },
+              "original": null,
+              "as_of": "2026-12-01",
+              "basis": "每股现金对价"
+            }
+          ],
+          "elapsed_ms": 840,
+          "tokens": null,
+          "error": null,
+          "trace": [
+            "按交易条款查到修订记录"
+          ]
+        },
+        "raw": null,
+        "gap": null
+      },
+      {
+        "chat_id": "c1",
+        "turn_no": 2,
+        "question": "下一财年的收入是多少？",
+        "resolved_question": "下一财年的收入是多少？",
+        "wiki": {
+          "stream_id": "w2",
+          "mode": "wiki",
+          "status": "done",
+          "answer": "当前知识中未找到下一财年收入，建议核对相应年度报告。",
+          "evidence": "missing",
+          "citations": [],
+          "elapsed_ms": 840,
+          "tokens": null,
+          "error": null,
+          "trace": [
+            "查阅年度指标索引"
+          ]
+        },
+        "raw": null,
+        "gap": "下一财年收入在当前知识中未找到，建议核对相应年度报告。"
+      }
+    ]
+  },
+  "chat_sources": {
+    "schema": "Sources",
+    "payload": {
+      "complete": true,
+      "items": [
+        {
+          "document": {
+            "doc_id": "d1",
+            "name": "合成修订公告",
+            "date": "2026-12-01",
+            "synthetic": true,
+            "has_original": false,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "category": "cited",
+          "uses": [
+            {
+              "turn_no": 1,
+              "mode": "wiki",
+              "retrieved": false,
+              "cited": true
+            },
+            {
+              "turn_no": 1,
+              "mode": "raw",
+              "retrieved": true,
+              "cited": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "run_not_ready": {
+    "schema": "Problem",
+    "payload": {
+      "code": "RUN_NOT_READY",
+      "message": "版本尚未发布",
+      "request_id": "req1",
+      "retryable": false,
+      "items": []
+    }
+  },
+  "chat_not_found": {
+    "schema": "Problem",
+    "payload": {
+      "code": "CHAT_NOT_FOUND",
+      "message": "会话已失效，请新建对话",
+      "request_id": "req1",
+      "retryable": false,
+      "items": []
+    }
+  },
+  "answer_preview": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "chat-sample",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "wiki-sample",
+      "seq": 1,
+      "kind": "preview",
+      "delta": "初始公告约定每股",
+      "result": null
+    }
+  },
+  "answer_preview_reset": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "chat-sample",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "wiki-sample",
+      "seq": 2,
+      "kind": "preview",
+      "delta": null,
+      "result": null
+    }
+  },
+  "answer_first_delta": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "w1",
+      "seq": 1,
+      "kind": "delta",
+      "delta": "每股",
+      "result": null
+    }
+  },
+  "answer_next_delta": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "w1",
+      "seq": 2,
+      "kind": "delta",
+      "delta": "八美元。[1]",
+      "result": null
+    }
+  },
+  "answer_done": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "w1",
+      "seq": 3,
+      "kind": "done",
+      "delta": null,
+      "result": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "每股八美元。[1]",
+        "evidence": "supported",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "每股现金对价"
+          }
+        ],
+        "elapsed_ms": 840,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "按交易条款查到修订记录"
+        ]
+      }
+    }
+  },
+  "comparison_done_event": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "raw",
+      "stream_id": "a1",
+      "seq": 1,
+      "kind": "done",
+      "delta": null,
+      "result": {
+        "stream_id": "a1",
+        "mode": "raw",
+        "status": "done",
+        "answer": "每股八美元。[1]",
+        "evidence": "supported",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "每股现金对价"
+          }
+        ],
+        "elapsed_ms": 1050,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "读取原文第一行"
+        ]
+      }
+    }
+  },
+  "answer_stopped": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "w1",
+      "seq": 2,
+      "kind": "stopped",
+      "delta": null,
+      "result": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "stopped",
+        "answer": null,
+        "evidence": null,
+        "citations": [],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": null,
+        "trace": []
+      }
+    }
+  },
+  "answer_failed": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "wiki",
+      "stream_id": "w1",
+      "seq": 2,
+      "kind": "failed",
+      "delta": null,
+      "result": {
+        "stream_id": "w1",
+        "mode": "wiki",
+        "status": "failed",
+        "answer": null,
+        "evidence": null,
+        "citations": [],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": {
+          "code": "MODEL_UNAVAILABLE",
+          "message": "模型网关不可用",
+          "request_id": "req1",
+          "retryable": true,
+          "items": []
+        },
+        "trace": []
+      }
+    }
+  },
+  "turn_partial": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "chat-partial",
+      "turn_no": 1,
+      "question": "修订后每股多少钱，2025 财年收入呢？",
+      "resolved_question": "修订后的每股对价和 2025 财年收入分别是多少？",
+      "wiki": {
+        "stream_id": "wiki-partial",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "修订后每股八美元。[1] 当前知识中未找到 2025 财年收入，建议核对该年度财务报告。",
+        "evidence": "partial",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "修订后收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "修订后的每股现金对价"
+          }
+        ],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "核对修订条款和现有财报期间"
+        ]
+      },
+      "raw": null,
+      "gap": "2025 财年收入在当前知识中未找到，建议核对该年度财务报告。"
+    }
+  },
+  "chat_sources_incomplete": {
+    "schema": "Sources",
+    "payload": {
+      "complete": false,
+      "items": [
+        {
+          "document": {
+            "doc_id": "d1",
+            "name": "初始公告",
+            "date": "2024-05-01",
+            "synthetic": true,
+            "has_original": true,
+            "sha256": "bb5a88e4711f2c9c5adbb6a527f977c0c252aaf1b88f41d201e2c091f3650799"
+          },
+          "uses": [
+            {
+              "turn_no": 2,
+              "mode": "wiki",
+              "retrieved": false,
+              "cited": true
+            }
+          ],
+          "category": "cited"
+        },
+        {
+          "document": {
+            "doc_id": "d2",
+            "name": "修订公告",
+            "date": "2024-09-01",
+            "synthetic": true,
+            "has_original": false,
+            "sha256": "6f872a83f998b15751d6e6ce704fd72525577aff83dad1f4d93e2c79eaaac8c3"
+          },
+          "uses": [
+            {
+              "turn_no": 1,
+              "mode": "raw",
+              "retrieved": true,
+              "cited": false
+            }
+          ],
+          "category": "retrieved"
+        },
+        {
+          "document": {
+            "doc_id": "d3",
+            "name": "交割公告",
+            "date": "2024-10-01",
+            "synthetic": true,
+            "has_original": false,
+            "sha256": "fdd8c1670221439194edfcf314ee3efe121c791524af400141d38e4286f0d2e0"
+          },
+          "uses": [
+            {
+              "turn_no": 1,
+              "mode": "wiki",
+              "retrieved": false,
+              "cited": true
+            },
+            {
+              "turn_no": 1,
+              "mode": "raw",
+              "retrieved": true,
+              "cited": true
+            }
+          ],
+          "category": "cited"
+        }
+      ]
+    }
+  },
+  "build_failed_event": {
+    "schema": "Event",
+    "payload": {
+      "run_id": "r1",
+      "seq": 1,
+      "status": "failed",
+      "phase": null,
+      "agent": null,
+      "batch": null,
+      "doc_ids": [
+        "d1"
+      ],
+      "message": "规划校验失败，未发布版本",
+      "tool": null,
+      "elapsed_ms": 60000,
+      "at": "2026-12-14T09:01:00+08:00"
+    }
+  },
+  "build_cancelled_event": {
+    "schema": "Event",
+    "payload": {
+      "run_id": "r1",
+      "seq": 1,
+      "status": "cancelled",
+      "phase": null,
+      "agent": null,
+      "batch": null,
+      "doc_ids": [
+        "d1"
+      ],
+      "message": "构建已取消，未发布版本",
+      "tool": null,
+      "elapsed_ms": 60000,
+      "at": "2026-12-14T09:01:00+08:00"
+    }
+  },
+  "comparison_delta": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "raw",
+      "stream_id": "a2",
+      "seq": 1,
+      "kind": "delta",
+      "delta": "原文中",
+      "result": null
+    }
+  },
+  "comparison_stopped": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "raw",
+      "stream_id": "a2",
+      "seq": 2,
+      "kind": "stopped",
+      "delta": null,
+      "result": {
+        "stream_id": "a2",
+        "mode": "raw",
+        "status": "stopped",
+        "answer": null,
+        "evidence": null,
+        "citations": [],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": null,
+        "trace": []
+      }
+    }
+  },
+  "comparison_failed": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 1,
+      "mode": "raw",
+      "stream_id": "a2",
+      "seq": 2,
+      "kind": "failed",
+      "delta": null,
+      "result": {
+        "stream_id": "a2",
+        "mode": "raw",
+        "status": "failed",
+        "answer": null,
+        "evidence": null,
+        "citations": [],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": {
+          "code": "MODEL_UNAVAILABLE",
+          "message": "模型网关不可用",
+          "request_id": "req1",
+          "retryable": true,
+          "items": []
+        },
+        "trace": []
+      }
+    }
+  },
+  "comparison_missing": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 2,
+      "mode": "raw",
+      "stream_id": "r2",
+      "seq": 2,
+      "kind": "done",
+      "delta": null,
+      "result": {
+        "stream_id": "r2",
+        "mode": "raw",
+        "status": "done",
+        "answer": "在已核对的原文中未找到下一财年收入，建议核对相应年度报告。",
+        "evidence": "missing",
+        "citations": [],
+        "elapsed_ms": 840,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "核对原始资料"
+        ]
+      }
+    }
+  },
+  "answer_missing": {
+    "schema": "AnswerEvent",
+    "payload": {
+      "chat_id": "c1",
+      "turn_no": 2,
+      "mode": "wiki",
+      "stream_id": "w2",
+      "seq": 2,
+      "kind": "done",
+      "delta": null,
+      "result": {
+        "stream_id": "w2",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "当前知识中未找到下一财年收入，建议核对相应年度报告。",
+        "evidence": "missing",
+        "citations": [],
+        "elapsed_ms": 840,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "查阅年度指标索引"
+        ]
+      }
+    }
+  },
+  "turn_partial_compared": {
+    "schema": "Turn",
+    "payload": {
+      "chat_id": "chat-partial",
+      "turn_no": 1,
+      "question": "修订后每股多少钱，2025 财年收入呢？",
+      "resolved_question": "修订后的每股对价和 2025 财年收入分别是多少？",
+      "wiki": {
+        "stream_id": "wiki-partial",
+        "mode": "wiki",
+        "status": "done",
+        "answer": "修订后每股八美元。[1] 当前知识中未找到 2025 财年收入，建议核对该年度财务报告。",
+        "evidence": "partial",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "修订后收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "修订后的每股现金对价"
+          }
+        ],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "核对修订条款和现有财报期间"
+        ]
+      },
+      "raw": {
+        "stream_id": "raw-partial",
+        "mode": "raw",
+        "status": "done",
+        "answer": "修订后每股八美元。[1] 2025 财年收入为五十万美元。[2]",
+        "evidence": "supported",
+        "citations": [
+          {
+            "cid": "e1",
+            "doc_id": "d1",
+            "zh": {
+              "start": 1,
+              "end": 1,
+              "excerpt": "修订后收购价为每股八美元。"
+            },
+            "original": null,
+            "as_of": "2026-12-01",
+            "basis": "修订后的每股现金对价"
+          },
+          {
+            "cid": "e3",
+            "doc_id": "d3",
+            "zh": {
+              "start": 3,
+              "end": 3,
+              "excerpt": "2025 财年收入为五十万美元。"
+            },
+            "original": null,
+            "basis": "2025 财年实际收入",
+            "as_of": "2025-12-31"
+          }
+        ],
+        "elapsed_ms": null,
+        "tokens": null,
+        "error": null,
+        "trace": [
+          "独立查阅修订公告与 2025 财年报告"
+        ]
+      },
+      "gap": "2025 财年收入在当前知识中未找到，建议核对该年度财务报告。"
+    }
+  },
+  "gaps_compared": {
+    "schema": "Gaps",
+    "payload": [
+      {
+        "origin": "chat",
+        "chat_id": "chat-partial",
+        "turn_no": 1,
+        "message": "2025 财年收入在当前知识中未找到，建议核对该年度财务报告。"
+      }
+    ]
+  },
+  "issue_page": {
+    "schema": "Page",
+    "payload": {
+      "page": {
+        "page_id": "issues-d2",
+        "title": "修订公告疑问",
+        "category": "构建疑问",
+        "snippet": null
+      },
+      "markdown": "已解决：修订后每股 9 美元。见 [[p17]] 的价格沿革及 [[p23]]。[1]",
+      "links": [
+        {
+          "page_id": "p23",
+          "title": "修订公告",
+          "category": "公告",
+          "snippet": null
+        },
+        {
+          "page_id": "p17",
+          "title": "星桥交易",
+          "category": "交易条款",
+          "snippet": null
+        }
+      ],
+      "citations": [
+        "c2"
+      ]
+    }
+  },
+  "fact_page": {
+    "schema": "Page",
+    "payload": {
+      "page": {
+        "page_id": "p17",
+        "title": "星桥交易",
+        "category": "交易条款",
+        "snippet": null
+      },
+      "markdown": "## 价格沿革\n\n修订自 2024-09-01 起生效。[1]\n\n修订后每股 9 美元。[1]",
+      "links": [],
+      "citations": [
+        "c2"
+      ]
+    }
+  }
+}

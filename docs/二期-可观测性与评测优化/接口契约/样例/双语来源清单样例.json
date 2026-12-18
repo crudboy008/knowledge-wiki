@@ -1,0 +1,31 @@
+{
+  "run_id": "demo-run",
+  "documents": [
+    {
+      "doc_id": "demo-05",
+      "zh": {
+        "path": "text/demo-05.txt",
+        "sha256": "2ca81db336d8636eb192aeeb06e31462afa6caa183f99d2bf217a2a47d0b2cb3"
+      },
+      "en": {
+        "path": "source/demo-05/en.txt",
+        "sha256": "35ed7b6978062ffd192c3a4900c5828a69e0d3b3d1a2ebdfd418965606024ccd"
+      },
+      "original": null,
+      "source_url": "https://www.sec.gov/Archives/edgar/data/1496963/000149696324000038/sqsp-20240513.htm",
+      "citations": [
+        {
+          "cid": "demo-c1",
+          "zh": [
+            63,
+            63
+          ],
+          "en": [
+            34,
+            35
+          ]
+        }
+      ]
+    }
+  ]
+}

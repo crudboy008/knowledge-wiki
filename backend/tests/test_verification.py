@@ -38,6 +38,33 @@ class VerificationTest(unittest.TestCase):
                               "private_reasoning", "chain_of_thought", "secret-test-"):
                 self.assertNotIn(protected, trace)
 
+    def test_malformed_tool_arguments_are_preserved_unless_they_expose_private_content(self) -> None:
+        from backend.wiki.domain.record_privacy import safe_to_echo
+
+        safe = '{"pattern":"离线筛选", "pattern":"重复字段",'
+        malformed_header = r'{"nested":"{\"\\u0061uthorization\":\"Bearer private-header-marker\"}",'
+        duplicate = '{"body":{"private_reasoning":"private-duplicate-marker"},"body":"正常稿"}'
+        assigned_key = '{"Bearer private-key-marker":"正常稿"}'
+        private = (malformed_header, duplicate, assigned_key,
+                   '{"content":"GATEWAY_API_KEY=private-value"}',
+                   '{"content":"session_token=private-session"}',
+                   '{"content":"MY_AUTHORIZATION=Bearer private-auth"}',
+                   '{"content":"MY_COOKIE=a=one; b=private-rest"}',
+                   '{"content":"资料 https://example.invalid/?access_t%6Fken=private-token"}',
+                   '{"nested":{"GATEWAY_API_KEY":"private-nested"}}')
+        self.assertTrue(safe_to_echo('{"content":"参考 https://example.invalid/?q=%E5%90%88%E5%90%8C"}'))
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with recording(LocalRecords(root)):
+                for arguments in (safe, *private):
+                    record("工具拒绝", arguments=arguments)
+            rows = [json.loads(line) for line in (root / "records/trace.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows[0]["data"]["arguments"], safe)
+            self.assertTrue(safe_to_echo(safe))
+            for argument, row in zip(private, rows[1:], strict=True):
+                self.assertFalse(safe_to_echo(argument))
+                self.assertNotIn("private-", row["data"]["arguments"])
+
     def test_published_legacy_source_uses_original_evidence_ranges_without_regrouping(self) -> None:
         from backend.wiki.domain.materials import SourceInput
         from backend.wiki.infrastructure.material_files import (
@@ -67,7 +94,7 @@ class VerificationTest(unittest.TestCase):
                 read_source(root, doc.model_copy(update={"line_origins": ((1, 0, 1),)}))
 
     def test_frozen_six_question_references_are_readable_with_bilingual_evidence(self) -> None:
-        spec = json.loads((_ROOT / "docs/09-未见题基准.json").read_bytes())
+        spec = json.loads((_ROOT / "benchmarks/并购尽调/未见题基准.json").read_bytes())
         samples = _ROOT / "samples"
         manifest = samples / "扩展案例/十份短版审阅/中英定位.json"
         self.assertEqual(sha256(manifest.read_bytes()).hexdigest(), spec["中英定位清单摘要"])
@@ -110,7 +137,7 @@ class OwnershipTest(unittest.IsolatedAsyncioTestCase):
         """只在内存查读公开摘录。答案由测试脚本提供，不能用于语义质量评分。"""
         import asyncio
         from unittest.mock import Mock
-        from backend.tests.test_inquiry_runtime import _Script, _call, _final
+        from backend.tests.test_inquiry_runtime import _Script, _call, _frames
         from backend.wiki.application.inquiry_port import InquiryRequest
         from backend.wiki.application.reader import Evidence
         from backend.wiki.infrastructure.version_reader import VersionReader
@@ -152,7 +179,7 @@ class OwnershipTest(unittest.IsolatedAsyncioTestCase):
         script = _Script((ModelReply(calls=(
             _call(1, "read_lines", scope="raw", target="d0006", start=53, end=57),
             _call(2, "read_lines", scope="raw", target="d0008", start=5, end=14),
-        )),), _final("supported",
+        )),), _frames(
             f"两家机构直接持有中间合伙企业的经济权益。卢森堡合伙企业持有共同持有方的权益，层级未明 [{ownership}]。",
             f"它直接持有管理公司 [{manager}]。合并子公司并入建站公司 [{merger}]，建站公司存续 [{surviving}]。"))
         deltas: list[str] = []
@@ -162,6 +189,7 @@ class OwnershipTest(unittest.IsolatedAsyncioTestCase):
 
         result = await InquiryEngine(ToolLoop(script), reader).answer(
             InquiryRequest(run.run_id, "raw", "各层持有关系和合并方向分别是什么？"), emit, asyncio.Event())
+        self.assertEqual(result.evidence, "cited")
         self.assertEqual([item["cid"] for item in result.citations], [ownership, manager, merger, surviving])
         self.assertIn("层级未明 [1]", result.answer)
         self.assertIn("建站公司存续 [4]", result.answer)

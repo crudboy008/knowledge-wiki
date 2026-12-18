@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -37,10 +38,11 @@ from backend.wiki.runtime.knowledge import KnowledgeWorker
 from backend.wiki.runtime.limits import BuildLimits, BuildMeter
 from backend.wiki.runtime.loop import ToolLoop
 from backend.wiki.runtime.protocol import Model, ModelReply, ModelRequest, RuntimeFailure, TextDelta
-from backend.wiki.model_route import BANK_EVAL
+from backend.wiki.model_route import BANK_EVAL, ROOT
 from scripts.bank_channel import RUN, Channel, append, now, quota, verify
-from scripts.bank_eval import TARGET, sha, check_inputs
-from scripts.bank_run import run as ask
+from scripts.bank_eval import TARGET
+from scripts.bank_pack import load_pack
+from scripts.bank_run import _lock, _run_locked
 from scripts.bank_trace import bank_observers
 
 RID = "r-585ac75f8a20431581d838f87af550dd"
@@ -50,6 +52,29 @@ REVIEW_SOURCE = REVIEW / "data/runs" / RID
 REVIEW_SHA = "0b756034fd7118119cd931d094a3c5d0a70ba7737505f16a4d2f223a29a0cd4b"
 DEST = RUN / "整理接续"
 MANIFEST_SHA = "aaaa6378ec87564ec60cc504211b7c1706473a2cbe8cd28609f8783fbb4787a1"
+
+
+LEGACY_PACK = "1892dd836c60759002640f90313c6cbacc75cc6cdbdf13164cfc4fe048c11b0a"
+PACK = ROOT / "benchmarks/银行制度14份81题"
+OLD = ROOT / "artifacts/verification/串行联调1215/第十七次/实测/隔离/runs/r-3523aca1312d4f7db06d03ab11b1b471"
+FROZEN = ROOT / "artifacts/verification/自然回答与独立对照1216/实测前发布库.sha256"
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_inputs() -> dict[str, int]:
+    suite = load_pack(PACK)
+    if suite.fingerprint != LEGACY_PACK:
+        raise ValueError("历史接续的原始评测包有变更")
+    frozen = FROZEN.read_text("utf-8-sig").splitlines()
+    for line in frozen:
+        expected, path = line.split("  ", 1)
+        if sha(OLD / path) != expected:
+            raise ValueError("历史库与冻结清单不一致")
+    return {"评测包匹配": len(read(PACK / "评测包.json")["文件指纹"]), "旧库匹配": len(frozen), "正文篇数": len(suite.documents),
+            "字符数": sum(len(body.decode("utf-8")) for body in suite.documents.values()), "批次软目标": TARGET}
 
 
 def read(path: Path) -> Any:
@@ -447,7 +472,16 @@ async def answers(model: Channel) -> None:
                     raise RuntimeError("问答服务未启动")
                 await asyncio.sleep(0.1)
             append(DEST / "隔离核验.jsonl", {"专属端口": port, "执行进程": os.getpid(), "只读构建": True})
-            await asyncio.to_thread(ask, f"http://127.0.0.1:{port}", DEST, resume=True)
+            suite = load_pack(PACK)
+            if suite.fingerprint != LEGACY_PACK:
+                raise ValueError("历史接续只允许原批次冻结的评测包")
+            lock = DEST / "评测包锁定.json"
+            if not lock.exists():
+                save(lock, {"评测包指纹": suite.fingerprint, "指定已发布版本": None})
+            # 只有上述冻结指纹的旧批次允许按原口径接续，不能补填本期分母。
+            with _lock(DEST):
+                await asyncio.to_thread(_run_locked, f"http://127.0.0.1:{port}", DEST, suite,
+                                        resume=True, published_id=None)
         finally:
             server.should_exit = True
             await task

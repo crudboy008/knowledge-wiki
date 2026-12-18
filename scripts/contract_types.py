@@ -23,8 +23,13 @@ def ts_type(schema: dict[str, Any]) -> str:
     if schema.get("format") == "binary":
         return "File"
     if schema["type"] == "array":
+        # 固定长度的原文行范围保留元组长度，避免把缺少终点的行号当成有效范围。
+        if "prefixItems" in schema and schema.get("minItems") == schema.get("maxItems") == len(schema["prefixItems"]):
+            return "[" + ", ".join(ts_type(part) for part in schema["prefixItems"]) + "]"
         return f"Array<{ts_type(schema['items'])}>"
     if schema["type"] == "object":
+        if "properties" not in schema and isinstance(schema.get("additionalProperties"), dict):
+            return f"Record<string, {ts_type(schema['additionalProperties'])}>"
         rows = ["{"]
         for field, spec in schema["properties"].items():
             optional = "" if field in schema["required"] else "?"
@@ -39,7 +44,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="仅检查类型是否已同步")
     options = parser.parse_args()
-    source = (ROOT / "docs/04-接口定义.yaml").read_text(encoding="utf-8")
+    source = (ROOT / "contracts/接口定义.yaml").read_text(encoding="utf-8")
     schemas = yaml.safe_load(source)["components"]["schemas"]
     parts = ["// 由 python -m scripts.contract_types 根据接口定义生成，请勿手改。"]
     for name, schema in schemas.items():

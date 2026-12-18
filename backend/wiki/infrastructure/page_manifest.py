@@ -10,14 +10,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..application.build_ports import ReleaseEvidence
 from ..domain.materials import UncheckedRange
-from ..domain.page_names import is_deferred_link_name
+from ..domain.page_names import WIKI_MARKER, is_deferred_link_name, markup_view, replace_markers
 from ..domain.plan import validate_plan
 from .material_files import SourceManifest, read_verified
 
 _SYSTEM = frozenset({"wiki/_schema.md", "wiki/_index.md", "wiki/SKILL.md", "wiki/escalations.md"})
 _CONTENT = re.compile(r"wiki/(entities|metrics|relations|open_questions)/[a-zA-Z0-9_-]+\.md")
-_CITATION = re.compile(r"\[(d[0-9]+-c[0-9]+)\]")
+# 双方括号只指知识节点。即使节点名形似证据编号，也不能用于证明事实。
+_CITATION = re.compile(r"(?<!\[)\[(d[0-9]+-c[0-9]+)\](?![\](])")
 _LINK = re.compile(r"\[\[([^\[\]\n]+)\]\]")
+_DISPLAY_HEADER = re.compile(r"\A\uFEFF?---[ \t]*(\r?\n)(?:[^\n]*\n)*?---[ \t]*(?:\r?\n|\Z)")
 Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
 
 
@@ -45,6 +47,7 @@ class PageEntry(_Entry):
 class PageManifest(_Entry):
     run_id: Identifier  # 清单绑定的唯一版本。
     pages: tuple[PageEntry, ...]  # 本版知识文件白名单。
+    url_marker_version: Annotated[int, Field(ge=2, le=2)] | None = None  # 网址标记版本。旧档没有此字段。
 
 
 class _Report(_Entry):
@@ -56,14 +59,36 @@ class _Report(_Entry):
     unchecked: list[UncheckedRange] = Field(default_factory=list)  # 旧报告无此字段，表示无部分核查发布。
 
 
+def _marker_positions_differ(body: str, page: PageEntry, *, display_only: bool = False) -> bool:
+    current, legacy = markup_view(body), markup_view(body, legacy=True)
+    if current == legacy:
+        return False
+    registered = {item.cid for item in page.evidence}
+
+    def positions(view: str) -> tuple[tuple[int, int], ...]:
+        # 比对字符区间，避免同一行同一证据编号的多处出现被合并。
+        links = tuple(match.span() for match in _LINK.finditer(view)
+                      if not display_only or _LINK.fullmatch(markup_view(match[0], legacy=True)) is not None)
+        citations = tuple(match.span() for match in _CITATION.finditer(view)
+                          if not display_only or match[1] in registered)
+        return (*links, *citations)
+
+    return positions(current) != positions(legacy)
+
+
 def delivery_text(body: str, page: PageEntry, manifest: PageManifest, *, strict: bool = False) -> str:
     """仅解析本页登记的同版链接，裸名有歧义时按本行分类及来源缩小范围。"""
+    if page.path == "wiki/_schema.md":
+        # 规范的代码示例不是运行中的知识链接。固定规范由系统创建，候选工具无写权限。
+        return body
     allowed = {item.page_id: item for item in manifest.pages if item.page_id in page.links}
     existing = {name for item in manifest.pages for name in (item.page_id, Path(item.path).stem)}
     resolved: set[str] = set()
 
     def resolve(match: re.Match[str]) -> str:
         name = match.group(1)
+        if not name:
+            raise ValueError("知识页裸名链接缺失、越界或不能唯一解析。")
         candidates = [item for item in allowed.values() if Path(item.path).stem == name]
         if not candidates and name in allowed:
             candidates = [allowed[name]]  # 兼容旧版按页编号存储的正文。
@@ -79,21 +104,51 @@ def delivery_text(body: str, page: PageEntry, manifest: PageManifest, *, strict:
         if len(candidates) != 1:
             if strict:
                 raise ValueError("知识页裸名链接缺失、越界或不能唯一解析。")
+            if _LINK.fullmatch(markup_view(match[0], legacy=True)) is None:
+                return match[0]  # 按旧语法属于字面文本时，保留原样。
             return name  # 不向旧版客户端交付可误跳转的链接。
         destination = candidates[0].page_id
         resolved.add(destination)
         return "[[" + quote(destination, safe="") + "]]"
 
-    delivered = _LINK.sub(resolve, body)
+    legacy = (
+        not strict and manifest.url_marker_version is None and _marker_positions_differ(body, page, display_only=True)
+    )
+    delivered = replace_markers(WIKI_MARKER if strict else _LINK, body, resolve, legacy=legacy)
     if strict and (resolved != set(page.links) or len(page.links) != len(resolved)):
         raise ValueError("实际知识链接与同版页面清单不符。")
+    if legacy:
+        if header := _DISPLAY_HEADER.match(delivered):
+            start = header.end(1)
+            return delivered[:start] + f"url_markers: legacy{header[1]}" + delivered[start:]
+        return "---\nurl_markers: legacy\n---\n" + delivered
     return delivered
+
+
+def _citation_marks(page: PageEntry, lines: list[str], *, legacy: bool = False) -> set[tuple[int, str]]:
+    if page.path == "wiki/_schema.md":
+        return set()
+    return {
+        (index, cid) for index, line in enumerate(lines, 1)
+        for cid in _CITATION.findall(markup_view(line, legacy=legacy))
+    }
+
+
+def _verify_citation_marks(page: PageEntry, marks: set[tuple[int, str]]) -> None:
+    for evidence in page.evidence:
+        if not any((index, evidence.cid) in marks for index in range(evidence.start, evidence.end + 1)):
+            raise ValueError("指定行段中缺少对应证据编号。")
+    if any(not any(e.cid == cid and e.start <= index <= e.end for e in page.evidence) for index, cid in marks):
+        raise ValueError("知识正文中存在未登记的引用。")
 
 
 def validate_pages(
     root: Path, sources: SourceManifest, content: bytes, digests: dict[str, str], *, publishing: bool = False,
 ) -> PageManifest:
     manifest = PageManifest.model_validate_json(content)
+    legacy = manifest.url_marker_version is None
+    if legacy and "url_marker_version" in manifest.model_fields_set:
+        raise ValueError("网址标记版本必须为当前版本，旧档案不登记此字段。")
     ids = {page.page_id for page in manifest.pages}
     paths = {page.path for page in manifest.pages}
     if (manifest.run_id != sources.run_id or len(ids) != len(manifest.pages)
@@ -121,16 +176,14 @@ def validate_pages(
         lines = body.splitlines()
         if not body.strip() or not set(page.links) <= ids or len(set(page.links)) != len(page.links):
             raise ValueError("知识页为空或存在无效链接。")
-        delivery_text(body, page, manifest, strict=publishing)
-        marks = {(index, cid) for index, line in enumerate(lines, 1) for cid in _CITATION.findall(line)}
+        if publishing:
+            delivery_text(body, page, manifest, strict=True)
         for evidence in page.evidence:
             if evidence.cid not in citations or not 1 <= evidence.start <= evidence.end <= len(lines):
                 raise ValueError("页面引用不属于本次资料或超出页面行段。")
-            if not any(f"[{evidence.cid}]" in line for line in lines[evidence.start - 1:evidence.end]):
-                raise ValueError("指定行段中缺少对应证据编号。")
-        if any(not any(e.cid == cid and e.start <= index <= e.end for e in page.evidence)
-               for index, cid in marks):
-            raise ValueError("知识正文中存在未登记的引用。")
+        _verify_citation_marks(page, _citation_marks(page, lines, legacy=legacy and not publishing))
+        if publishing and legacy and page.path != "wiki/_schema.md" and _marker_positions_differ(body, page):
+            raise ValueError("网址标记的识别结果与旧语法不同，须由当前构建程序生成页面清单后发布。")
     return manifest
 
 

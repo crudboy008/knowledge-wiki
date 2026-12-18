@@ -25,6 +25,7 @@ class Search(Strict):
     scope: Scope  # 搜索知识或原文
     query: str  # 普通文本关键词
     cursor: str | None = None  # 当前查询的程序续读位置，首次可省略或为空
+    target: str | None = None  # 仅知识问答可指定授权页面，空值搜索全版。
 
 
 class ReadLines(Strict):
@@ -161,6 +162,106 @@ class OrganizerResult(Strict):
     issues: list[str]  # 未决疑问编号
 
 
+class BuildRead(Strict):
+    file_path: str = Field(description="授权文件的相对路径。")
+    view_range: Annotated[list[int], Field(min_length=2, max_length=2)] | None = Field(
+        default=None, description="从 1 开始的起止行，包含两端。省略或末行为非正数时读到文件末尾。"
+    )
+
+
+class BuildWrite(Strict):
+    file_path: str = Field(description="新候选文件相对路径，或符合整理规则的迁移旧页路径。")
+    content: str = Field(description="完整知识文件，业务事实逐行引用已读证据。疑问文件每行一问。")
+
+
+class BuildEdit(Strict):
+    file_path: str = Field(description="已读候选文件的相对路径。")
+    old_string: str = Field(min_length=1, description="从实际已读正文原样复制要替换的文字，可为行内文字、整行或多行。默认须唯一匹配。")
+    new_string: str = Field(description="替换后的文字。保留原有证据、历史事实和限定条件；可在已读实体的 aliases 行增补有据别名，写后回读。")
+    replace_all: bool = Field(default=False, description="为真则一次替换全部精确命中，各位置均须先读取并获得编辑权限。")
+
+
+class BuildGlob(Strict):
+    pattern: str = Field(description="匹配授权文件路径的通配模式，例如 **/*.md。")
+    path: str | None = Field(default=None, description="搜索起点目录，省略时搜索已授权目录。")
+    cursor: str | None = Field(default=None, description="原查询返回的续页凭据。")
+
+
+class BuildGrep(Strict):
+    pattern: str = Field(description="要搜索的正则表达式。")
+    path: str | None = Field(default=None, description="搜索起点目录或指定文件，省略时搜索已授权文件。")
+    cursor: str | None = Field(default=None, description="原查询返回的续页凭据。")
+
+
+class BuildExtraction(Strict):
+    documents_filed: list[str]  # 已完整读完并归档的本批文件名，分段使用实际分段文件名。
+    memories_written: list[str] | None = None  # 本次创建或编辑的知识文件路径，可省略。
+
+
+class BuildAnalysis(Strict):
+    notes: str | None = None  # 核查输入与改动摘要，可省略。
+    memories_written: list[str] | None = None  # 本次创建或编辑的知识文件路径，可省略。
+    invalid_existing: bool = Field(default=False, description="仅在核实已有事实失实且无法安全修正或标疑时填真，终止构建。")
+
+
+class BuildResolution(Strict):
+    resolved: Annotated[int, Field(ge=0)]  # 冻结清单中的实际已解决数量。
+    unresolvable: Annotated[int, Field(ge=0)]  # 冻结清单中当前材料不足的数量。
+    still_open: Annotated[int, Field(ge=0)]  # 未处置及仍开放的冻结疑问数量。
+
+
+class BuildOrganization(Strict):
+    index_entries: Annotated[int, Field(ge=0)]  # 索引中不同的有效入口数量，不计迁移标记。
+    changes: str | list[str] | None = None  # 重命名、合并、修复的简短说明或清单，可省略。
+    notes: str | None = None  # 整理备注，可省略。
+
+
+BUILD_RESULTS: dict[Role, type[Strict]] = {
+    "extractor": BuildExtraction, "analyzer": BuildAnalysis,
+    "resolver": BuildResolution, "organizer": BuildOrganization,
+}
+
+BUILD_FILE_TOOLS: dict[str, tuple[str, type[Strict]]] = {
+    "read": ("从实际授权目录读取文件正文，可指定行段。", BuildRead),
+    "write": ("按授权写入整份新文件。仅整理可按规则为已完全迁移的旧页写迁移标记。", BuildWrite),
+    "edit": ("在已读文件中执行文字替换，默认要求原文字唯一。", BuildEdit),
+    "glob": ("按名称模式发现授权文件。", BuildGlob),
+    "grep": ("按内容查找匹配行。命中是定位，引用前仍须读原书证。", BuildGrep),
+}
+
+
+def build_tool_definitions(role: Role) -> tuple[JsonObject, ...]:
+    definitions = dict(BUILD_FILE_TOOLS)
+    if role == "resolver":
+        definitions["resolve_issue"] = ("逐项提交处置证据和实际使用的查读回执。", ResolveIssue)
+    definitions["finish"] = ("结束本角色的任务并提交实际结果。", Finish)
+    result: list[JsonObject] = []
+    for name, (description, args) in definitions.items():
+        parameters = args.model_json_schema()
+        if name == "finish":
+            parameters["properties"] = {"result": BUILD_RESULTS[role].model_json_schema()}
+        elif name == "grep" and role == "resolver":
+            description += "解疑省略路径时只搜索 wiki/（知识区）；查原文须明确指定 batches/（原文批次目录）或其授权文件。"
+            parameters["properties"]["path"]["description"] = "从指定授权文件或目录开始。省略时只搜索 wiki/（知识区）。"
+        result.append({"type": "function", "function": {
+            "name": name, "description": description, "parameters": parameters,
+        }})
+    return tuple(result)
+
+
+def parse_build_arguments(role: Role, name: str, raw: str) -> Strict:
+    kind: type[Strict]
+    if name == "finish":
+        kind = Finish
+    elif name == "resolve_issue" and role == "resolver":
+        kind = ResolveIssue
+    elif name in BUILD_FILE_TOOLS:
+        kind = BUILD_FILE_TOOLS[name][1]
+    else:
+        raise KeyError(name)
+    return kind.model_validate(parse_object(raw))
+
+
 class QueryResult(Strict):
     evidence: Literal["supported", "partial", "conflict", "missing", "clarify"]  # 证据判定
     citations: list[str]  # 已读证据编号，按引用顺序
@@ -221,6 +322,10 @@ def tool_definitions(role: Role, *, batch_receipt: bool = False, may_rephrase: b
         if role not in roles:
             continue
         parameters: JsonObject = args.model_json_schema()
+        if name == "search" and role != "analyst":
+            search_properties = parameters["properties"]
+            assert isinstance(search_properties, dict)
+            search_properties.pop("target", None)
         if role in ("analyst", "baseline"):
             if name in ("search", "read_lines", "list_pages"):
                 properties = parameters["properties"]
@@ -236,6 +341,8 @@ def tool_definitions(role: Role, *, batch_receipt: bool = False, may_rephrase: b
                     cursor["description"] = "首次传 null。续页只传本工具以相同查询条件返回的游标。"
             if name == "search":
                 description = "按普通文本关键词定位，返回命中行、实际总行数与授权可读范围。引用前必须按行读证。"
+                if role == "analyst":
+                    description += "传页面编号到 target（资源编号）时仅查该页，省略或留空时查全库。"
             elif name == "read_lines":
                 description = "按授权资源编号读取指定文本行。起止行以搜索或目录回执为准。原文每次只读一个授权区间。"
             elif name == "list_docs":

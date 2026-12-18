@@ -9,7 +9,8 @@ from pathlib import Path
 
 from backend.wiki.model_route import BANK_MODEL
 from scripts import bank_report
-from scripts.bank_judge import DIMENSIONS, PACK, SCORE, Obj, digest, rows, write
+from scripts.bank_judge import DIMENSIONS, Obj, digest, rows, write
+from scripts.bank_report import PACK, SCORE
 
 
 _VERSION = "r-offline"

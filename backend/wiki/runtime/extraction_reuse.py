@@ -11,11 +11,20 @@ from typing import Any
 from ..domain.materials import PreparedRun, digest
 from ..domain.plan import Plan, validate_plan
 from .files import Issue, PageInfo, PageSnapshot
-from .knowledge_editor import IDENTIFIER, header, path_for, references
+from .knowledge_editor import IDENTIFIER, header, path_for, plain, references
 from .knowledge_files import CandidateFiles, open_verified, read_bytes
 from .knowledge_pages import candidate_bytes, initial_pages, issue_summaries, manifest, snapshot_bytes
 from .markdown_edit import source_of
 from .schema import ExtractorResult, RegisterIssue
+
+# 一期已验收原样知识规范的完整文件摘要，继续核对旧档案，不将当前规范替换进去。
+_PHASE_ONE_SCHEMA_SHA256 = "d7b1a1827fe0ea99c2e3bdd8ffd597d4b00e84b11d28a5f688ce2f17beffce60"
+
+
+def recognized_schema(page: PageSnapshot, current: PageSnapshot) -> bool:
+    return page == current or (
+        page.info == current.info and digest(snapshot_bytes(page)) == _PHASE_ONE_SCHEMA_SHA256
+    )
 
 
 @dataclass(frozen=True)
@@ -65,9 +74,14 @@ def _page(text: str, system: dict[str, PageSnapshot]) -> PageSnapshot:
         title = json.loads(lines[2].removeprefix("description: "))
         aliases = json.loads(lines[3].removeprefix("aliases: "))
         _require(isinstance(title, str) and isinstance(aliases, list) and all(isinstance(a, str) for a in aliases))
-        info = PageInfo(key, category, title, tuple(aliases), segment)
-    _require(lines[:6] == header(info))
-    return PageSnapshot(info, lines, references(lines), source)
+        kind = None
+        if lines[4].startswith("metadata: "):
+            metadata = json.loads(lines[4].removeprefix("metadata: "))
+            _require(isinstance(metadata, dict) and set(metadata) == {"type"} and isinstance(metadata["type"], str))
+            kind = plain(metadata["type"], 80)
+        info = PageInfo(key, category, title, tuple(aliases), segment, kind)
+    _require(lines[:len(header(info))] == header(info))
+    return PageSnapshot(info, lines, () if info.category == "schema" else references(lines), source)
 
 
 def load_extraction(
@@ -132,7 +146,7 @@ def load_extraction(
             _require(data["agent"] == "extractor" and batch in batches)
             if kind == "复用核对":
                 receipts[batch, attempt] = ExtractorResult.model_validate(data["result"])
-        elif kind == "工具回执" and data["result"].get("ok") is True:
+        elif kind in ("工具回执", "通用文件核验") and data["result"].get("ok") is True:
             value = data["result"]["data"]
             if data["tool"] == "finish":
                 receipts[batch, attempt] = ExtractorResult.model_validate(value)
@@ -151,7 +165,8 @@ def load_extraction(
 
     _require(confirmed_plan and terminal == "failed" and joined["status"] == "failed"
              and joined["expected"] == list(plan.steps[0].inputs) and joined["completed"] == list(succeeded))
-    _require(audit["snapshot"] == hashes and system.keys() <= pages.keys() and pages["_schema"] == system["_schema"])
+    _require(audit["snapshot"] == hashes and system.keys() <= pages.keys()
+             and recognized_schema(pages["_schema"], system["_schema"]))
     _require(audit["report"]["issues"] == list(issue_summaries(issues, frozenset())))
     CandidateFiles(root / "wiki").check(candidate_bytes(pages))
     manifest(pages, run.run_id, evidence)

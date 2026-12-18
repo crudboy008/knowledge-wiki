@@ -1,0 +1,16 @@
+model: opencode-go/deepseek-v4.1-flash
+roles:
+  builder:
+    reasoning_effort: high
+  extractor:
+    reasoning_effort: high
+  resolver:
+    reasoning_effort: high
+  analyzer:
+    reasoning_effort: high
+  organizer:
+    reasoning_effort: high
+  analyst:
+    reasoning_effort: high
+  baseline:
+    reasoning_effort: high

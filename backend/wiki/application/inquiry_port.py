@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, TypeAlias
+from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict
 from uuid import uuid4
 
 from .reader import Evidence
@@ -21,12 +21,18 @@ class InquiryIdentity:
     run_id: str  # 已发布知识版本编号。
     chat_id: str  # 本次提问所在的会话编号。
     turn_no: int  # 会话内的轮次，从一开始。
-    mode: Mode  # 执行侧，独立银行评测只观察知识侧。
+    mode: Mode  # 本次实际发起的执行侧。
     stream_id: str  # 单次执行流编号。
     request_id: str  # 与终态错误共用的追踪号。
 
 
 ObserverFactory: TypeAlias = Callable[[InquiryIdentity], InquiryObserver | None]  # 仅隔离评测进程注入。
+
+
+class RetrievalEvent(TypedDict):
+    title: str  # 本次实际发生的查读动作或回执。
+    detail: str  # 已脱敏纯文本，按实际记录呈现。
+    call_id: NotRequired[str]  # 可安全展示的上游工具调用编号。
 
 
 @dataclass(frozen=True)

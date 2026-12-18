@@ -1,0 +1,44 @@
+dialog:has(.build-upload) {
+  width: min(730px, 94vw);
+  max-width: min(730px, 94vw);
+  max-height: 94dvh;
+  padding: 20px 26px;
+}
+
+.build-upload-controls { min-width: 0; margin: 0; padding: 0; border: 0; }
+.build-upload-targets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; }
+.build-upload .build-upload-target:disabled { background: #eeeae2; color: #50493d; opacity: 1; }
+.build-upload-hint { margin: 8px 0 12px; padding: 8px 12px; border-radius: 9px; background: #f6ede4; color: #7c5743; font-size: 13px; }
+.build-upload-history { margin: 0 0 10px; font-size: 13px; }
+.build-upload-matches { max-height: 5em; margin: 6px 0 10px; overflow: auto; }
+.build-upload-picker { margin: 10px 0 5px; }
+.build-upload-picker .row { gap: 8px; justify-content: flex-start; }
+.build-upload-pick::before { content: '+ '; }
+.build-upload-materials { margin: 8px 0 12px; }
+.build-upload-tools, .build-upload-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.build-upload-tools { justify-content: space-between; gap: 6px; }
+.build-upload-tools .search { width: min(170px, 100%); height: 34px; margin: 0; font-size: 13px; }
+.build-upload-filters button { font-size: 13px; padding: 6px 12px; }
+.build-upload-filters button[aria-pressed='true'] { background: #f4e2d6; color: #9d4425; }
+.build-upload-list { margin: 5px 0; font-size: 14px; }
+.build-upload-list li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+.build-upload-list li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.build-upload-list .tag { margin-right: 6px; }
+.build-upload-list button { flex-shrink: 0; }
+.build-upload-pages { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; font-size: 13px; }
+.build-upload-pages button { padding: 3px 8px; }
+.build-upload-name { display: flex; gap: 12px; align-items: center; white-space: nowrap; }
+.build-upload-name input { flex: 1; min-width: 0; margin-top: 0; }
+.build-upload-feedback:not(:empty) { margin: 10px 0; }
+.build-upload .outbound { margin-block: 12px 8px; }
+
+@media (max-height: 760px) {
+  dialog:has(.build-upload) { padding-block: 14px 5px; }
+  .build-upload-list li { padding-block: 2px; }
+  .build-upload-hint { margin-block: 6px; padding-block: 5px; }
+}
+
+@media (max-width: 480px) {
+  dialog:has(.build-upload) { padding-inline: 13px; }
+  .build-upload-targets { gap: 8px; }
+}

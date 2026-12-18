@@ -1,0 +1,129 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>并购尽调 · 知识库交互原型</title>
+<!-- 仅用于比较 B 工作台和 C 对话布局。所有操作均为离线样例。 -->
+<style>
+*{box-sizing:border-box}body{margin:0;color:#302f2b;background:#faf9f5;font:15px/1.7 "Segoe UI","Microsoft YaHei",sans-serif;--line:#e5e2da;--rust:#b45332;--paper:#fffefa}button,textarea{font:inherit;color:inherit}button{background:none;border:none;cursor:pointer;padding:7px 12px;border-radius:9px;transition:background .15s}button:hover,.on{background:#eae8df}button:focus-visible{outline:2px solid var(--rust)}h1,h2,.serif{font-family:Georgia,"Songti SC",SimSun,serif;font-weight:600;line-height:1.4}h1{font-size:34px;letter-spacing:-.8px;margin:18px 0 8px}h2{font-size:21px;margin:14px 0}small,.muted{color:#706d66;font-size:13px}svg{vertical-align:-4px;margin-right:9px}#app{display:grid;height:100dvh;grid-template-columns:228px 1fr}aside{background:#f1f0e9;padding:23px 14px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:5px}aside button{text-align:left;font-size:14px}aside small{margin:22px 12px 5px}.brand{font: bold 22px Georgia;margin:0 10px 24px}
+/* 原图 473 像素，居中显示圆形图案，隐藏外围白底。 */
+.logo{display:inline-block;width:24px;height:24px;flex:none;vertical-align:middle;margin-right:9px;border-radius:50%;background:url("知识库标志.png") center/152.5% no-repeat}
+.brand .logo{width:30px;height:30px;vertical-align:-6px;margin-right:10px}
+@media(max-width:720px){.logo{width:22px;height:22px;margin-right:7px}.brand .logo{width:26px;height:26px;vertical-align:-5px;margin-right:8px}}
+footer{margin-top:auto;border-top:1px solid var(--line);padding:15px 9px 0}main{min-width:0;overflow:auto}header,.row,nav,.switch,.rowline{display:flex;align-items:center;gap:10px}header{padding:0 26px;height:62px;border-bottom:1px solid var(--line);font-size:14px;justify-content:space-between}.tag{font-size:12px;color:#875032;background:#f5e7dd;border-radius:6px;padding:3px 8px}.wrap{max-width:980px;margin:auto;padding:28px 5% 100px}nav{margin-top:26px;border-bottom:1px solid var(--line);gap:22px;overflow:auto}nav button{white-space:nowrap;border-radius:0;border-bottom:2px solid transparent;padding:9px 1px;color:#726e65}nav button.active{border-color:#302f2b;color:#302f2b;font-weight:600}.primary{background:#302f2b;color:white}.primary:hover{background:#554f48}.row{justify-content:space-between;flex-wrap:wrap}.panel{border:1px solid var(--line);background:var(--paper);border-radius:16px;padding:20px 24px;margin:20px 0}.line{width:100%;display:flex;gap:12px;align-items:center;text-align:left;border-bottom:1px solid var(--line);border-radius:0;padding:14px 4px}.line small:last-child{margin-left:auto}.rust{color:var(--rust)}.track{display:flex;justify-content:space-between;position:relative;margin:20px 0 10px}.track:before{content:'';position:absolute;top:16px;left:8%;right:8%;border-top:1px solid #c5b6a3}.track button{position:relative;padding:0 4px;font-size:13px}.track b{display:block;margin:auto auto 8px;background:#eae8df;color:#777;border-radius:50%;line-height:32px;width:32px}.track .done b{background:#e5eee4;color:#356443}.track .current b{background:#bd603f;color:white}.cols{display:grid;grid-template-columns:1fr 1fr;gap:32px}.chatgrid{display:grid;grid-template-columns:1.1fr 1fr;height:calc(100dvh - 63px);padding:14px 16px 70px 0}.chat{display:flex;flex-direction:column;min-width:0;padding:6px clamp(18px,3vw,56px) 8px;overflow:auto}.talk{max-width:710px;margin:0 auto;width:100%;padding-bottom:18px}.bubble{border-radius:17px;background:#eeece5;width:fit-content;margin:24px 0 24px auto;padding:11px 17px}.reply{font:17px/1.95 Georgia,"Microsoft YaHei";margin:12px 0}.reply button{padding:0 7px;background:#ebe8df;font:13px/1.6 sans-serif;vertical-align:2px}.side{background:var(--paper);border:1px solid #dedbd3;box-shadow:0 3px 12px #31200006;border-radius:16px;padding:16px 24px;overflow:auto;min-width:0}.side nav{margin-top:4px;gap:17px;font-size:14px}.compose{margin:auto 0 0;background:white;padding:15px;border:1px solid #dcd8cf;border-radius:19px;box-shadow:0 3px 10px #433b3010}textarea{resize:none;border:0;outline:0;width:100%;background:none}.send{background:#bf6042;color:white;font-size:22px;line-height:1.1;padding:5px 9px}.switch{position:fixed;z-index:6;bottom:13px;left:50%;transform:translateX(-50%);border-radius:25px;background:#302f2b;box-shadow:0 5px 20px #0002;color:white;padding:4px 8px;white-space:nowrap;font-size:13px}.switch button:hover{background:#ffffff21}.switch .sel{background:#f7f3ea;color:#292723;border-radius:20px}.price{font:38px Georgia;letter-spacing:-1px}.note{background:#f7f3ea;padding:14px 17px;border-left:3px solid #cb815d;margin:18px 0}.chip{border:1px solid #dcd8cf;padding:5px 10px;font-size:13px;margin:4px 3px}.mini{display:none}.stack{margin:10px 0 10px 9px;padding-left:22px;border-left:1px solid #dedbd3}.entry{position:relative;padding:6px 0 18px}.entry:before{content:'';position:absolute;width:9px;height:9px;border-radius:9px;left:-27px;top:15px;background:#c87151}.entry button{padding:4px 0;color:#955137}p{margin:9px 0 15px}dialog{border:1px solid var(--line);border-radius:20px;padding:25px;width:min(520px,94vw);color:inherit;background:#fffefa}dialog::backdrop{background:#25201b44}
+@media(max-width:1050px){#app{grid-template-columns:1fr}aside{display:none}aside.open{display:flex;position:fixed;inset:0 auto 0 0;width:230px;z-index:8;box-shadow:0 0 0 100vw #0003}.mini{display:inline}header{padding:0 12px}}@media(max-width:720px){.chatgrid,.cols{display:block;height:auto}.chatgrid{padding:5px 12px 90px}.chat{padding:5px}.panel,.side{padding:14px}.line{font-size:13px}.line small{font-size:11px}.brand{font-size:19px}h1{font-size:27px}nav{gap:15px}.track button{font-size:12px}.rowline{flex-wrap:wrap}header{font-size:12px}.switch{gap:0}.switch button{padding:7px 10px}}
+/* 对话布局：只滚动消息内容，输入区保持可见。 */
+.chatgrid{grid-template-columns:minmax(0,1fr) minmax(380px,39%);padding:14px 16px 72px;gap:16px}
+.chatgrid.solo{grid-template-columns:1fr}
+.chatgrid .chat{width:100%;margin:auto;max-width:800px;height:100%;min-height:0;padding:0 12px;overflow:hidden}
+.chatgrid .talk{overflow:auto;max-width:none;min-height:0;padding:0 14px 28px;scrollbar-width:thin}
+.chatgrid .compose{flex-shrink:0;margin-top:auto;margin-bottom:4px}
+.chatgrid .side{padding:0 20px 20px;scrollbar-width:thin}
+.tools{position:sticky;top:0;background:var(--paper);z-index:2;padding-top:10px}
+.tools nav{gap:14px}
+.chatgrid .reply button:hover,.chatgrid .chip:hover{background:#eddaca}
+.chatgrid .line{padding:10px 4px}
+.chatgrid .track button{font-size:12px}
+.chatgrid .panel{padding:12px}
+.chatgrid .chip.key{color:#9b4329;background:#f6e8df;border-color:#e7c7b6}
+#app aside .recent{font-size:13px;line-height:1.5}
+@media(max-width:900px){
+.chatgrid{display:grid;padding:4px 6px 65px;grid-template-columns:1fr}
+.chatgrid .side{position:fixed;inset:6px 0 0 auto;width:min(460px,100%);z-index:10;box-shadow:0 0 0 100vw #2223}
+}
+@media(max-width:720px){.chatgrid .chat{padding:0 4px}.chatgrid .talk{padding:0 7px 15px}.chatgrid .compose{padding:10px}.chatgrid .reply{font-size:15px}.chatgrid .bubble{margin:12px 0 12px auto}.chatgrid .track button{padding:0 1px}.chatgrid .side{padding:0 12px 16px}}
+@media(min-width:1051px){.chatgrid .explore{display:none}} .chatgrid .talk{padding-top:clamp(0px,5vh,52px)}.chatgrid .reply button{white-space:nowrap}aside{overflow-y:auto}
+#app.hybrid aside .recent{padding-left:38px}
+.hybrid .recent.selected{color:var(--rust);font-weight:600}
+.hybrid .wrap{padding-top:14px}
+.hybrid .wrap h1{font-size:29px}
+.hybrid .wrap .line{padding:14px 10px}
+.hybrid .side .tools{padding-bottom:10px;border-bottom:1px solid var(--line)}
+.hybrid .chatgrid.solo .chat{max-width:770px}
+.hybrid .chatgrid .talk{padding-top:clamp(0px,3vh,36px)}
+.hybrid .chatgrid .compose{box-shadow:0 3px 12px #4836120b}
+@media(max-width:610px){.switch{gap:0;font-size:12px}.switch button{padding:7px 6px}.switch button:first-child,.switch button:last-child{display:none}.hybrid header .tag{display:none}}
+.hybrid main{height:calc(100dvh - 65px)}.hybrid .chatgrid{height:calc(100dvh - 127px);padding-bottom:7px}.hybrid .wrap{padding-bottom:25px}</style>
+<div id="app"></div><dialog id="modal"></dialog><div class="switch" id="switcher"></div><script src="样例.js"></script><script>
+// 设计状态：布局、活动页面、构建进度、选中的样例问题、资料范围。
+let variant=new URLSearchParams(location.search).get('variant')==='C'?'C':'B',tab=0,phase=5,q=0,small=false,timer,raw=false;
+const steps=['知识提取','疑问处理','知识核查','全局整理','构建报告'], desc=['按批次阅读文档，记录实体、金额和来源。','交叉核对不同日期的交易条款。','回到原文检查金额、日期与统计口径。','生成知识索引，保留历史值及未决事项。','复核文件覆盖范围与引用位置。'];
+const questions=['这笔交易的每股收购价格是如何变化的？','两份调整后 EBITDA 数据能直接比较吗？','2025 财年的营业收入是多少？'];
+const icons=['M3 3h18v18H3zM9 3v18','M5 3h14v18H5zM8 8h8M8 12h8M8 16h5','M4 7h16M4 12h16M4 17h16','M3 4q5 -2 9 1 4 -3 9 -1v16q-5 -2 -9 1 -4 -3 -9 -1zM12 5v16','M4 4h16v13H9l-5 4z'];
+function icon(n){return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="'+icons[n]+'"/></svg>'}
+const btn=(label,action,cl='')=>'<button class="'+cl+'" onclick="'+action+'">'+label+'</button>';
+const fileList=()=>demoFiles.map((f,i)=>small&&![4,6,7].includes(i)?'':btn(icon(1)+f[1]+'<small>'+f[0]+'　↗</small>','showSource('+i+')','line')).join('');
+function pop(title,body){modal.innerHTML='<div class="row"><b>'+title+'</b>'+btn('✕','modal.close()')+'</div>'+body;modal.showModal()}
+function file(i){let f=demoFiles[i];pop(f[1],'<small>'+f[0]+'　·　'+f[2]+'　·　美国证券交易委员会披露</small><div class="note">'+f[3]+'</div><p>样例中文摘要，未做逐字翻译。</p><a class="rust" target="_blank" rel="noopener" href="https://www.sec.gov/Archives/edgar/data/1496963/'+paths[i]+'">查看英文原件 ↗</a>')}
+// 右栏独立于当前问题。切换标签时保留草稿和阅读位置。
+let pane=false,sourceId=null;
+// 融合版中，主导航切换整页。证据面板只属于问答页。
+let savedDraft='',savedScroll=0,topic=0; // 未发送的输入、消息滚动位置、知识目录当前主题
+function evidence(){
+ if(variant!=='D')return go(3);
+ if(pane&&sourceId===null)return hidePane();
+ pane=true;sourceId=null;render()
+}
+function go(i){
+ if(variant==='D'){pane=false;sourceId=null;tab=i;render();return}
+ if(variant==='C'){pane=i!==4;sourceId=null}
+ if(i===0)q=0;
+ tab=i;render()
+}
+function showSource(i){if(variant==='B'||(variant==='D'&&tab!==4))return file(i);if(variant==='D'){sourceId=i;pane=true;render();return}pane=true;sourceId=i;tab=1;render()}
+function hidePane(){pane=false;sourceId=null;render();document.querySelector('#togglePanel')?.focus()}
+function sourceView(i){
+ const f=demoFiles[i];
+ return btn('← 全部披露文件','go(1)','chip')+'<h2>'+f[1]+'</h2><small>'+f[0]+' · '+f[2]+'</small><div class="note">'+docsFallback[i][3]+'</div><p>中文样例摘要，未做逐字翻译。</p><a class="rust" target="_blank" rel="noopener" href="https://www.sec.gov/Archives/edgar/data/1496963/'+paths[i]+'">查看英文原件 ↗</a>'
+}
+function start(){document.querySelector('aside')?.classList.remove('open');pop('选择构建材料','<p>原型仅模拟执行进度，不上传资料或调用模型。</p>'+btn('小规模现场演示 · 公告与修订、交割','build(true)','line')+btn('完整示例 · 全部披露文件','build(false)','line'))}
+function build(v){topic=0;clearInterval(timer);modal.close();small=v;phase=0;q=0;raw=false;go(2);timer=setInterval(()=>{if(++phase===5)clearInterval(timer);render()},1100)}
+function progress(){return '<div class="panel"><div class="row"><b>'+ (small?'现场小样':'完整资料')+' · '+(phase===5?'模拟构建完成':'模拟执行中')+'</b>'+btn(phase===5?'重新构建':'查看资料',phase===5?'start()':'go(1)','chip')+'</div><div class="track">'+steps.map((s,i)=>btn('<b>'+(i<phase?'✓':i+1)+'</b>'+s,'stage('+i+')',i<phase?'done':i===phase?'current':'')).join('')+'</div><small>'+(phase===5?'点击阶段查看智能体的任务说明。':desc[phase])+'</small></div>'}
+function stage(i){pop(steps[i],'<p>'+desc[i]+'</p><small>'+(i<phase?'已完成':i===phase?'进行中':'等待执行')+' · 模拟状态</small>')}
+function timeline(subject=q){
+ if(subject===1)return '<h2>口径核对</h2><div class="note">公司披露 · 2.354 亿美元</div>'+btn('2023 财年年度报告 ↗','showSource(1)','line')+'<div class="note">模拟分析师估计 · 约 2.52 亿美元</div><p>按信贷协议口径估算，未经核实。不能替代公司披露值。</p><a class="rust" href="https://github.com/anthropics/claude-quickstarts/blob/main/managed-agents/knowledge-wiki/example_data/analyst_note_synthetic.md" target="_blank">模拟分析师材料 ↗</a>';
+ if(subject>=2)return '<h2>未找到对应证据</h2><p>当前资料范围</p>'+fileList();
+ return '<h2>每股现金对价</h2><div class="price">$46.50 <small>美元 / 股</small></div><div class="stack">'+[4,6,7].map((i,j)=>'<div class="entry"><small>'+demoFiles[i][0]+'</small><br><b>'+['初始协议 · 44.00 美元','修订协议 · 46.50 美元','交易交割 · 46.50 美元'][j]+'</b><br>'+btn(demoFiles[i][1]+' ↗','showSource('+i+')')+'</div>').join('')+'</div><div class="note">初始报价已被修订。查询当前价格时采用交割披露，保留原报价供追溯。</div>'}
+// 全页知识目录独立于当前问题，阅读文档不改变上次问答。
+function knowledge(){
+ const names=small?['收购价格变更']:['收购价格变更','财务指标口径'];
+ return '<div class="rowline">'+names.map((n,i)=>btn(n,'topic='+i+';render()',i===topic?'primary':'chip')).join('')+'</div><div class="panel">'+timeline(topic)+'</div>'+btn('就此主题提问 →','ask(topic)','primary')
+}
+function choices(){return questions.map((x,i)=>(small&&i===1)||(variant==='C'&&i===q)?'':btn(x+'　›','ask('+i+')','line')).join('')}
+function ask(i){if(phase!==5)return go(2);savedDraft='';savedScroll=0;const field=document.querySelector('#question');if(field)field.value='';q=i;raw=false;if(variant==='C'&&pane&&innerWidth>900)go(3);else go(4);document.querySelector('.talk')?.scrollTo(0,0);if(innerWidth<=720)document.querySelector('main').scrollTop=0}
+function send(){const t=document.getElementById('question').value.trim();if(t)ask(/价格|股|收购|报价/.test(t)?0:!small&&/利润|EBITDA|口径/i.test(t)?1:/2025/.test(t)?2:3)}
+function chat(){let cite=i=>btn('['+(i===4?1:i===6?2:3)+']','showSource('+i+')');let answer=[raw?'原文对照样例：5 月公告为 44 美元'+cite(4)+'，9 月修订为 46.50 美元'+cite(6)+'，10 月交割确认了修订价。'+cite(7):'最终收购价为 <b>每股 46.50 美元</b>，以现金支付。'+cite(7)+'<p>最初协议给出的价格是每股 44 美元。'+cite(4)+' 随后双方在 9 月修订协议，将每股价格上调 2.50 美元。'+cite(6)+'</p>', '不能直接比较。公司年报披露为 2.354 亿美元，模拟分析师材料按信贷协议口径估算约 2.52 亿美元。后者未经核实。'+btn('年报 ↗','showSource(1)'), '资料未覆盖 2025 财年。需要补充该财年的审计报告或收入披露。','这是静态交互原型。请选择下方的示例问题。'][q];
+return '<div class="talk"><div class="bubble">'+(questions[q]||'其他问题')+'</div><b><span class="logo" aria-hidden="true"></span>'+(raw?'原文对照':'知识库回答')+'</b><div class="reply">'+answer+'</div>'+btn(q!==0?'查看资料':raw?'返回知识库回答':'对照原文',q===0?'raw=!raw;render()':'go(1)','chip')+btn(variant==='C'&&pane&&tab===3||variant==='D'&&pane&&sourceId===null?'收起证据':'查看证据 →',variant==='C'&&pane&&tab===3||variant==='D'&&pane&&sourceId===null?'hidePane()':'evidence()','chip key')+'<div class="explore"><p><small>继续探索</small></p>'+choices()+'</div></div><div class="compose"><textarea rows="2" id="question" placeholder="试试询问收购价格…" onkeydown="if(event.key===\'Enter\'&&!event.isComposing){event.preventDefault();send()}"></textarea><div class="row"><small>Squarespace · 静态问答样例</small>'+btn('↑','send()','send')+'</div></div>'}
+// 公开披露原文的归档相对路径，顺序与资料清单一致。
+const paths=['000149696323000010/sqsp-20221231.htm','000149696324000010/sqsp-20231231.htm','000149696324000017/sqsp-20240418.htm','000149696324000032/sqsp-20240331.htm','000149696324000038/sqsp-20240513.htm','000114036124038138/ny20030653x9_defm14a.htm','000114036124040626/ny20030653x13_8k.htm','000114036124043631/ny20030653x27_8k.htm'];
+// 每行依次为披露日期、中文标题、申报类型和演示摘要。
+const docsFallback=[["2023-03-09","2022 财年年度报告","10-K","核查历史经营情况与财务基准。"],["2024-02-28","2023 财年年度报告","10-K","查阅公司披露的年度经营指标及口径。"],["2024-04-22","年度股东大会委托书","DEF 14A","了解股东大会和公司治理信息。"],["2024-05-07","第一季度报告","10-Q","查看交易公告前的季度经营情况。"],["2024-05-13","初始并购公告","8-K","初始现金对价为每股 44.00 美元。"],["2024-08-22","并购委托书","DEFM14A","追溯修订前的交易安排及股东表决材料。"],["2024-09-09","修订协议公告","8-K","每股现金对价由 44.00 美元调整至 46.50 美元。"],["2024-10-17","交割公告","8-K","交易已完成，每股现金对价为 46.50 美元。"]];
+if(!window.demoFiles)window.demoFiles=docsFallback;function render(){
+const draft=document.querySelector('#question')?.value||'',scroll=document.querySelector('.talk')?.scrollTop||0;
+const hybrid=variant==='D';app.classList.toggle('hybrid',hybrid);if(hybrid&&document.querySelector('#question')){savedDraft=draft;savedScroll=scroll}
+let work=variant==='B',done=phase===5,active=hybrid?(tab===4?3:tab):work?tab:[0,4].includes(tab)?3:tab;
+const tabs=['概览','原始资料','构建过程','知识页面','智能问答'];
+let nav='<nav>'+tabs.map((t,i)=>!work&&[0,4].includes(i)?'':btn(t,'go('+i+')',i===active?'active':'')).join('')+'</nav>';
+let section=active===1?'<h2>披露文件</h2>'+fileList():active===2?progress()+steps.map((s,i)=>btn('<b class="rust">0'+(i+1)+'</b>'+s+'<small>'+(i<phase?'已完成':i===phase?'进行中':'待执行')+'</small>','stage('+i+')','line')).join(''):!done?progress():active===3?timeline():active===4?'<div class="chat">'+chat()+'</div>':progress()+'<div class="cols"><div><h2>交易要点</h2>'+btn('<span>最终收购价格<br><span class="price">$46.50</span></span><small>追溯变更 ↗</small>','q=0;go(3)','line')+btn('交易交割日<small>2024 年 10 月 17 日 ↗</small>','file(7)','line')+'</div><div><h2>从问题开始</h2>'+choices()+'</div></div>';
+if(hybrid){
+ const rows=['收购价格变更','财务指标口径','2025 财年收入'].map((t,i)=>small&&i===1?'':btn(t,'ask('+i+')','recent '+(tab===4&&q===i?'selected':''))).join('');
+ const menu='<aside><div class="row"><div class="brand"><span class="logo" aria-hidden="true"></span>知识库</div>'+btn('×','render()','mini')+'</div>'+btn('＋　新建构建任务','start()','primary')+'<small>工作空间</small>'+tabs.map((t,i)=>btn(icon(i)+t,'go('+i+')',i===tab?'on':'')).join('')+'<small>示例对话</small>'+rows+'<footer><small>静态原型 · 仅供体验</small></footer></aside>';
+ const top='<header><span>'+btn('☰','document.querySelector(&quot;aside&quot;).classList.toggle(&quot;open&quot;)','mini')+'Squarespace　/　'+tabs[tab]+'</span><span class="tag">样例回放</span></header>';
+ const right=pane&&done?'<div class="side"><div class="tools row"><b>'+icon(3)+(sourceId===null?'回答依据':'引用来源')+'</b><button id="togglePanel" class="chip" onclick="hidePane()">收起　×</button></div>'+(sourceId===null?timeline():sourceView(sourceId).replace('← 全部披露文件','打开全部原始资料 ↗')+btn('返回回答依据','sourceId=null;render()','chip'))+'</div>':'';
+ const body=tab===4?'<div class="chatgrid '+(right?'':'solo')+'"><div class="chat">'+(done?chat():progress())+'</div>'+right+'</div>':'<div class="wrap"><h1>'+['Squarespace 私有化交易','原始资料','构建过程','知识页面'][tab]+'</h1><p class="muted">'+(small?'小规模资料':'完整资料')+'　·　并购尽调</p>'+(tab===3&&done?knowledge():section.replace('q=0;go(3)','topic=0;go(3)'))+'</div>';
+ app.innerHTML=menu+'<main>'+top+body+'</main>';
+ if(tab===4&&done){document.querySelector('#question').value=savedDraft;document.querySelector('.talk').scrollTop=savedScroll}
+}
+else if(work)app.innerHTML='<aside><div class="brand"><span class="logo" aria-hidden="true"></span>知识库</div>'+btn('＋　新建构建任务','start()','primary')+'<small>工作空间</small>'+tabs.map((t,i)=>btn(icon(i)+t,'go('+i+')',i===tab?'on':'')).join('')+'<small>最近查看</small>'+btn('Squarespace 私有化','go(0)')+btn('收购价格变更','q=0;go(3)')+'<footer><small>静态原型 · 仅供体验</small></footer></aside><main><header><span>'+btn('☰','document.querySelector(\'aside\').classList.toggle(\'open\')','mini')+'并购尽调　/　Squarespace</span><span class="tag">样例回放</span></header>'+'<div class="wrap"><div class="row"><div><h1>Squarespace 私有化交易</h1><small>并购尽调　·　2024 年　·　'+(small?'小规模资料':'完整资料')+'</small></div>'+btn('智能问答 ↗','go(4)','primary')+'</div>'+nav+section+'</div>'+'</main>';
+else {
+ const historyItems=['收购价格变更','财务指标口径','2025 财年收入'].map((label,i)=>small&&i===1?'':btn(label,'ask('+i+')','recent '+(q===i?'on':''))).join('');
+ const tool='<div class="tools"><div class="row"><b>'+icon(3)+'证据工作区</b>'+btn('收起　×','hidePane()','chip')+'</div>'+nav+'</div>';
+ const content=sourceId!==null?sourceView(sourceId):section;
+ const body=done?chat():(pane&&active===2?'<p>正在模拟构建，完成后可继续提问。</p>':progress());
+ app.innerHTML='<aside><div class="row"><div class="brand"><span class="logo" aria-hidden="true"></span>知识库</div>'+btn('×','render()','mini')+'</div>'+btn('＋　新建构建任务','start()','primary')+'<small>示例对话</small>'+historyItems+'<footer><small>静态原型 · 仅供体验</small></footer></aside><main><header><span>'+btn('☰','document.querySelector(&quot;aside&quot;).classList.toggle(&quot;open&quot;)','mini')+'Squarespace · 并购尽调</span><div class="rowline"><span class="tag">样例回放</span><button class="chip" id="togglePanel" aria-expanded="'+pane+'" onclick="pane?hidePane():go(3)">'+(pane?'收起右栏':'打开工作区')+'</button></div></header><div class="chatgrid '+(pane?'':'solo')+'"><div class="chat">'+body+'</div>'+(pane?'<div class="side">'+tool+content+'</div>':'')+'</div></main>';
+ if(done){document.querySelector('#question').value=draft;document.querySelector('.talk').scrollTop=scroll}
+}
+
+switcher.innerHTML=btn('←','flip(-1)')+['B 知识工作台','C 对话工作区','D 融合版'].map((t,i)=>btn(t,'choose('+i+')',variant===t[0]?'sel':'')).join('')+btn('→','flip(1)')
+}
+function choose(c){pane=false;sourceId=null;q=0;raw=false;variant='BCD'[c];tab=c?4:0;try{history.replaceState(null,'','?variant='+variant)}catch{} render()}
+function flip(step){choose(('BCD'.indexOf(variant)+step+3)%3)}
+document.onkeydown=e=>{if(e.key==="Escape"&&!modal.open&&pane)return hidePane();if(!modal.open&&!e.target.closest('textarea,input,[contenteditable]')&&['ArrowLeft','ArrowRight'].includes(e.key))flip(e.key==='ArrowLeft'?-1:1)}
+choose(({B:0,C:1,D:2})[new URLSearchParams(location.search).get('variant')]??2)
+</script></html>

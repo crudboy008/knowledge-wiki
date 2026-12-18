@@ -16,7 +16,10 @@ from backend.wiki.application.build_ports import Progress, Stage, StageTask
 from backend.wiki.domain.materials import PreparedRun, SourceInput
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
 from backend.wiki.runtime.knowledge import KnowledgeWorker
-from backend.wiki.runtime.loop import ToolLoop
+from backend.wiki.runtime.batch_diagnostic import BatchDiagnostic
+from backend.wiki.runtime.knowledge_pages import pending_links
+from backend.wiki.runtime.loop import BUILD_TOOL_TITLES, ToolLoop
+from backend.wiki.runtime.restore_resolved import OrganizerHandoff
 from backend.wiki.runtime.protocol import ModelReply, ModelRequest, RuntimeFailure, ToolCall, Usage
 
 FIXTURE_SOURCES = (
@@ -277,6 +280,68 @@ class KnowledgeFixtureModel:
         return "read_lines", {"scope": "raw", "target": part["doc_id"], "start": part["start"], "end": part["end"]}
 
 
+class LegacyKnowledgeWorker(KnowledgeWorker):
+    """历史回执兼容测试继续从原有参数驱动真实页状态变更。"""
+
+    _public_file_tools = False
+
+    def _task_text(self, stage: StageTask, handoff: OrganizerHandoff | None = None) -> str:
+        verified = [batch for batch, parts in self._batches.items() if parts.issubset(self._checked)]
+        task: dict[str, object] = {
+            "计划中的任务": stage.task, "当前批次": stage.batch, "本次尝试": stage.attempt,
+            "仍未恢复的执行错误": stage.failures,
+        }
+        if stage.agent == "organizer":
+            task["已成功核查的批次"] = stage.analyzed or verified
+            task["已成功核查的不同批次数"] = len(verified)
+            task["未完成核查的批次"] = [batch for batch in self._batches if batch not in verified]
+            task["待补知识链接（来源页、目标裸名）"] = pending_links(self._pages)
+            if handoff is not None:
+                task["同一整理尝试接续"] = {
+                    "已提交编辑的页面": handoff.writes,
+                    "已成功工具次数（不含重放）": {BUILD_TOOL_TITLES.get(tool, tool): count
+                                                   for tool, count in handoff.tools.items()},
+                    "上次编辑拒绝": handoff.last_edit_rejection,
+                    "接续要求": ("基于当前已提交的候选继续整理。先重新查读目录、疑问清单和当前页面，"
+                                 "保留已提交的修改，勿重复写入。仍需局部编辑时，按工具定义检查参数，"
+                                 "追加不传行号，修订用已读正文的起止行，避开页首。"
+                                 "编辑后按回执回读，再提交整理结果。"),
+                }
+        if stage.batch is not None:
+            # 只发定位，不代读规范。知识规范与原文属于不同权限范围。
+            task["规范读取入口"] = {
+                "scope": "wiki", "target": "_schema",  # 读取知识区的规范页。
+                "start": 1, "end": len(self._pages["_schema"].lines),  # 规范首页至实际末行。
+            }
+            task["本批入口"] = [
+                {"doc_id": doc.id, "fragment_id": part.id, "start": part.span.start, "end": part.span.end,
+                 "source_key": part.source_key(doc.id),
+                 "source_header": part.source_header, "segment": part.segment, "segment_count": part.segment_count,
+                 "context": [{"start": region.start, "end": region.end} for region in part.context]}
+                for doc in self._documents for part in doc.fragments if part.batch_id == stage.batch
+            ]
+        if stage.agent == "extractor" and stage.batch and self.saved is not None:
+            task["前次已写入的相关页"] = [
+                {"page_id": key, "line_count": len(self._pages[key].lines)}
+                for key in self.saved.touched[stage.batch] if key in self._pages
+            ]
+            task["前次本批已登记的疑问编号"] = [q.id for q in self._issues.values() if q.batch_id == stage.batch]
+            task["复测指引"] = ("之前没有完整结束，已提交的修改仍在。先读规范和本批原文，再核对已有页中引用本批的行。可同轮读多个短页。"
+                               "已有的事实和疑问无需重复创建，只纠错、补缺并回读变更，确认本批完整后提交。")
+        if stage.batch is not None and stage.attempt == 2:
+            key = (stage.agent, stage.batch)
+            error = self._retry_errors.get(key)
+            guidance = ("前次尝试已关闭，已经提交的页面、事实和疑问仍在当前候选中。"
+                        "重新读取规范、本批正文和相关页，核对已有内容，只补写或纠正缺项，局部编辑后回读。")
+            if isinstance(error, BatchDiagnostic):
+                task["上次中止原因"] = str(error)
+                task["补跑指引"] = guidance + error.correction + "重新完整提交本批。条目序号对应前一次提交的原始分组数组。"
+            else:
+                task["上次中止原因"] = error or "未通过阶段检查"
+                task["补跑指引"] = guidance
+        return json.dumps(task, ensure_ascii=False)
+
+
 class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         root = tempfile.TemporaryDirectory[str]()
@@ -293,7 +358,7 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
         self.events.append(event)
 
     def worker(self, model: KnowledgeFixtureModel) -> KnowledgeWorker:
-        return KnowledgeWorker(ToolLoop(model), self.prepared, self.raw, self.root / "wiki", self._record)
+        return LegacyKnowledgeWorker(ToolLoop(model), self.prepared, self.raw, self.root / "wiki", self._record)
 
     async def test_reviewer_corrects_missing_and_read_only_targets_in_one_attempt(self) -> None:
         test = self
@@ -372,15 +437,22 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
             def _organizer(self) -> Script:
                 request = self.requests[-1]
                 prompt = str(request.messages[0]["content"])
-                test.assertIn("新建页面", prompt)
-                test.assertIn("风险清单同样可直接纠错", prompt)
-                test.assertIn("原位替换一行或多行", prompt)
-                test.assertIn("禁止查原文", prompt)
-                test.assertIn("rename_page", str(request.tools))
-                test.assertIn("confirm_catalog", str(request.tools))
+                test.assertIn("新建前查找已有文件", prompt)
+                test.assertIn("整理者对整份清单排序", prompt)
+                test.assertIn("写入或编辑后读回改动", prompt)
+                test.assertIn("无权访问原文", prompt)
+                tools = {item["function"]["name"]: item["function"] for item in request.tools
+                         if isinstance(item["function"], dict)}
+                test.assertEqual(set(tools), {"search", "read_lines", "list_pages", "list_issues", "write_page",
+                                              "edit_page", "rename_page", "merge_entity", "relink_issue", "finish"})
+                test.assertIn("指定起止行局部修订", str(tools["edit_page"]["description"]))
+                test.assertIn("confirm_catalog", str(tools["finish"]["parameters"]))
                 confirm = (("finish", {"result": {"confirm_catalog": True}}),)
                 denied, = yield confirm
                 test.assertFalse(denied["ok"])
+                denied, = yield (("read_lines", {"scope": "raw", "target": "d0001", "start": 1, "end": 1}),)
+                test.assertEqual(denied["code"], "FORBIDDEN")
+                test.assertNotIn("data", denied)
                 yield from self._issues()
                 pages = yield from self._pages()
                 denied, = yield confirm
@@ -535,7 +607,7 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
                 yield (("finish", {"result": {"fragments": [part["fragment_id"]]}}),)
 
         reader = Reader()
-        worker = KnowledgeWorker(ToolLoop(reader), prepared, self.raw, self.root / "wiki", self._record)
+        worker = LegacyKnowledgeWorker(ToolLoop(reader), prepared, self.raw, self.root / "wiki", self._record)
         await worker.execute(StageTask("extractor", "生成长候选页", "b0001", 1), Event())
         for attempt in (1, 2):
             self.events.clear()
@@ -601,7 +673,7 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
 
                 model = ChangingModel()
                 wiki = self.root / f"wiki-{reread}"
-                worker = KnowledgeWorker(ToolLoop(model), self.prepared, self.raw, wiki, self._record)
+                worker = LegacyKnowledgeWorker(ToolLoop(model), self.prepared, self.raw, wiki, self._record)
                 with self.assertRaises(RuntimeFailure) as raised:
                     await worker.execute(StageTask("extractor", "合成测试", "b0001", 1), Event())
                 self.assertEqual(raised.exception.code, code)
@@ -667,7 +739,7 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
                 yield (("finish", {"result": summary}),)
 
         model = NoFactModel()
-        worker = KnowledgeWorker(ToolLoop(model), prepared, self.raw, self.root / "wiki", self._record)
+        worker = LegacyKnowledgeWorker(ToolLoop(model), prepared, self.raw, self.root / "wiki", self._record)
         stop = Event()
         await worker.execute(StageTask("extractor", "处理装订说明", "b0001", 1), stop)
         await worker.execute(StageTask("resolver", "解疑", None, 1), stop)

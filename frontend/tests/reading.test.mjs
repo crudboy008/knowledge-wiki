@@ -24,7 +24,7 @@ export function markdown(text, references) {
 }`)
 const { api } = await import(client)
 const { renderKnowledge } = await import(moduleUrl('../src/reading.ts', {
-  './api/client': client, './dom': dom, './markdown': markdown,
+  './api/client': client, './dom': dom, './markdown': markdown, './pager': moduleUrl('../src/pager.ts'),
 }))
 
 class Element extends EventTarget {
@@ -53,21 +53,26 @@ function click(root, label, className) {
   control.dispatchEvent(new Event('click'))
 }
 
-test('引证按钮只能来自字面标记，实体和转义解码后的相同文字保持纯文本', async context => {
+async function markdownFixture(context) {
   const { markdown: render } = await import(moduleUrl('../src/markdown.ts', {
     'dompurify': scriptUrl('export default { sanitize: html => html }'),
     'marked': import.meta.resolve('marked'),
     './dom': dom,
   }))
-  // 模拟单段净化结果中的实体解码，Markdown 分词及引用按钮由正式代码执行。
+  // 模拟单块内容的净化结果，Markdown 分词及引用按钮由正式代码执行。
+  const rendered = []
   const globals = {
     NodeFilter: { SHOW_TEXT: 4 },
     document: {
       createElement: tag => new Element(tag),
       createDocumentFragment: () => new Element('fragment'),
       createTreeWalker(block) {
-        const data = block.children[0].trim().replace(/^<p>|<\/p>$/g, '')
-          .replaceAll('&#91;', '[').replaceAll('&#93;', ']')
+        const html = block.children[0].trim()
+        rendered.push(html)
+        const data = (/<li>([^\n]*)<\/li>/.exec(html)?.[1] ?? html.replace(/^<(?:p|h[1-6])>|<\/(?:p|h[1-6])>$/g, ''))
+          .replaceAll(/<\/?strong>/g, '')
+          .replaceAll('&#91;', '[').replaceAll('&#93;', ']').replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&amp;', '&')
         const entry = { data, replaceWith: parts => block.replaceChildren(...parts.children) }
         const nodes = [entry]
         block.replaceChildren(data)
@@ -83,7 +88,11 @@ test('引证按钮只能来自字面标记，实体和转义解码后的相同�
       else delete globalThis[name]
     })
   }
+  return { render, rendered }
+}
 
+test('引证按钮只能来自字面标记，实体和转义解码后的相同文字保持纯文本', async context => {
+  const { render } = await markdownFixture(context)
   const opened = []
   const block = render(String.raw`实体&#91;1&#93;，转义\[1\]，正文引证[1]。`, {
     pattern: /\[\d+\]/g,
@@ -94,6 +103,106 @@ test('引证按钮只能来自字面标记，实体和转义解码后的相同�
   assert.deepEqual(block.descendants.map(element => element.textContent), ['[1]'])
   click(block, '[1]', 'inline-reference')
   assert.deepEqual(opened, ['[1]'])
+})
+
+test('知识页事实按原文显示字面字符和网址，只允许原始引证和登记的页面链接', async context => {
+  const { render, rendered } = await markdownFixture(context)
+  const opened = []
+  const labels = new Map([['[1]', '[1]'], ['[related]', '[related]'], ['[[related]]', '关联页']])
+  const references = {
+    pattern: /\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]/g,
+    resolve: marker => labels.has(marker)
+      ? { label: labels.get(marker), title: marker, open: () => opened.push(marker) } : null,
+  }
+  const fact = '金额<100万元 [注：不含上限] `编号` ' + String.raw`说明\*`
+  const url = 'https://example.invalid/a?[1]'
+  const literalMarkers = String.raw`\[1] \[\[related\]\] \[[related]] &#91;1&#93; [[未登记]]`
+  const unsafeMarkup = '<img src="https://example.invalid/a.png">'
+  const source = '[来源：合成材料 | 截至：2024-05]'
+  const block = render(`- **既有排版** ${fact} **${url}** ${literalMarkers} ${unsafeMarkup} [1] [[related]] ${source}`,
+    references, true)
+  assert.equal(block.textContent, `既有排版 ${fact} ${url} ${literalMarkers} ${unsafeMarkup} [1] 关联页 ${source}`)
+  assert.match(rendered[0], /^<ul>\n<li>/)
+  assert.match(rendered[0], /<strong>既有排版<\/strong>/)
+  assert.equal(rendered[0].match(/<strong>/g).length, 2)
+  assert.doesNotMatch(rendered[0], /<(?:a|img|code)\b/)
+  assert.deepEqual(block.descendants.map(element => element.textContent), ['[1]', '关联页'])
+  click(block, '[1]', 'inline-reference')
+  click(block, '关联页', 'inline-reference')
+  assert.deepEqual(opened, ['[1]', '[[related]]'])
+
+  render('- **既有排版** [1]', references, true)
+  render('- `问答排版` [1]', references)
+  assert.match(rendered[1], /<strong>既有排版<\/strong>/)
+  assert.match(rendered[2], /<code>问答排版<\/code>/)
+})
+
+test('知识页标题和无引证导航保留字面文字、正常排版和已登记入口', async context => {
+  const { render, rendered } = await markdownFixture(context)
+  const opened = []
+  const references = {
+    pattern: /\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]/g,
+    resolve: marker => marker === '[[target]]'
+      ? { label: '查看目录', title: '查看目录', open: () => opened.push(marker) } : null,
+  }
+  const literal = '`编号` ' + String.raw`路径\* \[[target]]`
+  const url = 'https://example.invalid/a?`[[target]]'
+
+  const heading = render(`## **主题** ${literal} ${url}`, references, true)
+  assert.equal(heading.textContent, `主题 ${literal} ${url}`)
+  assert.match(rendered[0], /^<h2><strong>主题<\/strong> /)
+  assert.deepEqual(heading.descendants, [])
+
+  const navigation = render(`- **入口** ${literal} ${url} [[target]]`, references, true)
+  assert.equal(navigation.textContent, `入口 ${literal} ${url} 查看目录`)
+  assert.match(rendered[1], /^<ul>\n<li><strong>入口<\/strong> /)
+  assert.doesNotMatch(rendered.join('\n'), /<(?:a|code)\b/)
+  assert.deepEqual(navigation.descendants.map(element => element.textContent), ['查看目录'])
+  click(navigation, '查看目录', 'inline-reference')
+  assert.deepEqual(opened, ['[[target]]'])
+})
+
+test('知识页网址后的中文句读将正文入口与网址内的伪标记分开', async context => {
+  const { render, rendered } = await markdownFixture(context)
+  const citation = '[d0001-c0001]'
+  const link = '[[related]]'
+  const opened = []
+  const references = {
+    pattern: /\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]/g,
+    resolve: marker => marker === citation || marker === link
+      ? { label: marker, title: marker, open: () => opened.push(marker) } : null,
+  }
+  const url = 'https://example.invalid/资料'
+  const parameter = `${url}?cite=样例。${citation}&page=${link}`
+  const fragment = `${url}#样例。${link}`
+  const path = `${url}/${citation}`
+  const escaped = String.raw`\[d0001-c0001]`
+  for (const raw of [`\\${parameter}`, `\\[[${citation}`]) {
+    const literal = render(`- 地址 ${raw}`, references, true)
+    assert.equal(literal.textContent, `地址 ${raw}`)
+    assert.equal(literal.descendants.length, 0)
+  }
+  const old = render(`---\nurl_markers: legacy\n---\n- 网址 ${url}。${citation}。${link} 事实 ${citation}`, references, true)
+  assert.ok(old.textContent.includes(`${url}。${citation}。${link}`))
+  assert.deepEqual(old.descendants.map(element => element.textContent), [citation])
+  for (const punctuation of '。！？；，、') {
+    const text = `地址 ${path}、${parameter}。 ${fragment} ${url}。${escaped}。${url}${punctuation}${citation}。`
+    const fact = render(`- ${text}`, references, true)
+    assert.equal(fact.textContent, text)
+    assert.deepEqual(fact.descendants.map(element => element.textContent), [citation], punctuation)
+  }
+
+  const fact = render(`- 地址 ${parameter}。 ${citation}`, references, true)
+  assert.equal(fact.textContent, `地址 ${parameter}。 ${citation}`)
+  assert.deepEqual(fact.descendants.map(element => element.textContent), [citation])
+  click(fact, citation, 'inline-reference')
+
+  const heading = render(`## 导航 ${url}。${link}`, references, true)
+  assert.equal(heading.textContent, `导航 ${url}。${link}`)
+  assert.deepEqual(heading.descendants.map(element => element.textContent), [link])
+  click(heading, link, 'inline-reference')
+  assert.deepEqual(opened, [citation, link])
+  assert.doesNotMatch(rendered.join('\n'), /<a\b/)
 })
 
 test('同版知识页按各自证据编号定位同一资料的不同中英文行段，兼容旧版直接引用', async context => {

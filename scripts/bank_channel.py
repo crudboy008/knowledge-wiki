@@ -8,19 +8,22 @@ import secrets
 import subprocess
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from backend.wiki.model_route import BANK_EVAL, BANK_MODEL, MODEL, ROOT, project_key
-from backend.wiki.runtime.gateway import ApplicationModel
-from backend.wiki.runtime.protocol import ModelReply, ModelRequest, RejectedModelReply, RuntimeFailure, TextDelta
+from backend.wiki.runtime.gateway import ApplicationModel, _opencode_session
+from backend.wiki.runtime.protocol import ErrorCode, ModelReply, ModelRequest, RejectedModelReply, RuntimeFailure, TextDelta
 
 RUN = ROOT / "artifacts/evaluations/银行制度14份81题/首轮"
 CONFIG = Path.home() / ".config/magpie"
 SHORT = BANK_MODEL.split("/", 1)[1]
 LOG = CONFIG / "usage.jsonl"
 PROVIDER = CONFIG / "providers.json"
+PROXY_502_COOLDOWN = 30  # 从发现暂态起等待已发请求的最终回执，单位秒。
+RECEIPT_POLL_INTERVAL = 0.1  # 代理用量日志的轮询间隔，单位秒。
 
 
 def now() -> str:
@@ -52,6 +55,10 @@ def cli(*args: str) -> str:
                           encoding="utf-8", errors="replace", check=True).stdout.strip()
 
 
+class SubscriptionExhausted(ValueError):
+    """仅限代理明确返回零余量。"""
+
+
 def quota(path: Path) -> None:
     view, = json.loads(cli("quota", "opencode-go", "--json"))
     meters = {w["name"]: w["remaining"] for w in view["windows"]}
@@ -59,7 +66,7 @@ def quota(path: Path) -> None:
         raise ValueError("无法核实订阅窗口")
     append(path / "订阅额度.jsonl", {"读取": view["readAt"], "剩余百分比": meters})
     if min(meters.values()) <= 0:
-        raise ValueError("订阅窗口已无可确认的剩余用量")
+        raise SubscriptionExhausted("订阅窗口已无可确认的剩余用量")
 
 
 def verify(path: Path) -> None:
@@ -83,11 +90,15 @@ def official_receipt(row: dict[str, Any]) -> dict[str, Any]:
     )}
 
 
-def routed(row: dict[str, Any]) -> bool:
+def _approved_route(row: dict[str, Any]) -> bool:
     return (row.get("provider") == "opencode-go" and row.get("host") == "opencode.ai"
             and row.get("req") == BANK_MODEL and row.get("model") == SHORT
-            and row.get("served") in (SHORT, BANK_MODEL) and row.get("effort") == "high"
-            and not row.get("swapped") and not row.get("handed_on"))
+            and row.get("effort") == "high" and not row.get("swapped"))
+
+
+def routed(row: dict[str, Any]) -> bool:
+    return (_approved_route(row) and row.get("served") in (SHORT, BANK_MODEL)
+            and not row.get("handed_on"))
 
 
 def local_loop(row: dict[str, Any]) -> bool:
@@ -101,6 +112,18 @@ def local_loop(row: dict[str, Any]) -> bool:
             and error.endswith("; answered by magpie, sent nowhere"))
 
 
+@dataclass(frozen=True)
+class _Pending502:
+    row: dict[str, Any]  # 已脱敏的暂态代理回执，超时后写入失败档。
+    session: str | None  # 代理记录的会话编号，可空，只在内存中使用。
+    response: str | None  # 代理记录的响应编号，可空，只在内存中使用。
+    deadline: float  # 等待最终回执的单调时间上限，单位秒。
+
+
+class _AwaitProxyRecovery(Exception):
+    """发送回调发现代理在冷却，当前请求尚未交给传输层。"""
+
+
 class Channel(ApplicationModel):
     """请求前核对配置，所有在途任务共享停止信号。上游订阅负责实时拒绝超限。"""
 
@@ -112,23 +135,44 @@ class Channel(ApplicationModel):
         self.quota_lock = asyncio.Lock()
         self.offset = LOG.stat().st_size
         self.receipts: list[dict[str, Any]] = []
+        self.pending_502: dict[int | str, _Pending502] = {}  # 按代理路由编号等待同笔请求完成。
         self.stop_file = path / "停止.json"
+        self.stop_code: ErrorCode = "CHANNEL_STOPPED"  # 共用首次停止原因，队列内请求不得重新归因。
+        self.sessions: set[str] = set()  # 本进程通过代理提交的会话，用于隔离同机无关的失败日志。
 
-    def halt(self, reason: str) -> None:
+    def halt(self, reason: str, *, exhausted: bool = False) -> None:
         if not self.stop_file.exists():
+            self.stop_code = "SUBSCRIPTION_EXHAUSTED" if exhausted else "CHANNEL_STOPPED"
             append(self.stop_file, {"原因": reason})
+
+    def check_running(self) -> None:
+        if self.stop_file.exists():
+            raise RuntimeFailure(self.stop_code)
 
     async def gate(self) -> None:
         try:
             if self.stop_file.exists() or audit_provider() != self.digest or not BANK_EVAL or MODEL != BANK_MODEL:
                 raise ValueError("渠道停止")
             async with self.quota_lock:
+                if self.sessions:
+                    self.collect()
+                self.check_running()
                 if time.monotonic() - self.last > 60:
                     await asyncio.to_thread(quota, self.path)
                     self.last = time.monotonic()
+        except SubscriptionExhausted:
+            self.halt("订阅窗口已无剩余额度", exhausted=True)
         except Exception:
-            self.halt("已停止或无法确认订阅余量与渠道")
-            raise RuntimeFailure("BUDGET_EXHAUSTED") from None
+            self.halt("渠道已停止或无法确认订阅余量与渠道")
+        self.check_running()
+        await self._wait_for_recovery()
+
+    async def _wait_for_recovery(self) -> None:
+        while self.pending_502:
+            self.collect()
+            self.check_running()
+            if self.pending_502:
+                await asyncio.sleep(RECEIPT_POLL_INTERVAL)
 
     def collect(self) -> None:
         with LOG.open("rb") as f:
@@ -138,38 +182,94 @@ class Channel(ApplicationModel):
                     break
                 self.offset += len(line)
                 row = json.loads(line)
+                route_id = row.get("route_id")
+                pending = self.pending_502.get(route_id) if type(route_id) in (int, str) else None
+                if pending and row.get("req") != MODEL:
+                    self.halt("代理 HTTP 502 后的请求模型不符")
                 if row.get("req") == MODEL:
+                    session = row.get("native_session") or row.get("session")
+                    response = row.get("response_id")
                     if row.get("status") != 200:
+                        if pending is None and session and self.sessions and session not in self.sessions:
+                            continue
+                        if (row.get("status") == 502 and _approved_route(row)
+                                and row.get("served") in (None, SHORT, BANK_MODEL)
+                                and type(route_id) in (int, str) and route_id):
+                            if pending is None:
+                                self.pending_502[route_id] = _Pending502(
+                                    official_receipt(row), session, response, time.monotonic() + PROXY_502_COOLDOWN,
+                                )
+                            elif ((pending.session and session and pending.session != session)
+                                  or (pending.response and response and pending.response != response)):
+                                self.halt("代理 HTTP 502 暂态的会话或响应归属冲突")
+                            append(self.path / "代理暂态.jsonl", official_receipt(row))
+                            continue
                         append(self.path / "代理失败.jsonl", official_receipt(row))
-                        if row.get("status") in (401, 402, 403, 429) or row.get("swapped") or row.get("handed_on"):
-                            self.halt("代理拒绝、配额或渠道异常")
+                        if row.get("status") in (401, 402, 403, 429, 502) or row.get("swapped") or row.get("handed_on"):
+                            status = row.get("status")
+                            if row.get("handed_on") and type(status) is int:
+                                self.halt(f"代理返回 HTTP {status} 并标注请求转交")
+                            else:
+                                self.halt("代理拒绝、配额或渠道异常")
                         continue
+                    if pending and (not routed(row)
+                                    or (pending.session and session and pending.session != session)
+                                    or (pending.response and response and pending.response != response)):
+                        self.halt("代理 HTTP 502 后的回执路由、档位或归属不符")
                     safe = official_receipt(row)
                     if local_loop(row):
                         safe["本机拦截"] = True
+                    # 会话和响应标识只在内存中关联，写盘仍用显式白名单。
+                    safe["_response"] = response
+                    safe["_session"] = row.get("native_session")
                     self.receipts.append(safe)
+        if not self.stop_file.exists():
+            for pending in self.pending_502.values():
+                if time.monotonic() >= pending.deadline:
+                    append(self.path / "代理失败.jsonl", pending.row)
+                    self.halt("代理 HTTP 502 冷却结束，未核对到同一路由的成功响应")
+                    break
 
-    async def receipt(self, reply: ModelReply | RejectedModelReply) -> dict[str, Any]:
-        for _ in range(80):
+    async def receipt(self, reply: ModelReply | RejectedModelReply, request: ModelRequest | None = None) -> dict[str, Any]:
+        deadline = time.monotonic() + 8
+        session = _opencode_session(request) if request is not None else None
+        while True:
             self.collect()
+            self.check_running()
             for i, row in enumerate(self.receipts):
+                route_id = row["route_id"]
+                pending = self.pending_502.get(route_id) if type(route_id) in (int, str) else None
+                if pending and (session is None or (pending.session and pending.session != session)
+                                or (pending.response and reply.response_id and pending.response != reply.response_id)):
+                    continue
+                if request is not None:
+                    if row.get("_session") and row["_session"] != session:
+                        continue
+                    if reply.response_id and row.get("_response"):
+                        if reply.response_id != row["_response"]:
+                            continue
+                    elif row.get("_session") != session:
+                        continue
                 if reply.usage.output_tokens == row["out"] and reply.usage.input_tokens in (
                         row["in"], (row["in"] or 0) + (row["cache_read"] or 0) + (row["cache_write"] or 0)):
                     if row.get("本机拦截"):
                         self.receipts.pop(i)
-                        append(self.path / "代理本地拒绝.jsonl", {**row, "原因": "重复工具调用被代理本机拒绝，未外发"})
+                        append(self.path / "代理本地拒绝.jsonl", {**official_receipt(row), "原因": "重复工具调用被代理本机拒绝，未外发"})
                         raise RuntimeFailure("UPSTREAM_ERROR")
                     if not routed(row):
                         self.halt("代理真实路由或档位不符")
                         raise RuntimeFailure("FORBIDDEN")
-                    return self.receipts.pop(i)
-            await asyncio.sleep(0.1)
-        self.halt("代理回执未能关联")
-        raise RuntimeFailure("UPSTREAM_ERROR")
+                    self.receipts.pop(i)
+                    if pending:
+                        del self.pending_502[route_id]
+                    return official_receipt(row)
+            if time.monotonic() >= deadline and not self.pending_502:
+                self.halt("代理回执未能关联")
+                raise RuntimeFailure(self.stop_code)
+            await asyncio.sleep(RECEIPT_POLL_INTERVAL)
 
     async def receive_with_send(self, request: ModelRequest, on_send: Callable[[], None] | None
                                 ) -> AsyncIterator[ModelReply | TextDelta | None]:
-        await self.gate()
         key = secrets.token_hex(12)
         case = self.path / "当前题.txt"
         info = {"编号": key, "题号": case.read_text("utf-8-sig").strip() if case.exists() else None,
@@ -179,39 +279,60 @@ class Channel(ApplicationModel):
             raise RuntimeFailure("FORBIDDEN")
 
         def sending() -> None:
-            if self.stop_file.exists() or audit_provider() != self.digest:
-                raise RuntimeFailure("FORBIDDEN")
+            if self.sessions:
+                self.collect()
+            self.check_running()
+            if audit_provider() != self.digest:
+                self.halt("发送前代理配置已变更")
+                raise RuntimeFailure(self.stop_code)
+            if self.pending_502:
+                raise _AwaitProxyRecovery
             if on_send:
                 on_send()
+            self.sessions.add(_opencode_session(request))
             append(self.path / "模型请求.jsonl", info)
 
-        try:
-            async for part in super().receive_with_send(request, sending):
-                if isinstance(part, ModelReply):
-                    row = await self.receipt(part)
-                    append(self.path / "模型回执.jsonl", {**info, "代理": row, "回显档位": part.reported_effort,
-                           "输入": part.usage.input_tokens, "输出": part.usage.output_tokens,
-                           "推理": part.usage.reasoning_tokens})
-                yield part
-        except RejectedModelReply as exc:
-            # 输出被截断仍是一笔真实消耗。保留原系统对本次尝试的判定。
-            row = await self.receipt(exc)
-            append(self.path / "模型回执.jsonl", {**info, "代理": row, "拒收": exc.reason,
-                   "输入": exc.usage.input_tokens, "输出": exc.usage.output_tokens,
-                   "推理": exc.usage.reasoning_tokens})
-            raise
-        except Exception as exc:
-            self.collect()
-            append(self.path / "渠道异常.jsonl", {**info, "类别": type(exc).__name__, "待核对": self.receipts[-3:]})
-            if type(exc) is not RuntimeFailure or exc.code in ("FORBIDDEN", "BUDGET_EXHAUSTED"):
-                self.halt("无法核实渠道或余额")
-            else:
-                # 非额度的临时传输失败交给原有阶段处理，不增加重试，不因单题失败跳过余题。
-                try:
-                    await asyncio.to_thread(quota, self.path)
-                except Exception:
-                    self.halt("传输异常后无法确认订阅")
-            raise
+        while True:
+            await self.gate()
+            try:
+                async for part in super().receive_with_send(request, sending):
+                    if isinstance(part, ModelReply):
+                        row = await self.receipt(part, request)
+                        append(self.path / "模型回执.jsonl", {**info, "代理": row, "回显档位": part.reported_effort,
+                               "输入": part.usage.input_tokens, "输出": part.usage.output_tokens,
+                               "推理": part.usage.reasoning_tokens})
+                    yield part
+                return
+            except _AwaitProxyRecovery:
+                continue
+            except RejectedModelReply as exc:
+                # 输出被截断仍是一笔真实消耗。保留原系统对本次尝试的判定。
+                row = await self.receipt(exc, request)
+                append(self.path / "模型回执.jsonl", {**info, "代理": row, "拒收": exc.reason,
+                       "输入": exc.usage.input_tokens, "输出": exc.usage.output_tokens,
+                       "推理": exc.usage.reasoning_tokens})
+                raise
+            except Exception as exc:
+                self.collect()
+                append(self.path / "渠道异常.jsonl", {**info, "类别": type(exc).__name__,
+                       "待核对": [official_receipt(item) for item in self.receipts[-3:]]})
+                if isinstance(exc, RuntimeFailure) and exc.code == "FORBIDDEN":
+                    self.halt("渠道授权异常")
+                    raise
+                self.check_running()
+                if type(exc) is not RuntimeFailure or exc.code == "BUDGET_EXHAUSTED":
+                    self.halt("无法核实渠道或余额")
+                else:
+                    # 暂停派发，等待已经发出的请求；冷却结束后仍无成功响应则停机。
+                    await self._wait_for_recovery()
+                    try:
+                        await asyncio.to_thread(quota, self.path)
+                    except SubscriptionExhausted:
+                        self.halt("订阅窗口已无剩余额度", exhausted=True)
+                    except Exception:
+                        self.halt("传输异常后无法确认订阅")
+                self.check_running()
+                raise
 
 
 async def probe(path: Path) -> None:

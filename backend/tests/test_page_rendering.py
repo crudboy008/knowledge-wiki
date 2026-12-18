@@ -279,6 +279,15 @@ class PageRenderingTests(unittest.TestCase):
         self.assertEqual(corrected["mood"].lines[-1], authored)
         self.assertNotIn("record-a", links_for(corrected["mood"].lines))
 
+    def test_opening_map_precedes_generated_sections(self) -> None:
+        pages = initial_pages()
+        pages["_index"] = snapshot(pages["_index"].info, "## 从哪里开始", "- 风险先看 [[escalations]]")
+        for _ in range(2):
+            pages = render_pages(pages, {}, frozenset(), {}, organized=True)
+            headings = [line for line in pages["_index"].lines if line.startswith("## ")]
+            self.assertEqual(headings[0], "## 从哪里开始")
+            self.assertEqual(headings.count("## 从哪里开始"), 1)
+
     def test_topic_navigation_preserves_authored_order_without_ranking_linked_pages(self) -> None:
         pages = initial_pages()
         for i in range(4):

@@ -4,32 +4,35 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from backend.wiki.model_route import BANK_MODEL, LEGACY_MODEL, OFFICIAL_MODEL, ROOT
+from backend.wiki.model_route import BANK_MODEL, LEGACY_MODEL, MAGPIE_FLASH_MODEL, OFFICIAL_MODEL, ROOT
 from backend.wiki.runtime import gateway, protocol
 from backend.wiki.runtime.protocol import JsonObject, ModelReply, ModelRequest, Role, RuntimeFailure, Usage
 
-CONFIG = ROOT / "docs" / "01-银行评测模型配置.yaml"
+CONFIG = ROOT / "config" / "银行评测模型配置.yaml"
 
 
 class BankSelectionTest(TestCase):
-    def test_startup_selects_exact_model_and_only_demo_can_read_key(self) -> None:
-        for flag, model, bank_eval in (("", OFFICIAL_MODEL, False), ("0", OFFICIAL_MODEL, False), ("1", BANK_MODEL, True)):
+    def test_startup_selects_configured_magpie_model_without_official_key(self) -> None:
+        for flag, model, bank_eval in (("", MAGPIE_FLASH_MODEL, False), ("0", MAGPIE_FLASH_MODEL, False), ("1", BANK_MODEL, True)):
             with self.subTest(flag=flag):
                 result = subprocess.run(
                     [sys.executable, "-c",
-                     "from backend.wiki.model_route import BANK_EVAL, MODEL, project_key; "
+                     "from backend.wiki.model_route import BANK_EVAL, MODEL, MODEL_CONFIG_PATH, project_key; "
                      "from backend.wiki.runtime.gateway import ApplicationModel; "
-                     "print(BANK_EVAL, MODEL, ApplicationModel().ready); "
-                     "assert not BANK_EVAL or project_key() is None"],
-                    cwd=ROOT, env={**os.environ, "WIKI_BANK_EVAL": flag},
-                    capture_output=True, text=True, check=True,
+                     "print(BANK_EVAL, MODEL, ApplicationModel().ready, MODEL_CONFIG_PATH.name); "
+                     "assert project_key() is None"],
+                    cwd=ROOT, env={**os.environ, "WIKI_BANK_EVAL": flag, "PYTHONIOENCODING": "utf-8"},
+                    capture_output=True, encoding="utf-8", check=True,
                 )
-                self.assertEqual(result.stdout.strip(), f"{bank_eval} {model} {bank_eval}")
+                config_name = CONFIG.name if bank_eval else "应用模型配置.yaml"
+                self.assertEqual(result.stdout.strip(), f"{bank_eval} {model} True {config_name}")
 
     def test_invalid_nonempty_flag_refuses_startup(self) -> None:
         result = subprocess.run(
@@ -59,10 +62,15 @@ class BankGatewayTest(IsolatedAsyncioTestCase):
                 self.assertEqual(body["reasoning_effort"], "high")
                 self.assertEqual(body["stream_options"], {"include_usage": True})
 
-    def test_bank_mode_refuses_demo_configuration(self) -> None:
-        with self.assertRaises(RuntimeFailure) as raised:
-            gateway.ApplicationModel(config_path=ROOT / "docs" / "01-应用模型配置.yaml")
-        self.assertEqual(raised.exception.code, "FORBIDDEN")
+    def test_bank_mode_refuses_other_application_models(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "其他模型配置.yaml"
+            content = CONFIG.read_text(encoding="utf-8")
+            for model in (OFFICIAL_MODEL, LEGACY_MODEL):
+                config.write_text(content.replace(f"model: {BANK_MODEL}", f"model: {model}", 1), encoding="utf-8")
+                with self.assertRaises(RuntimeFailure) as raised:
+                    gateway.ApplicationModel(config_path=config)
+                self.assertEqual(raised.exception.code, "FORBIDDEN")
 
     async def test_stream_tail_and_same_session_tool_feedback(self) -> None:
         requests: list[httpx.Request] = []

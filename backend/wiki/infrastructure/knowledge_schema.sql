@@ -90,6 +90,38 @@ CREATE VIEW IF NOT EXISTS wiki_versions AS
     SELECT run_id, finished_at AS published_at
     FROM runs WHERE status = 'ready';
 
+CREATE TABLE IF NOT EXISTS libraries (
+    library_id TEXT PRIMARY KEY NOT NULL, -- 知识库编号，既有构建登记使用固定的默认库。
+    name TEXT NOT NULL, -- 知识库显示名称。
+    name_key TEXT NOT NULL UNIQUE, -- 去除首尾空白并折叠大小写的名称，用于全局防重。
+    description TEXT NOT NULL, -- 知识库描述，未填写时为空字符串。
+    favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1)), -- 是否收藏。
+    archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)), -- 是否下架，可恢复。
+    current_run_id TEXT REFERENCES runs(run_id) -- 当前使用的已发布构建编号，首次发布前为空。
+) STRICT;
+
+-- 旧版尚无单独的当前版本指针，初次接入沿用最近发布的版本。
+INSERT OR IGNORE INTO libraries(library_id,name,name_key,description,current_run_id)
+    VALUES ('default','默认知识库','默认知识库','',
+            (SELECT run_id FROM runs WHERE status='ready' ORDER BY finished_at DESC, run_id DESC LIMIT 1));
+
+CREATE TABLE IF NOT EXISTS library_run_membership (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, -- 构建编号，最多归属一库。
+    library_id TEXT NOT NULL REFERENCES libraries(library_id) -- 新构建的目标知识库编号。
+) STRICT;
+
+-- 旧登记及既有离线工具直接登记的构建原位归属默认库。
+CREATE VIEW IF NOT EXISTS library_run_index AS
+    SELECT runs.run_id, COALESCE(library_run_membership.library_id, 'default') AS library_id
+    FROM runs LEFT JOIN library_run_membership USING(run_id);
+
+-- 只登记已由档案核对的评测目标。普通管理接口不写入此表。
+CREATE TABLE IF NOT EXISTS library_evaluation_runs (
+    library_id TEXT NOT NULL REFERENCES libraries(library_id), -- 评测对象所属知识库编号。
+    run_id TEXT NOT NULL REFERENCES runs(run_id), -- 原始档案明确标注的受评版本编号。
+    PRIMARY KEY(library_id,run_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS run_packages (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(run_id), -- 资料清单归属的构建编号
     confirmed_at TEXT NOT NULL, -- 本批外发确认的协调世界时时间

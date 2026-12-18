@@ -12,8 +12,10 @@ from fastapi.staticfiles import StaticFiles
 
 from .api.build_routes import build_router
 from .api.chat_routes import chat_router
+from .api.library_routes import library_router
 from .api.material_routes import catalog_router
 from .api.reading_routes import reading_router
+from .api.trace_routes import trace_router
 from .application.build_ports import EventSink
 from .application.build_service import BuildService
 from .application.chat_service import ChatService
@@ -25,6 +27,8 @@ from .model_route import BANK_EVAL, ROUTE_LABEL, project_key
 from .infrastructure.build_repository import BuildRepository
 from .infrastructure.builtin_materials import load_archives, load_builtin_samples
 from .infrastructure.knowledge_store import KnowledgeStore
+from .infrastructure.library_repository import LibraryRepository
+from .infrastructure.trace_reader import TraceReader
 from .infrastructure.version_reader import VersionReader
 from .runtime.build_funds import BuildFunds, BuildFundsError
 from .runtime.build_graph import BuildGraph
@@ -85,6 +89,7 @@ def create_app(
     builds: BuildService | None = None  # 当前进程独占的构建调度与事件服务。
     chats: ChatService | None = None  # 会话、轮次和执行流只随当前服务实例存活。
     reading: ReadingService | None = None  # 只允许访问经复验的已发布包。
+    traces: TraceReader | None = None  # 已登记构建的只读档案索引。
 
     model_ready = False  # 仅表示当前渠道具备发送条件，不代表曾联网验证。
 
@@ -94,7 +99,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal store, intake, builds, reading, chats, model_ready
+        nonlocal store, intake, builds, reading, traces, chats, model_ready
         if BANK_EVAL != (bank_channel is not None) or (BANK_EVAL and (
             data_dir.resolve() == (PROJECT_DIR / "data").resolve() or retry_from is not None
             or sample_root.resolve() == (PROJECT_DIR / "samples").resolve()
@@ -127,9 +132,10 @@ def create_app(
             builds = BuildService(intake, BuildRepository(database), graph, worker)
             reader = VersionReader(database)
             reading = ReadingService(reader)
+            traces = TraceReader(database)
             # 保证构建能够回读的单行在问答时也可交付，仍按模型所选行段按需读取。
             chats = ChatService(database, InquiryEngine(worker_loop, reader),
-                                observer_factory=bank_observer if BANK_EVAL else None)
+                                observer_factory=bank_observer if BANK_EVAL else None, live_retrieval=not BANK_EVAL)
             yield
         finally:
             try:
@@ -146,6 +152,7 @@ def create_app(
                 intake = None
                 builds = None
                 reading = None
+                traces = None
                 chats = None
 
     application = FastAPI(
@@ -162,6 +169,11 @@ def create_app(
             raise HTTPException(status_code=503, detail="构建登记库尚未初始化。")
         return store.list_runs()
 
+    def libraries() -> LibraryRepository:
+        if store is None:
+            raise HTTPException(status_code=503, detail="知识库目录尚未初始化。")
+        return LibraryRepository(store)
+
     def build_service() -> BuildService:
         if builds is None:
             raise HTTPException(status_code=503, detail="构建服务尚未初始化。")
@@ -172,15 +184,22 @@ def create_app(
             raise HTTPException(status_code=503, detail="知识阅读服务尚未初始化。")
         return reading
 
+    def trace_reader() -> TraceReader:
+        if traces is None:
+            raise HTTPException(status_code=503, detail="构建档案读取服务尚未初始化。")
+        return traces
+
     def chat_service() -> ChatService:
         if chats is None:
             raise HTTPException(status_code=503, detail="问答服务尚未初始化。")
         return chats
 
     application.include_router(catalog_router(samples, runs, load_archives(sample_root)))
+    application.include_router(library_router(libraries))
     application.include_router(chat_router(chat_service, check_model))
     application.include_router(build_router(build_service))
     application.include_router(reading_router(reading_service))
+    application.include_router(trace_router(trace_reader))
 
     @application.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
     def index() -> HTMLResponse:

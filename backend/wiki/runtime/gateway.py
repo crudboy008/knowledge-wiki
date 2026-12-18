@@ -13,7 +13,7 @@ from time import monotonic
 import httpx
 import yaml
 
-from ..model_route import BANK_EVAL, BANK_MODEL, LEGACY_MODEL, MODEL_CONFIG_PATH, OFFICIAL_MODEL
+from ..model_route import BANK_EVAL, MAGPIE_FLASH_MODEL, MODEL_CONFIG_PATH, OFFICIAL_MODEL, allowed_models
 from .protocol import (
     EFFORT, MODEL, ROLES, Json, JsonObject, ModelReply, ModelRequest, RejectedModelReply, Role, RuntimeFailure,
     TextDelta, ToolCall, Usage, encode, parse_object, request_body,
@@ -48,9 +48,8 @@ class StreamResponseTooLong(RuntimeFailure):
 def _settings(path: Path) -> dict[str, str]:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        allowed = (BANK_MODEL,) if BANK_EVAL else (OFFICIAL_MODEL, LEGACY_MODEL)
         if (
-            MODEL not in allowed
+            MODEL not in allowed_models(bank_eval=BANK_EVAL)
             or not isinstance(data, dict) or set(data) != {"model", "roles"} or data["model"] != MODEL
         ):
             raise ValueError("获准模型配置无效")
@@ -151,7 +150,7 @@ def _safe_upstream_error(data: JsonObject) -> str:
     return "未识别"
 
 
-def _bank_session(request: ModelRequest) -> str:
+def _opencode_session(request: ModelRequest) -> str:
     """以工具对话中保持不变的首条用户消息生成不透明的会话编号。"""
     first_user = next((message for message in request.messages if message.get("role") == "user"), None)
     data = encode([request.role, first_user]).encode("ascii")
@@ -244,7 +243,12 @@ class _Stream:
     calls: dict[int, _CallParts] = field(default_factory=dict, repr=False)  # 按上游调用序号组装
     usage: Usage = field(default_factory=Usage)  # 上游最后报告的用量
 
+    response_id: str | None = field(default=None, repr=False)  # 仅内存核对本次流式响应的订阅回执。
+
     def add(self, data: JsonObject, *, require_model: bool = False) -> bool:
+        identifier = data.get("id")
+        if not self.response_id and isinstance(identifier, str) and 0 < len(identifier) <= 256:
+            self.response_id = identifier
         confirmed = _validate_route(data)
         if require_model and not confirmed:
             raise ValueError("流式响应帧缺少获准模型标识")
@@ -301,7 +305,7 @@ class _Stream:
         if not self.model_confirmed:
             raise ValueError("流式响应缺少获准模型标识")
         if self.reason in _REJECTED_FINISH_REASONS:
-            return RejectedModelReply(self.usage, self.reason)
+            return RejectedModelReply(self.usage, self.reason, self.response_id)
         if not self.assistant_seen or sorted(self.calls) != list(range(len(self.calls))):
             raise ValueError("流式模型结果不完整")
         _check_finish(self.reason, bool(self.calls))
@@ -311,6 +315,7 @@ class _Stream:
             self.usage,
             "".join(self.reasoning) if self.reasoning else None,
             EFFORT if self.effort_confirmed else None,
+            response_id=self.response_id,
         )
 
 
@@ -447,9 +452,9 @@ class ApplicationModel:
                 timing.stage = "准备请求"
                 url = _DEEPSEEK_URL if self._official else _MAGPIE_URL
                 headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
-                if BANK_EVAL:
+                if request.model == MAGPIE_FLASH_MODEL:
                     headers["User-Agent"] = "KnowledgeWiki/1.0"
-                    headers["x-opencode-session"] = _bank_session(request)
+                    headers["x-opencode-session"] = _opencode_session(request)
                 outbound = client.build_request("POST", url, headers=headers, json=request_body(request, stream=stream))
                 timing.request_bytes = len(outbound.content)
                 timing.stage = "等待响应头"
@@ -477,7 +482,7 @@ class ApplicationModel:
                         timing.stage = "等待首个有效帧"
                         state = _Stream()
                         default_output = (
-                            request.model in (OFFICIAL_MODEL, BANK_MODEL)
+                            request.model in (OFFICIAL_MODEL, MAGPIE_FLASH_MODEL)
                             and request.reasoning_effort == EFFORT and request.max_tokens is None
                             and _MAX_RESPONSE_BYTES == _DEFAULT_RESPONSE_BYTES
                         )
@@ -519,7 +524,7 @@ class ApplicationModel:
                             raise
                         # 已完成的构建结果遇到收尾失败时仍结算已校验用量。
                         if received and isinstance(reply, ModelReply):
-                            reply = RejectedModelReply(reply.usage, "close_error")
+                            reply = RejectedModelReply(reply.usage, "close_error", reply.response_id)
                         _LOG.info("构建响应收尾异常 角色=%s", request.role)
             timing.complete_ms = complete_ms
             if isinstance(reply, RejectedModelReply):
@@ -530,7 +535,7 @@ class ApplicationModel:
             if received and request.role not in ("analyst", "baseline"):
                 if isinstance(reply, RejectedModelReply):
                     raise reply from None
-                raise RejectedModelReply(reply.usage, "close_error") from None
+                raise RejectedModelReply(reply.usage, "close_error", reply.response_id) from None
             raise
         except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             origin = exc.__traceback__

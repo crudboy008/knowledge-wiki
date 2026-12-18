@@ -232,7 +232,7 @@ class ReadingTest(unittest.TestCase):
 
     def test_main_reopens_published_data_and_preserves_response_contract(self) -> None:
         run_id, cid = self._publish("initial", "former", "未处理：缺交易时间表")
-        contract = Path(__file__).resolve().parents[2] / "docs" / "04-接口定义.yaml"
+        contract = Path(__file__).resolve().parents[2] / "contracts" / "接口定义.yaml"
         components = yaml.safe_load(contract.read_text(encoding="utf-8"))["components"]
         data = Path(self.data.name)
         app = create_app(data_dir=data, sample_root=data / "未登记样例")

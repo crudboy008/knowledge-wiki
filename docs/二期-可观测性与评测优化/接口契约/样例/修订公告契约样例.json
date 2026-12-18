@@ -1,0 +1,414 @@
+{
+  "documents": [
+    {
+      "doc_id": "d1",
+      "name": "初始公告",
+      "date": "2024-05-01",
+      "lines": [
+        "星桥交易初始公告",
+        "2024-05-01 起，星桥交易每股现金对价为 8 美元。"
+      ],
+      "original": [
+        "Starbridge transaction",
+        "Initial announcement",
+        "Effective May 1, 2024, the cash consideration is USD 8 per share."
+      ]
+    },
+    {
+      "doc_id": "d2",
+      "name": "修订公告",
+      "date": "2024-09-01",
+      "lines": [
+        "星桥交易修订公告",
+        "2024-09-01 起，每股 9 美元替代初始每股 8 美元。"
+      ],
+      "original": null
+    },
+    {
+      "doc_id": "d3",
+      "name": "交割公告",
+      "date": "2024-10-01",
+      "lines": [
+        "星桥交易交割公告",
+        "2024-10-01，星桥交易按每股 9 美元交割。",
+        "星桥合并公司并入星桥科技，星桥科技存续。",
+        "公告联络部门为资料组。"
+      ],
+      "original": null
+    }
+  ],
+  "fragments": [
+    {
+      "id": "f1",
+      "doc_id": "d1",
+      "batch": "b1",
+      "start": 1,
+      "end": 2
+    },
+    {
+      "id": "f2",
+      "doc_id": "d2",
+      "batch": "b1",
+      "start": 1,
+      "end": 2
+    },
+    {
+      "id": "f3",
+      "doc_id": "d3",
+      "batch": "b1",
+      "start": 1,
+      "end": 2
+    },
+    {
+      "id": "f4",
+      "doc_id": "d3",
+      "batch": "b1",
+      "start": 3,
+      "end": 4
+    }
+  ],
+  "plan": {
+    "steps": [
+      {
+        "id": "extractor",
+        "agent": "extractor",
+        "inputs": [
+          "b1"
+        ],
+        "depends_on": [],
+        "task": "分批提取带来源的交易事实"
+      },
+      {
+        "id": "resolver",
+        "agent": "resolver",
+        "inputs": [],
+        "depends_on": [
+          "extractor"
+        ],
+        "task": "核对未决问题和替代依据"
+      },
+      {
+        "id": "analyzer",
+        "agent": "analyzer",
+        "inputs": [
+          "b1"
+        ],
+        "depends_on": [
+          "resolver"
+        ],
+        "task": "逐批回查原文和有效期"
+      },
+      {
+        "id": "organizer",
+        "agent": "organizer",
+        "inputs": [],
+        "depends_on": [
+          "analyzer"
+        ],
+        "task": "合并别名并整理索引"
+      }
+    ]
+  },
+  "anchors": [
+    {
+      "cid": "c1",
+      "doc_id": "d1",
+      "zh": [
+        2,
+        2
+      ],
+      "original": [
+        3,
+        3
+      ],
+      "basis": "初始每股现金对价",
+      "as_of": "2024-05-01"
+    },
+    {
+      "cid": "c2",
+      "doc_id": "d2",
+      "zh": [
+        2,
+        2
+      ],
+      "original": null,
+      "basis": "修订每股现金对价",
+      "as_of": "2024-09-01"
+    },
+    {
+      "cid": "c3",
+      "doc_id": "d3",
+      "zh": [
+        2,
+        2
+      ],
+      "original": null,
+      "basis": "交割每股对价",
+      "as_of": "2024-10-01"
+    },
+    {
+      "cid": "c4",
+      "doc_id": "d3",
+      "zh": [
+        3,
+        3
+      ],
+      "original": null,
+      "basis": "合并方向",
+      "as_of": "2024-10-01"
+    },
+    {
+      "cid": "c5",
+      "doc_id": "d3",
+      "zh": [
+        4,
+        4
+      ],
+      "original": null,
+      "basis": "联络部门",
+      "as_of": "2024-10-01"
+    }
+  ],
+  "entities": [
+    {
+      "id": "star-deal",
+      "name": "星桥交易",
+      "aliases": [
+        "星桥收购"
+      ]
+    },
+    {
+      "id": "star-tech",
+      "name": "星桥科技",
+      "aliases": []
+    },
+    {
+      "id": "star-merger",
+      "name": "星桥合并公司",
+      "aliases": []
+    }
+  ],
+  "relations": [
+    {
+      "subject": "star-merger",
+      "predicate": "并入",
+      "object": "star-tech",
+      "cid": "c4"
+    }
+  ],
+  "facts": [
+    {
+      "subject": "star-deal",
+      "value": "8",
+      "valid_from": "2024-05-01",
+      "valid_to": "2024-09-01",
+      "cid": "c1",
+      "superseded_by": "c2"
+    },
+    {
+      "subject": "star-deal",
+      "value": "9",
+      "valid_from": "2024-09-01",
+      "valid_to": null,
+      "cid": "c2",
+      "superseded_by": null
+    }
+  ],
+  "checks": {
+    "extracted": [
+      "f1",
+      "f2",
+      "f3",
+      "f4"
+    ],
+    "analyzed": [
+      "f1",
+      "f2",
+      "f3",
+      "f4"
+    ],
+    "read_back": [
+      "f1",
+      "f2",
+      "f3",
+      "f4"
+    ]
+  },
+  "report": {
+    "expected": 4,
+    "covered": 4,
+    "failures": [],
+    "issues": [],
+    "checks": [
+      "片段与回读记录已核对"
+    ]
+  },
+  "turn": {
+    "chat_id": "chat1",
+    "turn_no": 1,
+    "question": "星桥交易最终每股多少钱？",
+    "resolved_question": "星桥交易最终每股多少钱？",
+    "wiki": {
+      "stream_id": "w3",
+      "mode": "wiki",
+      "status": "done",
+      "answer": "最终交割价为每股 9 美元。[1]",
+      "evidence": "supported",
+      "citations": [
+        {
+          "cid": "c3",
+          "doc_id": "d3",
+          "zh": {
+            "start": 2,
+            "end": 2,
+            "excerpt": "2024-10-01，星桥交易按每股 9 美元交割。"
+          },
+          "original": null,
+          "basis": "交割每股对价",
+          "as_of": "2024-10-01"
+        }
+      ],
+      "elapsed_ms": null,
+      "tokens": null,
+      "error": null,
+      "trace": [
+        "查阅星桥交易页的价格沿革"
+      ]
+    },
+    "raw": {
+      "stream_id": "r3",
+      "mode": "raw",
+      "status": "done",
+      "answer": "最终交割价为每股 9 美元。[1]",
+      "evidence": "supported",
+      "citations": [
+        {
+          "cid": "c3",
+          "doc_id": "d3",
+          "zh": {
+            "start": 2,
+            "end": 2,
+            "excerpt": "2024-10-01，星桥交易按每股 9 美元交割。"
+          },
+          "original": null,
+          "basis": "交割每股对价",
+          "as_of": "2024-10-01"
+        }
+      ],
+      "elapsed_ms": null,
+      "tokens": null,
+      "error": null,
+      "trace": [
+        "检索修订公告和交割公告，读取交割条款"
+      ]
+    },
+    "gap": null
+  },
+  "follow_up": {
+    "chat_id": "chat1",
+    "turn_no": 2,
+    "question": "那最初呢？",
+    "resolved_question": "星桥交易最初每股现金对价是多少？",
+    "wiki": {
+      "stream_id": "w1",
+      "mode": "wiki",
+      "status": "done",
+      "answer": "【历史值】2024-05-01 起，初始现金对价为每股 8 美元。[1]",
+      "evidence": "supported",
+      "citations": [
+        {
+          "cid": "c1",
+          "doc_id": "d1",
+          "zh": {
+            "start": 2,
+            "end": 2,
+            "excerpt": "2024-05-01 起，星桥交易每股现金对价为 8 美元。"
+          },
+          "original": {
+            "start": 3,
+            "end": 3,
+            "excerpt": "Effective May 1, 2024, the cash consideration is USD 8 per share."
+          },
+          "basis": "初始每股现金对价",
+          "as_of": "2024-05-01"
+        }
+      ],
+      "elapsed_ms": null,
+      "tokens": null,
+      "error": null,
+      "trace": [
+        "查阅星桥交易页的价格沿革"
+      ]
+    },
+    "raw": null,
+    "gap": null
+  },
+  "sources": {
+    "complete": true,
+    "items": [
+      {
+        "document": {
+          "doc_id": "d1",
+          "name": "初始公告",
+          "date": "2024-05-01",
+          "synthetic": true,
+          "has_original": true,
+          "sha256": "bb5a88e4711f2c9c5adbb6a527f977c0c252aaf1b88f41d201e2c091f3650799"
+        },
+        "uses": [
+          {
+            "turn_no": 2,
+            "mode": "wiki",
+            "retrieved": false,
+            "cited": true
+          }
+        ],
+        "category": "cited"
+      },
+      {
+        "document": {
+          "doc_id": "d2",
+          "name": "修订公告",
+          "date": "2024-09-01",
+          "synthetic": true,
+          "has_original": false,
+          "sha256": "6f872a83f998b15751d6e6ce704fd72525577aff83dad1f4d93e2c79eaaac8c3"
+        },
+        "uses": [
+          {
+            "turn_no": 1,
+            "mode": "raw",
+            "retrieved": true,
+            "cited": false
+          }
+        ],
+        "category": "retrieved"
+      },
+      {
+        "document": {
+          "doc_id": "d3",
+          "name": "交割公告",
+          "date": "2024-10-01",
+          "synthetic": true,
+          "has_original": false,
+          "sha256": "fdd8c1670221439194edfcf314ee3efe121c791524af400141d38e4286f0d2e0"
+        },
+        "uses": [
+          {
+            "turn_no": 1,
+            "mode": "wiki",
+            "retrieved": false,
+            "cited": true
+          },
+          {
+            "turn_no": 1,
+            "mode": "raw",
+            "retrieved": true,
+            "cited": true
+          }
+        ],
+        "category": "cited"
+      }
+    ]
+  }
+}

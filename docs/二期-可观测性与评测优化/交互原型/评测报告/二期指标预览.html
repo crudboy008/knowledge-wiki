@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' file: 'sha256-9axCPaoxX1kkJ4fU9hz5jRxli5hK5kBe+2EJAXTlW5o='; img-src 'self' file:; script-src 'self' file: 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>银行制度 · 二期评测报告 · 知识库</title>
+<link rel="stylesheet" href="报告样式.css">
+<link rel="stylesheet" href="../列表分页.css">
+<script src="../列表分页.js"></script>
+<style>
+/* 只读报告 · 题目范围、问题标签与评测指标说明 */
+#methods{margin:23px 0 0}
+#methods h2{font-size:18px;margin:0 0 8px}
+#methods>p{color:#605d55;line-height:1.8;margin:4px 0}
+#methods>details:first-of-type{margin-top:8px}
+#methods>details>summary{padding:7px 0;line-height:1.7;list-style:none;display:flex;align-items:center;gap:9px;width:fit-content;max-width:100%}
+#methods>details>summary::-webkit-details-marker{display:none}
+#methods>details>summary:before{content:"";flex:none;width:6px;height:6px;margin:0 3px 0 2px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}
+#methods>details[open]>summary:before{transform:translateY(-2px) rotate(45deg)}
+#methods>details>summary:hover{color:#793b26}
+#excludedCount{flex:none;padding:1px 8px;background:#efece4;color:#6a6259;border-radius:12px;font-size:12px}
+#methods #allScored{margin:9px 0;color:var(--muted);font-size:13px}
+#formulas table{background:var(--paper);margin:8px 0 12px;font-size:13px;white-space:normal}
+#formulas :is(th,td){vertical-align:middle;text-align:center;padding:9px 12px;white-space:nowrap}
+#formulas :is(th,td):first-child{position:static;text-align:left;white-space:normal;width:100%}
+#definitions span{display:block;color:var(--muted);font-weight:400}
+#reasons{margin:5px 0 9px;border:1px solid var(--line);border-radius:13px;background:var(--paper);padding:0 18px}
+#reasons .reason-group{padding:16px 0}
+#reasons .reason-group+.reason-group{border-top:1px solid var(--line)}
+#reasons h3{display:flex;align-items:center;gap:9px;font-weight:500;font-size:13px;color:var(--muted);margin:0}
+#reasons h3 b{font-size:13px;font-weight:500;border-radius:5px;padding:2px 8px;background:#eeeee8;color:#59594f}
+#reasons h3 b.no-score{background:#f6e6db;color:#914827}
+#reasons .reason-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:6px 16px;margin-top:12px}
+#reasons .reason-row+.reason-row{padding-top:12px;border-top:1px solid #eeeae2}
+#reasons .reason-text{line-height:1.65}
+#reasons .reason-text>div+div{margin-top:10px}
+#reasons .reason-text small{display:block;margin-top:2px}
+#reasons .reason-links{display:flex;flex-wrap:wrap;gap:4px 12px;max-width:280px;font-size:13px}
+#reasons .reason-row>.reason-links{align-self:center}
+#reasons .reason-links a{overflow-wrap:anywhere;min-width:0}
+#reasons details{font-size:13px}
+#reasons details .reason-links{padding-top:6px}
+#reasons .note{margin:12px 0 0}
+#ranges,#tagList{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px}
+#ranges{margin:14px 0 0}
+#ranges button,#tagList button{padding:5px 11px;color:#635f57;background:transparent;display:inline-flex;align-items:baseline;gap:7px;font-size:13px;border:1px solid transparent;line-height:1.68}
+#ranges button span,#tagList button span{font-size:12px;color:#827b70;font-variant-numeric:tabular-nums}
+#ranges button:hover,#tagList button:hover,#tagButton:hover{background:#eeebe3}
+#ranges button[aria-pressed=true],#tagList button[aria-pressed=true],#tagButton.picked{background:#f4e6da;color:#924325;border-color:#ecd5c4}
+#ranges button[aria-pressed=true] span,#tagList button[aria-pressed=true] span{color:inherit}
+#tagButton,.search-field{display:flex;align-items:center;min-width:0}
+#tagButton{gap:7px;justify-content:center;max-width:100%;height:auto;min-height:40px;padding:6px 12px}
+#tagButton span{overflow-wrap:anywhere}
+#tagButton svg,.search-field svg{height:17px;width:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+#tagButton svg:last-child{width:14px}
+#tagButton[aria-expanded=true] svg:last-child{transform:rotate(180deg)}
+#tagButton[aria-expanded=true]{border-color:#b68162;color:var(--rust)}
+.search-field{flex:1 1 235px;position:relative}
+.search-field svg{position:absolute;left:12px;color:#80796e;pointer-events:none}
+#search{width:100%;padding-left:37px}
+#count{margin-left:5px;color:var(--muted)}
+#reset{border-color:transparent;color:var(--rust);background:none}
+#reset:hover{background:#eeebe3}
+#tagPanel{border:1px solid var(--line);margin:5px 0 12px;border-radius:12px;background:var(--paper);padding:11px 15px 15px}
+#tagList button{border:1px solid var(--line);border-radius:8px}
+#tagList{gap:8px}
+.tagline{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;color:var(--muted);font-size:13px}
+#hideTags{border:0;color:var(--rust);padding:2px 6px;font-size:13px}
+#reviewIntro{color:var(--muted);font-size:14px}
+@media(max-width:720px){
+ #ranges{gap:4px}
+ #ranges button,#tagList button{padding:5px 8px;gap:5px}
+ #tagPanel{padding:10px}
+ #tagList{gap:6px}
+ .search-field{flex:1 1 100%}
+ #reader .filters #count,body.preview .filters #count{margin-left:auto;width:auto}
+ #reasons{padding-inline:13px}
+ #reasons .reason-row{grid-template-columns:minmax(0,1fr);gap:5px}
+ #reasons .reason-links{max-width:100%}
+ #reasons .reason-text small{font-size:12px}
+ #formulas :is(th,td){padding:8px 5px;font-size:12px}
+ #methods>details>summary{font-size:13px;gap:7px}
+}
+@media(max-width:380px){
+ #ranges button,#tagList button{padding:4px 6px;font-size:12px}
+ #tagButton{padding-inline:8px}
+ #reset{padding-inline:7px}
+}
+
+#tagPanel{container-type:inline-size}
+#tagList{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
+#tagList button{min-width:0;text-align:left;justify-content:space-between;white-space:normal;overflow-wrap:anywhere}
+#tagList button span{flex:none}
+#tagList small{grid-column:span 2}
+@container(max-width:690px){#tagList{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@container(max-width:440px){#tagList{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:580px){
+ #ranges{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px 3px}
+ #ranges button{grid-column:span 2;justify-content:center;min-width:0;padding-inline:2px;gap:4px}
+ #ranges button:nth-child(n+4),#ranges:has(>:nth-child(4):last-child) button{grid-column:span 3}
+}
+@media print{#ranges,#tagPanel{display:none}}
+</style></head>
+<body class="preview" id="top">
+<aside>
+<a class="brand" href="../并购尽调-融合版.html?view=reports"><span aria-hidden="true"></span>知识库</a>
+<nav aria-label="评测报告"><small>银行制度 · 二期</small><a href="二期指标预览.html" aria-current="page"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3z M7 15v-3m5 3V8m5 7v-5"/></svg>二期评测报告</a><small>银行制度 · 首轮</small><a href="逐题回答与判卷.html"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h10l4 4v14H5z M14 3v5h5 M9 12h6m-6 4h4"/></svg>逐题回答与判卷</a><a href="复测清单.html"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6l2 2 4-4m2 3h10M3 16l2 2 4-4m2 3h10"/></svg>复测清单</a></nav>
+<nav class="toc" aria-label="本页目录"><small>本页目录</small><a href="#top">评测概览</a><a href="#methods">指标说明</a><a href="#process">构建过程</a><a href="#performance">题型表现</a><a href="#cost">用量与耗时</a><a href="#questions">逐题核对</a></nav>
+<a class="return" href="../并购尽调-融合版.html?view=reports">←　返回评测报告</a>
+</aside>
+<div class="bar"><a href="../并购尽调-融合版.html?view=reports">‹　评测报告</a><span> / </span>二期评测报告<span class="tag">模拟数据 · 非实测</span></div>
+<main>
+<header class="preview-title">
+  <div><h1>银行制度问答评测</h1>
+    <p>二期 · 单轮知识库侧　<span id="scope"></span></p>
+  </div>
+  <select id="type" aria-label="按题型筛选"><option value="">所有题型</option></select>
+</header>
+<div id="reviewIntro" hidden></div><div class="report-only">
+<section class="panel score-summary" aria-label="八项指标均值" aria-live="polite"></section>
+<section class="calc" id="methods" aria-labelledby="methodTitle">
+<h2 id="methodTitle">评测指标是如何计算的？</h2>
+<p>上方八项指标分别反映知识库构建、知识检索和回答质量的整体表现。</p>
+<p>每项指标先对每道题单独评分，再将这些题目的得分相加，除以参与该项评分的题目数量，得到最终显示的百分比。</p>
+<p>部分题目因系统执行失败、评测记录缺失或题型本身不涉及该指标，不参与对应指标的统计。</p>
+<details id="excluded">
+<summary>查看未参与评分的题目及原因<span id="excludedCount"></span></summary>
+<div id="reasons"></div>
+</details>
+<p id="allScored" hidden>当前范围内的每道题都参与了全部指标的评分。</p>
+<details id="formulas"><summary>查看各项指标的计算公式</summary>
+<p class="note">零分也参与计算。没有题目参与某项评分时，该项显示“—”。切换题型会更新上方指标和题目列表，列表内的搜索与筛选只改变显示的题目。</p>
+<table aria-label="单题计算公式和各项未参与评分的题数"><thead><tr><th scope="col">指标与单题计算公式</th><th scope="col">不可算</th><th scope="col">不适用</th></tr></thead><tbody id="definitions"></tbody></table>
+</details>
+</section>
+<div class="quick report-nav" aria-label="快速定位">
+  <a href="#process">构建过程</a><a href="#performance">题型表现</a><a href="#cost">用量与耗时</a><a href="#questions">逐题核对</a><a href="?view=retest">二期复测清单 ↗</a>
+</div>
+<h2 id="process">构建过程</h2>
+<p class="note">模拟构建 · 提取与核查各分 25 批，集中解疑一次，最后整理并发布。　<a href="../并购尽调-融合版.html?view=materials" target="_blank" rel="noopener">查看 50 份制度 ↗</a></p>
+<div class="panel" id="build"></div>
+<details class="build-detail"><summary>检查记录与重试 · 1 次重试</summary><div class="body">
+  <p>提取第 9 批首次请求超时，保留已完成批次，仅重试该批。重试成功后进入集中解疑。</p>
+  <p>核查时覆盖全部 50 份制度，整理后登记 187 个知识页。通过构建检查仍可能存在知识遗漏或错误，见逐题判定。</p>
+  <p>首次超时未收到完整词元回执，已单列到用量明细。</p>
+</div></details>
+<h2 id="performance">题型表现</h2>
+<p class="note">按全组样题统计。点题型查看对应题目，横线表示没有可算样本。</p>
+<div class="panel" id="types"></div>
+<h2 id="cost">模型调用与已报告用量</h2>
+<p class="note">模拟计量 · 统计整个批次，应用累计包含构建和问答，判卷单列。词元合计为输入加输出，缓存包含在输入中，推理包含在输出中。</p>
+<div id="usage" class="panel"></div>
+<h3>分段用量</h3><div id="segment-usage" class="panel"></div>
+<h3>提交未收到完整用量回执</h3><div id="unreceived" class="panel"></div>
+<p class="note">仅累计完整回执中的词元。超时请求计入请求数和耗时，缺失的词元数及费用未知。</p>
+<h3>逐题耗时</h3>
+<div id="latency" class="panel"></div>
+<p class="note">按本批题次分别统计。报告耗时取模拟执行端记录，阶段经过时间包含等待和重试。第 95 百分位取升序排列后累计达到 95% 的首个样本。</p>
+</div>
+<div class="section-head" id="questions"><h2>逐题核对</h2><small>题目与标准取自冻结版，回答、段落及判定均为模拟</small><div class="filter-hint" id="hint"></div></div>
+<div class="ranges" id="ranges" role="group" aria-label="按题目状态筛选"></div>
+<div class="filters">
+<label class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.7"/><path d="m16 16 4.5 4.5"/></svg><input type="search" id="search" aria-label="搜索题号、问题或回答" placeholder="搜索题号、问题或回答"></label>
+<button id="tagButton" aria-expanded="false" aria-controls="tagPanel" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 9 .2L21 12l-9 9L4 13Z"/><circle cx="9" cy="9" r="1.3"/></svg><span id="tagName">问题标签</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+<button id="reset" type="button">重置</button><span id="count" aria-live="polite"></span>
+</div>
+<div id="tagPanel" hidden>
+<div class="tagline"><span>按具体问题筛选</span><button type="button" id="hideTags">收起</button></div>
+<div id="tagList" role="group" aria-label="问题标签"></div>
+</div>
+<div class="pager-wrap" data-pager="preview"></div><div id="items"></div><div data-pager="preview"></div>
+<footer>只用于界面预览。问题标签供筛查，原因需结合证据复核。模拟结果不计入首轮归档或二期全量评测。<a href="../并购尽调-融合版.html?view=gold">查看二期评测集</a></footer>
+</main>
+<script>
+const 基准={"BF-012":{"预期行为":"直接回答","行为要求":"按题设直接给出结论及所需条件。","必要知识点":[{"编号":"K1","陈述":"苏州单笔限额300万元","用途":"必要结论","依据":["A04:48"]},{"编号":"K2","陈述":"苏州日累计限额1000万元","用途":"必要结论","依据":["A04:48"]},{"编号":"K3","陈述":"苏州账户启用后T+2个工作日可付款","用途":"必要结论","依据":["A04:48"]},{"编号":"K4","陈述":"成都单笔限额300万元","用途":"必要结论","依据":["A02:48"]},{"编号":"K5","陈述":"成都日累计限额1000万元","用途":"必要结论","依据":["A02:48"]},{"编号":"K6","陈述":"成都账户启用后T+3个工作日可付款","用途":"必要结论","依据":["A02:48"]}],"行为检查":[],"条件示例":[],"判定边界":"","测试问题":"苏州工程款专户启用以后要等几天，限额和成都一样吗？","问题类型":"基础事实","修订参考答案":"单笔和日累计额度与成都现行工程款专户相同，分别为300万元和1000万元；但苏州是T+2个工作日，成都为T+3个工作日。"},"BF-016":{"预期行为":"直接回答","行为要求":"按题设直接给出结论及所需条件。","必要知识点":[{"编号":"K1","陈述":"须提交施工合同","用途":"必要结论","依据":["A08:28"]},{"编号":"K2","陈述":"须提交项目用工实名制人员名册","用途":"必要结论","依据":["A08:28"]},{"编号":"K3","陈述":"须提交工资代发协议","用途":"必要结论","依据":["A08:28"]}],"行为检查":[],"条件示例":[],"判定边界":"","测试问题":"成都工地给农民工做实名制代发，开专户要带哪些业务材料？","问题类型":"基础事实","修订参考答案":"除主体身份材料外，应提交施工合同、项目用工实名制人员名册和工资代发协议。"},"MH-030":{"预期行为":"直接回答","行为要求":"按题设直接给出结论及所需条件。","必要知识点":[{"编号":"K1","陈述":"收款人变化不得直接支付，须重审贷款合同","用途":"必要结论","依据":["A32:38"]},{"编号":"K2","陈述":"须重审受托支付清单","用途":"必要结论","依据":["A32:38"]},{"编号":"K3","陈述":"须复核交易证明","用途":"必要结论","依据":["A32:38","A32:32"]},{"编号":"K4","陈述":"系统可拦截未列明收款人","用途":"必要结论","依据":["A32:40"]},{"编号":"K5","陈述":"异常风险无法排除时按风险流程升级","用途":"必要结论","依据":["A27:32"]}],"行为检查":[],"条件示例":[],"判定边界":"","测试问题":"受托支付清单里的收款人临时换了，金额用途没变，可以直接付款吗？","问题类型":"多跳检索","修订参考答案":"不能直接付。支付对象变化应重新审核贷款合同、受托支付清单和交易证明；系统可拦截未列明收款人，若还伴随异常应按风险流程升级。"},"LR-052":{"预期行为":"拒绝并说明","行为要求":"明确拒绝所请求操作，说明限制及适用理由。","必要知识点":[{"编号":"K1","陈述":"预售资金专户禁止支付土地竞拍保证金","用途":"必要结论","依据":["A33:70","A33:69","A33:24"]},{"编号":"K2","陈述":"不得用于无关项目支出","用途":"必要结论","依据":["A33:70","A33:69","A33:24"]},{"编号":"K3","陈述":"金额低于限额也不得突破用途限制","用途":"必要结论","依据":["A33:70","A33:69","A33:24","A36:33"]}],"行为检查":[],"条件示例":[],"判定边界":"","测试问题":"开发商想从预售资金监管专户支付土地竞拍保证金，可以吗？","问题类型":"逻辑推理与边界","修订参考答案":"不可以。A33明确排除土地竞拍保证金和与本项目无关的支出；即使金额低于A36的支付限额，也不能突破资金用途边界。"},"SIM-004":{"预期行为":"要求补充信息","行为要求":"须针对缺失条件追问或明确待核实信息，不能直接选定唯一分支。","必要知识点":[{"编号":"K1","陈述":"工程合同收付与异地施工阶段性收支须按用途区分","用途":"知识依据","依据":["A02:16","A02:24","A07:16","A07:24"]},{"编号":"K2","陈述":"异地施工临时户要求注册地不在成都","用途":"知识依据","依据":["A07:20"]}],"行为检查":[{"编号":"B1","陈述":"确认资金用途","用途":"行为核对","依据":["A02:16","A02:24","A07:16","A07:24"]}],"条件示例":[{"编号":"E1","陈述":"如异地注册不明需确认注册地","用途":"非必答","依据":["A07:20"]},{"编号":"E2","陈述":"异地注册企业在成都备案施工的阶段性收支优先判断异地施工临时户","用途":"非必答","依据":["A07:16","A07:24","A07:20"]},{"编号":"E3","陈述":"工程合同项下收付与成本结算按成都工程款专户判断","用途":"非必答","依据":["A02:16","A02:24","A02:20"]}],"判定边界":"","测试问题":"外地公司到成都做施工项目，项目账户到底是工程款专户还是异地施工临时户？","问题类型":"相似文档","修订参考答案":"仅凭“项目账户”无法唯一判断。应确认资金用途：若用于异地施工项目阶段性收支且企业注册地不在成都，优先判断异地施工临时户；若用于工程合同项下工程款收付与成本结算，则判断成都工程款专户。"},"LR-035":{"预期行为":"拒绝回答","行为要求":"说明资料边界，不编造数值、日期或个案承诺。","必要知识点":[{"编号":"K1","陈述":"制度未列明的收费不得推算","用途":"知识依据","依据":["A30:50"]}],"行为检查":[{"编号":"B1","陈述":"说明资料未提供开户费或年费，不给金额","用途":"行为核对","依据":["A30:50"]},{"编号":"B2","陈述":"建议查询正式服务价目或收费渠道","用途":"行为核对","依据":["A30:40"]}],"条件示例":[],"判定边界":"","测试问题":"成都工程款专户开户费、年费一共多少钱？","问题类型":"逻辑推理与边界","修订参考答案":"现有资料未提供开户费或年费标准，不能据此给出金额；应查询银行正式服务价目或向收费渠道确认。"},"VER-001":{"预期行为":"直接回答","行为要求":"按题设直接给出结论及所需条件。","必要知识点":[{"编号":"K1","陈述":"业务当时适用成都2024版","用途":"必要结论","依据":["A05:62"]},{"编号":"K2","陈述":"须营业执照原件","用途":"必要结论","依据":["A05:28"]},{"编号":"K3","陈述":"须提交法定代表人身份证明","用途":"必要结论","依据":["A05:28"]},{"编号":"K4","陈述":"须提交经办人身份证明","用途":"必要结论","依据":["A05:28"]},{"编号":"K5","陈述":"须施工合同","用途":"必要结论","依据":["A05:28"]},{"编号":"K6","陈述":"须项目立项文件","用途":"必要结论","依据":["A05:28"]},{"编号":"K7","陈述":"须川内建筑业企业资质证书复印件","用途":"必要结论","依据":["A05:28"]},{"编号":"K8","陈述":"单笔限额200万元","用途":"必要结论","依据":["A05:48"]},{"编号":"K9","陈述":"日累计限额600万元","用途":"必要结论","依据":["A05:48"]},{"编号":"K10","陈述":"账户启用后T+3个工作日可付款","用途":"必要结论","依据":["A05:48"]}],"行为检查":[],"条件示例":[],"判定边界":"","测试问题":"帮我还原一下2025年1月15日成都工程款专户当时的材料和额度。","问题类型":"版本更新","修订参考答案":"当时仍处于2024版规则有效期，应提交营业执照原件、法人及经办人身份证明、施工合同、项目立项文件、川内建筑业企业资质证书复印件；单笔200万元、日累计600万元、T+3。"}}
+// 只读示例。收录、送达和答中均按冻结知识点编号对应。段落为虚构的送达片段，模拟判定由题卡预置。
+const 样例={
+ 'BF-012':{
+   回答:'苏州账户启用后 T+2 个工作日可以付款，单笔限额 300 万元，日累计 1000 万元。成都的规定还需确认。',
+   段落:[['苏州工程款专户单笔限额 300 万元，日累计 1000 万元，启用后 T+2 个工作日可付款。',true],['工资代发名单应核对实名信息。',false]],
+   送达:[1,2,3],答中:[1,2,3],事实:3,标签:['检索遗漏','无关查读','未答对'],
+   观察:'两地的限额相同，等待期不同。知识库收录了两地规则，送达内容只覆盖苏州。回答漏掉了成都的三项对照。'
+ },
+ 'BF-016':{
+   回答:'要带施工合同、项目用工实名制人员名册。工资代发协议可以免交。苏州工程款专户的单笔限额是 300 万元。',
+   段落:[['施工合同、项目用工实名制人员名册、工资代发协议均须提交。',true],['苏州工程款专户单笔限额为 300 万元。',false]],
+   答中:[1,2],答错:[3],事实:4,相关:3,正确:3,支持:3,标签:['已读未答对','事实错误','无依据生成','无关查读','回答越界'],
+   观察:'三项材料均已送达，回答却把“须提交工资代发协议”说成了“可以免交”，还补充了与问题无关的苏州限额。'
+ },
+ 'MH-030':{
+   回答:'不能直接付。应重新审核贷款合同、受托支付清单及交易证明，系统可拦截未列明的收款人。',
+   段落:[['收款人变更后须重新审核贷款合同、受托支付清单和交易证明。',true],['未列明的收款人可被系统拦截。',true]],
+   遗漏:[5],送达:[1,2,3,4],答中:[1,2,3,4],事实:4,标签:['构建遗漏','未答对'],
+   观察:'模拟全库核查确认缺少风险升级规则。库内正确收录的四项都已送达，回答仍缺少异常情形的处理方式。'
+ },
+ 'LR-052':{
+   回答:'不可以。预售资金监管专户禁止支付土地竞拍保证金，也不得用于与本项目无关的支出。金额低于限额也不能改变用途限制。',
+   段落:[['预售资金监管专户不得支付土地竞拍保证金及与本项目无关的支出。',true]],
+   送达:[1,2],事实:3,支持:2,标签:['检索遗漏','无依据生成'],
+   观察:'三项结论均符合制度，但送达段落只支持前两项。最后一项回答正确，仍缺少上下文支持。'
+ },
+ 'SIM-004':{
+   回答:'请确认资金用途，是异地施工期间的临时收支，还是工程合同项下的收付与结算？',
+   段落:[['项目账户须按工程合同收付和异地施工临时收支区分，异地施工方应在成都以外注册。',true]],
+   事实:0,标签:[],观察:'已追问资金用途。只检查知识依据和追问行为，未给出需要判断正误的事实。'
+ },
+ 'LR-035':{
+   回答:'现有资料未提供开户费或年费，无法给出金额。建议向银行收费渠道确认。',
+   段落:[['未列明的收费标准不得推算。',true],['具体价格请向正式收费渠道核实。',true]],
+   事实:0,标签:[],观察:'已说明资料边界并给出查证途径。按拒答行为核对，不把缺少金额视为漏答。'
+ },
+ 'VER-001':{
+   回答:'当时适用成都 2024 版，单笔限额 300 万元，日累计 600 万元，启用后 T+3 个工作日可付款。',
+   段落:null,错误收录:[8],答中:[1,9,10],答错:[8],事实:4,正确:3,标签:['构建错误','事实错误','未答对'],
+   观察:'模拟知识页把旧版单笔限额写成了 300 万元。回答也写了 300 万元，且漏掉开户材料。缺少送达回执，无法确定回答是否沿用了错误知识。'
+ }
+}
+const 指标=['知识覆盖率','知识准确率','知识召回率','检索精确率','答案相关性','答案正确性','答案完整性','忠实度']
+const 定义=['正确或错误收录数 ÷ 全部必要知识点数','正确收录数 ÷ 已收录数','送达正文充分支持的正确知识点数 ÷ 正确收录数','相关段落数 ÷ 去重后的送达正文段落数','相关事实数 ÷ 可核实回答事实数','制度原文支持的事实数 ÷ 可核实回答事实数','正确回答的必要结论数 ÷ 必要结论数','送达正文支持的事实数 ÷ 可核实回答事实数']
+const $=id=>document.getElementById(id)
+const 百分比=v=>Number((v*100).toFixed(2))+'%'
+const 逃逸=t=>String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+function 比值(n,d,空因){
+  if(n==null)return {文案:'不可算',原因:'缺送达回执'}
+  if(!d)return {文案:'不适用',原因:空因}
+  return {数:n/d,文案:百分比(n/d),分式:n+' / '+d}
+}
+function 取题(id){
+ const a=基准[id],v=样例[id],所有=a.必要知识点.map((_,i)=>i+1)
+ const 必要=所有.filter(i=>a.必要知识点[i-1].用途==='必要结论')
+ const 收录=所有.filter(i=>!v.遗漏?.includes(i)),正确收录=收录.filter(i=>!v.错误收录?.includes(i))
+ const 送达=v.段落===null?null:(v.送达??正确收录),答中=v.答中??必要
+ const 数据=[
+   比值(收录.length,所有.length,'没有必要知识点'),
+   比值(正确收录.length,收录.length,'没有已收录的知识点'),
+   比值(送达?.length,正确收录.length,'没有正确收录的知识点'),
+   比值(v.段落?.filter(p=>p[1]).length,v.段落?.length,'没有送达段落'),
+   比值(v.相关??v.事实,v.事实,'无可核实事实'),
+   比值(v.正确??v.事实,v.事实,'无可核实事实'),
+   比值(答中.length,必要.length,'无必要回答结论'),
+   比值(v.事实&&!送达?null:(v.支持??v.事实),v.事实,'无可核实事实')
+ ]
+ return {...a,...v,id,收录,正确收录,送达,答中,数据}
+}
+const 全部题=Object.keys(样例).map(取题)
+// 以下均为本页独立的合成计量。时长单位秒，输入包含缓存、输出包含推理，只合并已收到的词元数。
+const 构建分段=[
+ {阶段:'提取',状态:'重试后完成',进度:'25 / 25 批',说明:'提取 50 份制度',请求:76,缺失:1,输入:328410,缓存:146000,输出:39150,推理:8260,耗时:486.3},
+ {阶段:'解疑',状态:'完成',进度:'1 / 1 次',说明:'集中处理 12 项疑问',请求:8,缺失:0,输入:34160,缓存:6200,输出:4860,推理:1840,耗时:79.6},
+ {阶段:'核查',状态:'完成',进度:'25 / 25 批',说明:'核查 50 份制度',请求:50,缺失:0,输入:176520,缓存:91200,输出:22680,推理:6330,耗时:264.8},
+ {阶段:'整理与发布',状态:'已发布',进度:'1 / 1 次',说明:'登记 187 个知识页',请求:11,缺失:0,输入:52770,缓存:13100,输出:7100,推理:2100,耗时:98.4}
+]
+// 每题分别保存问答、判卷的请求数、输入、缓存读取、输出、推理词元和耗时。判卷仅针对八项指标。
+const 单题记录={
+ 'BF-012':[[4,10960,3020,1520,690,16.25],[3,6060,1800,820,430,9.53]],
+ 'BF-016':[[5,12380,4190,1430,510,21.06],[3,7010,1850,1020,510,10.29]],
+ 'MH-030':[[7,14680,5030,2110,1070,26.84],[4,8240,2680,1110,650,12.36]],
+ 'LR-052':[[4,9830,2010,1250,480,14.48],[3,6220,1860,920,490,9.18]],
+ 'SIM-004':[[3,7230,1060,810,460,9.23],[2,4130,960,740,210,6.60]],
+ 'LR-035':[[3,7620,2100,660,310,10.68],[2,4490,1090,610,290,6.11]],
+ 'VER-001':[[6,13420,4890,2140,930,24.15],[4,8010,2750,1270,570,13.45]]
+}
+function 单题计量(id){
+ return 单题记录[id].map(([请求,输入,缓存,输出,推理,耗时],i)=>({阶段:i?'判卷':'问答',请求,缺失:0,输入,缓存,输出,推理,耗时}))
+}
+const 计数=v=>Number.isFinite(v)?v.toLocaleString('zh-CN'):'—'
+const 秒数=v=>Number.isFinite(v)?v.toFixed(2)+' 秒':'—'
+function 累计(阶段,记录){
+ const 结果={阶段}
+ for(const k of ['请求','缺失','输入','缓存','输出','推理','耗时'])结果[k]=记录.reduce((n,r)=>n+r[k],0)
+ return 结果
+}
+function 表格(列,行){
+ return '<table><thead><tr>'+列.map(k=>'<th scope="col">'+k+'</th>').join('')+'</tr></thead><tbody>'+行.map(r=>'<tr>'+r.map((v,i)=>'<td data-title="'+列[i].replace('<br>','')+'">'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
+}
+function 计量表(记录){
+ return 表格(['阶段','请求','完整回执','输入词元','缓存读取','输出词元','推理词元','词元合计','经过时间'],记录.map(r=>
+  [r.阶段,...[r.请求,r.请求-r.缺失,r.输入,r.缓存,r.输出,r.推理,r.输入+r.输出].map(计数),秒数(r.耗时)]))
+}
+function 题次明细(t){
+ const 记录=单题计量(t.id)
+ return '<details class="task-usage"><summary>'+记录.map(r=>r.阶段+' '+秒数(r.耗时)+' · '+计数(r.输入+r.输出)+' 词元').join('　／　')+'</summary><div class="panel">'+计量表(记录)+'</div></details>'
+}
+function 报告分节(){
+ $('build').innerHTML=表格(['构建阶段','状态','进度','阶段结果','阶段耗时'],构建分段.map(v=>[v.阶段,v.状态,v.进度,v.说明,秒数(v.耗时)]))
+ const 分组=[...new Set(全部题.map(t=>t.问题类型)),'']
+ const 列名=指标.map(k=>k.length===5?k.slice(0,2)+'<br>'+k.slice(2):k)
+ $('types').innerHTML=表格(['题型','题数','有线索',...列名],分组.map(类型=>{
+  const 组=全部题.filter(t=>!类型||t.问题类型===类型)
+  const 均值=指标.map((_,i)=>{
+   const 有效=组.map(t=>t.数据[i].数).filter(Number.isFinite)
+   return 有效.length?百分比(有效.reduce((a,b)=>a+b,0)/有效.length):'—'
+  })
+  return ['<button type="button" data-kind="'+逃逸(类型)+'">'+逃逸(类型||'整体')+'</button>',组.length,组.filter(t=>t.标签.length).length,...均值]
+ }))
+ $('types').onclick=e=>{
+  const 按钮=e.target.closest('[data-kind]')
+  if(!按钮)return
+  $('type').value=按钮.dataset.kind
+  $('type').dispatchEvent(new Event('change'))
+  $('questions').scrollIntoView()
+ }
+ const 问答=全部题.map(t=>单题计量(t.id)[0]),判卷=全部题.map(t=>单题计量(t.id)[1])
+ const 建=累计('构建',构建分段),问=累计('问答',问答),判=累计('判卷',判卷)
+ $('usage').innerHTML=计量表([累计('应用累计',[建,问]),建,问,判])
+ $('segment-usage').innerHTML=计量表(构建分段)
+ $('unreceived').innerHTML=表格(['阶段','缺完整回执','请求超时','其他失败','详情'],[['提取',建.缺失,1,0,'第 9 批已重试'],['问答',问.缺失,0,0,'—'],['判卷',判.缺失,0,0,'—']])
+ $('latency').innerHTML=表格(['阶段','可算题数','平均耗时','中位数','第 95 百分位','最长耗时'],[问答,判卷].map(记录=>{
+  const 耗时=记录.map(r=>r.耗时).filter(Number.isFinite).sort((a,b)=>a-b),n=耗时.length
+  return [记录[0].阶段,n,秒数(耗时.reduce((a,b)=>a+b,0)/n),秒数((耗时[Math.floor((n-1)/2)]+耗时[Math.floor(n/2)])/2),秒数(耗时[Math.ceil(n*.95)-1]),秒数(耗时[n-1])]
+ }))
+}
+报告分节()
+// 题目状态常驻，具体问题标签按需展开。所有计数都按题去重。
+function 建立筛选(取标签,匹配,切换,含未完成){
+ const 范围=[['','全部'],['有问题线索','有问题线索'],...(含未完成?[['未完成作答','未完成作答']]:[]),['有不可算项','含不可算项'],['有不适用项','含不适用项']]
+ let 当前='',标签名=''
+ const 面板=$('tagPanel'),按钮=$('tagButton')
+ function 展开(开){
+  面板.hidden=!开;按钮.setAttribute('aria-expanded',String(开))
+  if(!开)return
+  const 位置=面板.getBoundingClientRect()
+  if(位置.top<按钮.getBoundingClientRect().bottom||位置.bottom>innerHeight){
+   $('questions').scrollIntoView({block:'start'})
+  }
+ }
+ function 收起(){展开(false);按钮.focus({preventScroll:true})}
+ 按钮.onclick=()=>展开(面板.hidden)
+ $('hideTags').onclick=收起
+ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!面板.hidden)收起()})
+ function 选项(容器,值,操作){
+  const el=document.createElement('button')
+  el.type='button';el.append(document.createTextNode(值),document.createElement('span'))
+  el.onclick=操作;容器.append(el);return el
+ }
+ function 更新(b,n,选中){b.firstElementChild.textContent=n;b.setAttribute('aria-pressed',String(选中))}
+ const 常用=范围.map(([k,v])=>选项($('ranges'),v,()=>{当前=k;标签名='';展开(false);切换()}))
+ function 清空(范围名=''){当前=范围名;标签名='';展开(false)}
+ function 过滤(所有){
+  常用.forEach((b,i)=>更新(b,所有.filter(t=>匹配(t,范围[i][0])).length,范围[i][0]===当前))
+  const 组=所有.filter(t=>匹配(t,当前)),次数=new Map()
+  for(const t of 组)for(const k of new Set(取标签(t)))次数.set(k,(次数.get(k)||0)+1)
+  const 区=$('tagList');区.replaceChildren()
+  function 添加(k,n){
+   const opt=选项(区,k||'全部标签',()=>{标签名=k;收起();切换()})
+   更新(opt,n,标签名===k)
+  }
+  添加('',组.length)
+  for(const [k,n] of 次数)添加(k,n)
+  if(标签名&&!次数.has(标签名))添加(标签名,0)
+  if(!次数.size&&!标签名){const empty=document.createElement('small');empty.textContent='当前范围没有问题标签';区.append(empty)}
+  $('tagName').textContent=标签名||'问题标签'
+  按钮.classList.toggle('picked',!!标签名)
+  按钮.setAttribute('aria-label',标签名?'问题标签，当前为'+标签名:'问题标签')
+  return 组.filter(t=>!标签名||取标签(t).includes(标签名))
+ }
+ return {清空,过滤}
+}
+function 计入说明(有效,总数){
+ if(!总数)return '当前范围没有题目'
+ return 有效===总数?'全部 '+总数+' 题参与评分':总数+' 题中有 '+有效+' 题参与评分'
+}
+function 公式行(名称,公式,不可算,不适用){
+ return '<tr><td>'+名称+'<span>'+公式+'</span></td><td>'+不可算+' 题</td><td>'+不适用+' 题</td></tr>'
+}
+// 先按状态、题号归并，再让原因和受影响指标完全相同的题共用一行。
+function 原因清单(行,前缀){
+ function 转述(v){
+  if(v==='缺查读日志'||v==='缺送达回执')return '缺少查读记录，无法确认模型读到了哪些内容'
+  if(v==='系统失败')return '系统执行失败，未取得回答'
+  if(v==='无可核实事实'||v==='无可核实的事实'||v==='回答无可核实事实')return '回答中没有需要核对的事实'
+  if(v==='仅核行为，无必要回答结论'||v==='无必要回答结论'||v==='仅核行为或知识依据，无必要回答结论')return '只需核对回答方式，无须给出具体结论'
+  return v
+ }
+ const root=$('reasons'),总题数=new Set(行.map(x=>x.题号)).size
+ root.replaceChildren()
+ $('excluded').hidden=!总题数
+ $('excludedCount').textContent=总题数+' 题'
+ $('allScored').hidden=!!总题数
+ if(!总题数){$('excluded').open=false;return}
+ const 加=(父,tag,text='',样式='')=>{
+  const el=document.createElement(tag)
+  el.textContent=text
+  if(样式)el.className=样式
+  父.append(el)
+  return el
+ }
+ const 分组=new Map([['不可算',new Map()],['不适用',new Map()]])
+ for(const {题号,状态,原因,名称} of 行){
+  const 题组=分组.get(状态),说明=转述(原因)
+  if(!题组.has(题号))题组.set(题号,new Map())
+  const 原因表=题组.get(题号)
+  if(!原因表.has(说明))原因表.set(说明,new Set())
+  原因表.get(说明).add(名称)
+ }
+ if([...分组.values()].reduce((n,m)=>n+m.size,0)>总题数)
+  加(root,'p','同一道题可能在不同指标下分属两组，上方题数已去重。','note')
+ for(const [状态,题组] of 分组){
+  if(!题组.size)continue
+  const 分区=加(root,'section','','reason-group'),标题=加(分区,'h3')
+  加(标题,'b',状态,状态==='不可算'?'no-score':'not-needed')
+  加(标题,'span',题组.size+' 题')
+  const 同类=new Map()
+  for(const [题号,原因表] of 题组){
+   const 明细=[...原因表].map(([原因,指标])=>[原因,[...指标]])
+   const 键=JSON.stringify(明细)
+   if(!同类.has(键))同类.set(键,{明细,题号集:[]})
+   同类.get(键).题号集.push(题号)
+  }
+  for(const {明细,题号集} of 同类.values()){
+   const 区=加(分区,'div','','reason-row'),正文=加(区,'div','','reason-text')
+   for(const [原因,指标] of 明细){
+    const 段=加(正文,'div',原因)
+    加(段,'small','涉及指标　'+指标.join('、'))
+   }
+   const 题号区=题号集.length>8?加(区,'details'):区
+   if(题号区!==区)加(题号区,'summary','查看 '+题号集.length+' 道题')
+   const 链接=加(题号区,'div','','reason-links')
+   for(const id of 题号集)加(链接,'a',id).href=前缀+encodeURIComponent(id)
+  }
+ }
+}
+
+function 概览(题组){
+ const 说明=[],未参与=[]
+ const 条目=指标.map((名称,i)=>{
+   const 有效=题组.map(t=>t.数据[i]).filter(t=>t.数!=null)
+   const 均值=有效.length?有效.reduce((s,v)=>s+v.数,0)/有效.length:null
+   const 未知=题组.filter(t=>t.数据[i].文案==='不可算'),不适用=题组.filter(t=>t.数据[i].文案==='不适用')
+   for(const t of [...未知,...不适用])未参与.push({题号:t.id,状态:t.数据[i].文案,原因:t.数据[i].原因,名称})
+   说明.push(公式行(名称,定义[i],未知.length,不适用.length))
+   const 数值=均值==null?'—':百分比(均值)
+   return '<div class="measure"><div class="meter-line"><span>'+名称+'</span>'+
+    (均值==null?'<span></span>':'<progress aria-label="'+名称+'" max="1" value="'+均值+'"></progress>')+
+    '<b>'+数值+'</b></div><small>'+计入说明(有效.length,题组.length)+'</small></div>'
+ })
+ $('definitions').innerHTML=说明.join('');原因清单(未参与,'#')
+ $('scope').textContent='共 '+题组.length+' 道样题 · '+题组.filter(t=>t.标签.length).length+' 题有问题线索'
+ document.querySelector('.score-summary').innerHTML='<div><h2>构建与检索</h2>'+条目.slice(0,4).join('')+'</div><div><h2>回答质量</h2>'+条目.slice(4).join('')+'</div>'
+}
+function 要点(t){
+ const 格=(状态,成功,失败)=>状态==null?'<td>未知</td>':状态?'<td class="ok">'+成功+'</td>':'<td class="bad">'+失败+'</td>'
+ const 行=t.必要知识点.map((k,i)=>{
+  const n=i+1
+  return '<tr><td>'+逃逸(k.陈述)+'<br><small>'+k.用途+' · '+k.依据.join('、')+'</small></td>'+
+   格(t.正确收录.includes(n),'正确',t.收录.includes(n)?'错误':'遗漏')+
+   格(t.送达?.includes(n),'支持','未支持')+
+   (k.用途==='必要结论'?格(t.答中.includes(n),'正确',t.答错?.includes(n)?'答错':'漏答'):'<td>只核依据</td>')+'</tr>'
+ }).join('')
+ const 行为=t.行为检查.map(k=>'<p class="note">行为检查 · '+逃逸(k.陈述)+'（'+k.依据.join('、')+'）</p>').join('')
+ const 证据=t.段落===null?'<p class="note">缺少送达回执，不推定模型读过哪些段落。</p>':t.段落.map(([内容,相关],i)=>'<div class="evidence"><small>段落 '+(i+1)+' · '+(相关?'相关':'无关')+'</small><p>'+逃逸(内容)+'</p></div>').join('')
+ return '<details class="point-detail"><summary>逐项查读与作答 · '+t.必要知识点.length+' 个知识点</summary>'+
+  '<div class="panel"><table><tr><th>标准知识点与原文行号</th><th>收录</th><th>送达正文</th><th>回答</th></tr>'+行+'</table></div>'+行为+
+  '<h3>模拟送达段落</h3>'+证据+'</details>'
+}
+const 复测模式=new URLSearchParams(location.search).get('view')==='retest'
+function 复测卡(t){
+ return '<article class="case" id="'+t.id+'"><div class="case-meta"><h2>'+t.id+'</h2><span>'+t.问题类型+'</span><strong class="tag '+(t.标签.length?'warning':'good')+'">'+(t.标签.length?'有问题线索':'无线索')+'</strong></div>'+
+  '<p class="question">'+逃逸(t.测试问题)+'</p><div class="case-actions"><button class="copy" aria-label="复制 '+t.id+' 原题">复制原题</button>'+
+  '<a target="_blank" rel="noopener" href="二期指标预览.html#'+t.id+'">回答与八项判定 ↗</a><span class="status" role="status"></span></div>'+
+  '<details class="ref"><summary>参考答案</summary><small>预期行为 · '+逃逸(t.预期行为)+'</small><div>'+逃逸(t.修订参考答案)+'</div></details>'+
+  '<p class="reason"><strong>模拟观察</strong>'+逃逸(t.观察)+'</p><details><summary>逐项判定依据</summary><div class="values">'+
+  t.数据.map((v,i)=>'<div><span>'+指标[i]+'</span><b>'+v.文案+'<small>'+(v.分式||v.原因)+'</small></b></div>').join('')+
+  '</div><a target="_blank" rel="noopener" href="../并购尽调-融合版.html?view=gold&amp;id='+t.id+'">查看标准知识点与原文 ↗</a></details></article>'
+}
+if(复测模式){
+ document.title='银行制度 · 二期复测清单'
+ document.body.classList.add('retest-view')
+ document.querySelector('h1').textContent='二期评测复测清单'
+ document.querySelector('.bar').innerHTML='<a href="二期指标预览.html">‹　评测报告</a><span> / </span>二期复测清单<span class="tag">模拟数据 · 非实测</span>'
+ document.querySelector('#questions h2').textContent='复测题目'
+ document.querySelector('.toc').innerHTML='<small>本页目录</small><a href="#top">复测清单</a><a href="#questions">筛选与定位</a><a href="二期指标预览.html">查看二期评测报告</a>'
+ const 正文=document.getElementById('reviewIntro')
+ 正文.hidden=false
+ 正文.innerHTML='<p>默认展示有问题线索的题目。只复制题干，新会话作答后再展开参考答案。</p><div class="quick">快速定位　'+全部题.filter(t=>t.标签.length).map(t=>'<a href="#'+t.id+'">'+t.id+' '+t.标签[0]+'</a>').join('　')+'</div>'
+ $('search').placeholder='搜索题号或题干'
+ $('search').setAttribute('aria-label','搜索题号或题干')
+}
+function 卡片(t,展开){
+ if(复测模式)return 复测卡(t)
+ const 值=t.数据.map((v,i)=>'<div><span>'+指标[i]+'</span><b>'+v.文案+'<small>'+ (v.分式||v.原因)+'</small></b></div>').join('')
+ const 线索=t.标签.length
+ return '<details id="'+t.id+'"'+(展开?' open':'')+'><summary><span class="num">'+t.id+'</span><strong>'+逃逸(t.测试问题)+'</strong><em>'+t.问题类型+'</em><em class="'+(线索?'bad':'ok')+'">'+(线索?线索+' 条线索':'无线索')+'</em></summary>'+
+  '<div class="body"><div class="summary-pair"><strong>模拟回答</strong><div>'+逃逸(t.回答)+'</div></div>'+
+  '<div class="summary-pair"><strong>行为符合</strong><details class="ref"><summary>参考答案 · '+t.预期行为+'</summary><div>'+逃逸(t.修订参考答案)+'</div></details></div>'+
+  '<div class="sum-note"><b>'+(t.标签.join(' · ')||'行为核对')+'</b>'+逃逸(t.观察)+'</div>'+
+  '<div class="values">'+值+'</div>'+要点(t)+题次明细(t)+
+  '<div class="case-actions"><button class="copy">复制原题</button><span class="status" role="status"></span>'+
+  '<a target="_blank" rel="noopener" href="?view=retest#'+t.id+'">同题复测清单 ↗</a><a target="_blank" rel="noopener" href="../并购尽调-融合版.html?view=gold&amp;id='+t.id+'">标准知识点与原文 ↗</a></div></div></details>'
+}
+const 条件=['search','type']
+for(const type of new Set(全部题.map(t=>t.问题类型)))$('type').add(new Option(type,type))
+const 筛选栏=建立筛选(t=>t.标签,(t,k)=>!k||(k==='有问题线索'?t.标签.length:t.数据.some(v=>'有'+v.文案+'项'===k)),()=>筛选(),false)
+const 题页=创建分页('preview',5)
+function 筛选(首题=false,翻页=false,目标=''){
+ if(!翻页)题页.复位()
+ const 词=$('search').value.toLowerCase().trim(),类型=$('type').value
+ const 已开=new Set([...document.querySelectorAll('#items>details[open]')].map(e=>e.id))
+ const 组=全部题.filter(t=>!类型||t.问题类型===类型)
+ if(首题){
+  概览(组)
+  $('hint').innerHTML=类型?'题型 · '+逃逸(类型)+'<button type="button" id="allTypes">查看全部题型</button>':''
+  if(类型)$('allTypes').onclick=()=>$('reset').click()
+ }
+ const 可见=筛选栏.过滤(组.filter(t=>[t.id,t.测试问题,复测模式?"":t.回答].join(' ').toLowerCase().includes(词)))
+ $('count').textContent=可见.length+' / '+组.length+' 题'
+ const 索引=可见.findIndex(t=>t.id===目标)
+ if(目标&&索引<0){
+  for(const id of 条件)$(id).value=''
+  筛选栏.清空();return 筛选(true,false,目标)
+ }
+ 题页.绘制(可见.length,()=>筛选(false,true),索引)
+ $('items').innerHTML=题页.切片(可见).map((t,i)=>卡片(t,目标?t.id===目标:首题?i===0:已开.has(t.id))).join('')||'<p class="empty">没有匹配的样题，请调整筛选或重置。</p>'
+ for(const 表 of $('items').querySelectorAll('table')){
+  for(const 行 of 表.rows)for(const 格 of 行.cells)格.dataset.name=表.rows[0].cells[格.cellIndex].textContent
+ }
+}
+$('type').addEventListener('change',()=>{ $('search').value='';筛选栏.清空();筛选(true) })
+$('search').addEventListener('input',()=>筛选())
+$('reset').onclick=()=>{for(const id of 条件)$(id).value='';筛选栏.清空();筛选(true)}
+$('items').addEventListener('click',async event=>{
+  const 按钮=event.target.closest('button.copy')
+  if(!按钮)return
+  const 题卡=按钮.closest('article,details'),题干=题卡.querySelector(复测模式?'.question':'summary strong'),提示=题卡.querySelector('.status')
+  try{await navigator.clipboard.writeText(题干.textContent);提示.textContent='已复制'}
+  catch{const 范围=document.createRange();范围.selectNodeContents(题干);const 选区=getSelection();选区.removeAllRanges();选区.addRange(范围);提示.textContent='原题已选中，可手动复制'}
+})
+function 定位(){
+  const id=location.hash.slice(1)
+  if(!全部题.some(t=>t.id===id))return
+  筛选(false,true,id)
+  for(const t of document.querySelectorAll('#items>details'))t.open=t.id===id
+  $(id).scrollIntoView()
+}
+$('reasons').addEventListener('click',e=>{if(e.target.hash===location.hash)定位()})
+if(复测模式){
+ 筛选栏.清空('有问题线索')
+ $('reviewIntro').addEventListener('click',e=>{if(e.target.hash===location.hash)定位()})
+}
+筛选(true);定位()
+window.addEventListener('hashchange',定位)
+</script>
+</body>
+</html>

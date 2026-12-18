@@ -13,7 +13,7 @@ const moduleUrl = script => `data:text/javascript;base64,${Buffer.from(script).t
 const clientUrl = moduleUrl(source('../src/api/client.ts'))
 const { api, ApiError } = await import(clientUrl)
 const { connectStream } = await import(moduleUrl(source('../src/api/stream.ts').replace("'./client'", JSON.stringify(clientUrl))))
-const samples = JSON.parse(readFileSync(new URL('../../docs/04-契约样例.json', import.meta.url), 'utf8'))
+const samples = JSON.parse(readFileSync(new URL('../../contracts/examples/接口契约样例.json', import.meta.url), 'utf8'))
 
 test('离线时等待网络恢复，只在恢复后读取快照和续接', async context => {
   const callbacks = new Map()
@@ -73,7 +73,7 @@ test('写入成功状态搭配截断或无效正文时，回执待核实且客�
     [() => api.build({ confirmed: true, sample_id: 's1' }, 'build'), 202, JSON.stringify({ run_id: queued.run_id })],
     [() => api.build({ confirmed: true, sample_id: 's1' }, 'build'), 204, null],
     [() => api.newChat(chat.run_id, 'create'), 201, JSON.stringify({ ...chat, run_id: 'other' })],
-    [() => api.ask(turn.chat_id, { question: '价格是多少？', confirmed: true }, 'ask'), 202, '{}'],
+    [() => api.ask(turn.chat_id, { question: '价格是多少？' }, 'ask'), 202, '{}'],
     [() => api.compare(turn.chat_id, turn.turn_no, 'compare'), 202, JSON.stringify(turn)],
   ]
   let response
@@ -98,11 +98,12 @@ test('共享受理回执可通过客户端校验，网关受理前错误仍保�
     Response.json(turn, { status: 202 }),
     Response.json(failed, { status: 502 }),
   ]
-  context.mock.method(globalThis, 'fetch', async () => replies.shift())
+  const fetch = context.mock.method(globalThis, 'fetch', async () => replies.shift())
   assert.deepEqual(await api.build({ confirmed: true, sample_id: 's1' }, 'build'), queued)
   assert.deepEqual(await api.newChat(chat.run_id, 'create'), chat)
-  assert.deepEqual(await api.ask(turn.chat_id, { question: turn.question, confirmed: true }, 'ask'), turn)
-  await assert.rejects(api.ask(turn.chat_id, { question: turn.question, confirmed: true }, 'ask-2'),
+  assert.deepEqual(await api.ask(turn.chat_id, { question: turn.question }, 'ask'), turn)
+  assert.deepEqual(JSON.parse(fetch.mock.calls[2].arguments[1].body), { question: turn.question })
+  await assert.rejects(api.ask(turn.chat_id, { question: turn.question }, 'ask-2'),
     error => error instanceof ApiError && !error.receiptUncertain && error.problem?.code === 'MODEL_UNAVAILABLE')
 })
 

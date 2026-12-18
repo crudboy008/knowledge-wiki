@@ -157,6 +157,12 @@ class InquiryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         task = parse_object(str(last.messages[1]["content"]))
         self.assertEqual(task["本轮用户问题"], question)
         self.assertEqual(task["历史用户提问"], [unrelated, previous])
+        self.assertIn("只读交易知识库", str(task["只读挂载说明"]))
+        self.assertIn("escalations.md（重点风险）", str(task["只读挂载说明"]))
+        wiki_prompt = str(script.requests[0].messages[0]["content"])
+        for phrase in ("前 60 行", "在该文件中搜索", "CONFLICT（冲突）", "知识库中没有该信息", "几句话加上引用"):
+            self.assertIn(phrase, wiki_prompt)
+        self.assertNotIn("引用表格时", wiki_prompt)
         self.assertIn('"resolved_question"', tool_content(list(script.requests[0].tools)))
         self.assertNotIn('"resolved_question"', tool_content(list(last.tools)))
         self.assertEqual([m.get("tool_call_id") for m in last.messages if m["role"] == "tool"], ["t1", "t2"])
@@ -186,7 +192,15 @@ class InquiryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         evidence = raw_result.citations[0]["original"]
         assert evidence is not None
         self.assertEqual(evidence["excerpt"], "ENGLISH SOURCE ONLY")
-        self.assertEqual(parse_object(str(raw.requests[0].messages[1]["content"])), {"完整问题": resolved})
+        raw_task = parse_object(str(raw.requests[0].messages[1]["content"]))
+        self.assertEqual(set(raw_task), {"完整问题", "只读挂载说明"})
+        self.assertEqual(raw_task["完整问题"], resolved)
+        self.assertIn("长文档分段读取", str(raw_task["只读挂载说明"]))
+        raw_prompt = str(raw.requests[0].messages[0]["content"])
+        for phrase in ("继续往下读之前", "资料室中没有该信息", "几句话加上引用"):
+            self.assertIn(phrase, raw_prompt)
+        for phrase in ("CONFLICT", "历史用户提问", "指定文件"):
+            self.assertNotIn(phrase, raw_prompt)
         raw_messages = tool_content(list(raw.requests[-1].messages))
         self.assertNotIn("本版目录入口", raw_messages)
         self.assertNotIn("是合成主体", raw_messages)

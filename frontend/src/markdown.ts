@@ -6,26 +6,72 @@ type Reference = {
   /** 可交互编号或节点名称的匹配规则，由当前版本或回答提供。 */
   pattern: RegExp
   /** 只有已登记编号才创建入口，其他文本按原样保留。 */
-  resolve: (marker: string) => { label: string, title: string, open: () => void } | null
+  resolve: (marker: string) => { label: string, title: string, pageLink?: boolean, open: () => void } | null
 }
 
-export function markdown(value: string, reference?: Reference, stripFrontmatter = false) {
+// 中文句读分隔普通网址与正文。查询参数和片段里的句读及方括号仍属于网址。
+const currentUrl = /\\?\b(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|www\.)(?=[^\s<>。！？；，、])[^\s<>。！？；，、?#]*(?:[?#][^\s<>]*)?/
+const legacyUrl = /\\?\b(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|www\.)[^\s<>]+/
+const literalPart = /\\(?:\[{2,}[^\[\]\n]*\]{2,}|\[{2,}|.)|[\\`<>&\[\]]/
+
+function protectKnowledgeLine(text: string, reference: Reference, mark: (text: string, interactive: boolean) => string, plainUrl: RegExp) {
+  const registered = new Set<string>()
+  const prose = text.replace(reference.pattern, marker => {
+    if (!reference.resolve(marker)) return marker
+    registered.add(marker)
+    return ''
+  })
+  if (!/[<>\\`\[\]]/.test(prose) && !plainUrl.test(text)) return
+
+  // 优先保留完整网址和反斜杠转义序列，只从未经解码的正文登记可点击标记。
+  const parts = new RegExp(`${plainUrl.source}|${reference.pattern.source}|${literalPart.source}`, 'g')
+  return text.replace(parts, (part: string, index: number) => {
+    if (!part.startsWith('[') && plainUrl.test(part)) {
+      // 将网址整体作为文字。末尾的强调定界符交给原有排版识别。
+      const end = part.search(/[*_~]*$/)
+      return mark(part.slice(0, end), false) + part.slice(end)
+    }
+    const before = text[index - 1]
+    const after = text[index + part.length]
+    const interactive = registered.has(part) && before !== '!' && after !== '('
+      && (part.startsWith('[[') || (before !== '[' && after !== ']'))
+    return mark(part, interactive)
+  })
+}
+
+export function markdown(value: string, reference?: Reference, knowledgePage = false) {
   const block = node('div', 'markdown')
-  const text = stripFrontmatter ? value.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '') : value
-  const sourceMarkers: string[] = []
+  // 旧档案同页的其他行可能登记了相同编号，旧网址内的编号仍须保持字面文字。
+  const plainUrl = /^\uFEFF?---[ \t]*\r?\nurl_markers: legacy\r?\n/.test(value) ? legacyUrl : currentUrl
+  const text = knowledgePage ? value.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '') : value
+  const sourceMarkers: { text: string, interactive: boolean }[] = []
   // 每次渲染独立生成前缀，正文无法通过实体编码合成待还原的标记。
   const markerPrefix = reference ? Array.from(crypto.getRandomValues(new Uint32Array(4)),
     word => word.toString(16).padStart(8, '0')).join('') : ''
+  const mark = (text: string, interactive: boolean) => {
+    const index = sourceMarkers.push({ text, interactive }) - 1
+    return `\uE000${markerPrefix}${index}\uE001`
+  }
   const html = marked.parse(text, {
     async: false,
     gfm: true,
     walkTokens: reference ? token => {
+      if (knowledgePage && (token.type === 'heading' || token.type === 'list_item')) {
+        // 构建工具将章节保存为标题，事实与导航正文保存为单行列表项。
+        const line = token.type === 'heading' ? token.text : /^- (.+)\n*$/.exec(token.raw)?.[1]
+        const protectedText = line && protectKnowledgeLine(line, reference, mark, plainUrl)
+        if (protectedText) {
+          const tokens = marked.Lexer.lexInline(protectedText, { gfm: true })
+          if (token.type === 'heading') token.tokens = tokens
+          else if (token.type === 'list_item') {
+            token.task = false
+            token.tokens = [{ type: token.loose ? 'paragraph' : 'text', raw: token.raw, text: protectedText, tokens }]
+          }
+        }
+      }
       // 仅登记原始 Markdown 文本中的字面标记，实体解码与转义产生的文本无权生成入口。
       if (token.type !== 'text' || token.tokens || token.text !== token.raw) return
-      token.text = token.raw.replace(reference.pattern, marker => {
-        const index = sourceMarkers.push(marker) - 1
-        return `\uE000${markerPrefix}${index}\uE001`
-      })
+      token.text = token.raw.replace(reference.pattern, marker => mark(marker, true))
     } : null,
   })
   // 内容区允许常见排版。只通过资料详情打开后端登记的外部链接。
@@ -53,14 +99,25 @@ export function markdown(value: string, reference?: Reference, stripFrontmatter 
     for (const match of entry.data.matchAll(markedReference)) {
       const marker = sourceMarkers[Number(match[1])]
       if (marker === undefined) continue
-      const target = inCode ? null : reference.resolve(marker)
+      const target = marker.interactive && !inCode ? reference.resolve(marker.text) : null
       parts.append(entry.data.slice(offset, match.index))
       if (target) {
-        const control = button(target.label, target.open, 'inline-reference')
+        const control = target.pageLink
+          ? node('span', 'inline-reference page-reference', target.label)
+          : button(target.label, target.open, 'inline-reference')
+        if (target.pageLink) {
+          // 正文链接需要跨行排版，保持鼠标、键盘和读屏入口一致。
+          control.tabIndex = 0
+          control.setAttribute('role', 'link')
+          control.addEventListener('click', target.open)
+          control.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && !event.repeat) target.open()
+          })
+        }
         control.title = target.title
         control.setAttribute('aria-label', target.title)
         parts.append(control)
-      } else parts.append(marker)
+      } else parts.append(marker.text)
       offset = match.index + match[0].length
     }
     if (offset) {

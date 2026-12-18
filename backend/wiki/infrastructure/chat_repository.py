@@ -4,12 +4,13 @@ import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
-from ..application.inquiry_port import HistoryTurn, InquiryResult, Judgment, Mode
+from ..application.inquiry_port import HistoryTurn, InquiryResult, Judgment, Mode, RetrievalEvent
 from ..application.reader import Evidence
 from ..domain.materials import BuildError, SourceInput, doc_summary
 from .knowledge_store import KnowledgeStore, now, unavailable
+from .library_repository import require_active_run
 from .material_files import SourceManifest
 from .version_reader import _locator
 
@@ -31,6 +32,13 @@ class Chat(TypedDict):
     updated_at: str  # 最后更新时间，协调世界时。
 
 
+class PreviousRetrieval(TypedDict):
+    stream_id: str  # 上次原文对照执行流编号。
+    status: Literal["failed", "stopped"]  # 允许重试的上次终态。
+    elapsed_ms: NotRequired[int | None]  # 该流的后端执行毫秒数，缺失表示没有记录。
+    retrieval_events: list[RetrievalEvent]  # 独立展示，不能合入新流。
+
+
 class Answer(TypedDict):
     mode: Mode  # 知识侧或原文侧。
     status: Status  # 本侧执行状态。
@@ -41,6 +49,8 @@ class Answer(TypedDict):
     tokens: int | None  # 网关报告的实际词元数，未知为空。
     error: Problem | None  # 失败时的脱敏错误。
     trace: list[str]  # 经过脱敏的检索步骤。
+    previous_retrievals: NotRequired[list[PreviousRetrieval]]  # 本轮原文重试前的历史记录。
+    retrieval_events: NotRequired[list[RetrievalEvent]]  # 本流的脱敏检索明细，未采集时缺省。
     stream_id: str  # 独立执行流编号。
 
 
@@ -89,12 +99,14 @@ class ChatTransaction:
         return self._versions[run_id]
 
     def chats(self, run_id: str) -> list[Chat]:
+        require_active_run(self._db, run_id)
         self.version(run_id)
         return [_chat(row) for row in self._db.execute(
             "SELECT * FROM temp.chats WHERE run_id=? ORDER BY updated_at DESC, chat_id DESC", (run_id,),
         )]
 
     def create(self, chat_id: str, run_id: str) -> Chat:
+        require_active_run(self._db, run_id)
         self.version(run_id)
         self._db.execute("INSERT INTO temp.chats VALUES (?, ?, NULL, ?)", (chat_id, run_id, now()))
         return self.chat(chat_id, verify=False)
@@ -104,8 +116,12 @@ class ChatTransaction:
         if row is None:
             raise BuildError(404, "CHAT_NOT_FOUND", "会话已失效，请新建会话。")
         if verify:
+            require_active_run(self._db, row["run_id"])
             self.version(row["run_id"])
         return _chat(row)
+
+    def require_access(self, chat_id: str) -> None:
+        require_active_run(self._db, self.chat(chat_id, verify=False)["run_id"])
 
     def rename(self, chat_id: str, title: str) -> Chat:
         self.chat(chat_id)
@@ -114,7 +130,7 @@ class ChatTransaction:
         return self.chat(chat_id, verify=False)
 
     def delete(self, chat_id: str) -> None:
-        self.chat(chat_id, verify=False)
+        self.require_access(chat_id)
         self.require_idle(chat_id)
         self._db.execute("DELETE FROM temp.chats WHERE chat_id=?", (chat_id,))
 
@@ -152,14 +168,27 @@ class ChatTransaction:
         return turn_no
 
     def queue(self, chat_id: str, turn_no: int, mode: Mode, stream_id: str) -> None:
+        previous: list[PreviousRetrieval] = []
         if mode == "raw":
+            # 仅带走本轮已结束流的脱敏查读过程，不复制模型输入、失败正文或引文。
+            prior = self._db.execute(
+                "SELECT stream_id,status,elapsed_ms,retrieval_events_json,previous_retrievals_json FROM temp.answers "
+                "WHERE chat_id=? AND turn_no=? AND mode='raw' AND status IN ('failed','stopped')",
+                (chat_id, turn_no),
+            ).fetchone()
+            if prior is not None:
+                previous = json.loads(prior["previous_retrievals_json"])
+                previous.append({"stream_id": prior["stream_id"], "status": prior["status"],
+                                 "elapsed_ms": prior["elapsed_ms"],
+                                 "retrieval_events": json.loads(prior["retrieval_events_json"] or "[]")})
             self._db.execute(
                 "DELETE FROM temp.answers WHERE chat_id=? AND turn_no=? AND mode='raw' "
                 "AND status IN ('failed','stopped')", (chat_id, turn_no),
             )
         self._db.execute(
-            "INSERT INTO temp.answers(chat_id,turn_no,mode,status,stream_id) VALUES (?,?,?,'queued',?)",
-            (chat_id, turn_no, mode, stream_id),
+            "INSERT INTO temp.answers(chat_id,turn_no,mode,status,stream_id,previous_retrievals_json) "
+            "VALUES (?,?,?,'queued',?,?)",
+            (chat_id, turn_no, mode, stream_id, json.dumps(previous, ensure_ascii=False)),
         )
         self._touch(chat_id)
 
@@ -183,11 +212,14 @@ class ChatTransaction:
     def terminate(
         self, chat_id: str, stream_id: str, status: Literal["stopped", "failed"],
         elapsed_ms: int | None, error: Problem | None = None, *, resolved: str | None = None,
+        retrieval_events: list[RetrievalEvent] | None = None, tokens: int | None = None,
     ) -> bool:
         cursor = self._db.execute(
-            "UPDATE temp.answers SET status=?,elapsed_ms=?,error_json=? "
+            "UPDATE temp.answers SET status=?,elapsed_ms=?,error_json=?,retrieval_events_json=?,tokens=? "
             "WHERE stream_id=? AND status IN ('queued','running')",
-            (status, elapsed_ms, json.dumps(error, ensure_ascii=False) if error else None, stream_id),
+            (status, elapsed_ms, json.dumps(error, ensure_ascii=False) if error else None,
+             json.dumps(retrieval_events, ensure_ascii=False) if retrieval_events is not None else None,
+             tokens, stream_id),
         )
         if cursor.rowcount == 1:
             if resolved:
@@ -228,13 +260,14 @@ class ChatTransaction:
 
     def complete(
         self, chat_id: str, turn_no: int, mode: Mode, stream_id: str, run_id: str, result: InquiryResult,
-        citations: list[Evidence], elapsed_ms: int,
+        citations: list[Evidence], elapsed_ms: int, *, retrieval_events: list[RetrievalEvent] | None = None,
     ) -> bool:
         cursor = self._db.execute(
             "UPDATE temp.answers SET status='done',answer=?,evidence=?,elapsed_ms=?,tokens=?,trace_json=?,"
-            "trace_complete=? WHERE stream_id=? AND status='running'",
+            "trace_complete=?,retrieval_events_json=? WHERE stream_id=? AND status='running'",
             (result.answer, result.evidence, elapsed_ms, result.tokens, json.dumps(result.trace, ensure_ascii=False),
-             int(result.retrieval_complete), stream_id),
+             int(result.retrieval_complete),
+             json.dumps(retrieval_events, ensure_ascii=False) if retrieval_events is not None else None, stream_id),
         )
         if cursor.rowcount != 1:
             return False
@@ -280,11 +313,16 @@ class ChatTransaction:
             "SELECT cid FROM temp.answer_citations WHERE chat_id=? AND turn_no=? AND mode=? ORDER BY position",
             (row["chat_id"], row["turn_no"], row["mode"]),
         )]
-        return {"mode": row["mode"], "status": row["status"], "answer": row["answer"],
+        answer: Answer = {"mode": row["mode"], "status": row["status"], "answer": row["answer"],
                 "evidence": row["evidence"], "citations": self.evidence(run_id, cids),
                 "elapsed_ms": row["elapsed_ms"], "tokens": row["tokens"],
                 "trace": json.loads(row["trace_json"]), "stream_id": row["stream_id"],
                 "error": json.loads(row["error_json"]) if row["error_json"] else None}
+        if row["previous_retrievals_json"] != "[]":
+            answer["previous_retrievals"] = json.loads(row["previous_retrievals_json"])
+        if row["retrieval_events_json"] is not None:
+            answer["retrieval_events"] = json.loads(row["retrieval_events_json"])
+        return answer
 
     def sources(self, chat_id: str) -> Sources:
         chat = self.chat(chat_id)

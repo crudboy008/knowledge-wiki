@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<title>银行制度 · 逐题回答与判卷 · 知识库</title>
+<link rel="stylesheet" href="报告样式.css">
+<link rel="stylesheet" href="列表分页.css">
+<script src="列表分页.js"></script>
+</head>
+<body class="archive" id="top">
+<aside>
+<a class="brand" href="/#evaluation"><span aria-hidden="true"></span>知识库</a>
+<nav aria-label="评测报告"><small>银行制度 · 二期</small><a href="/#evaluation"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3z M7 15v-3m5 3V8m5 7v-5"/></svg>评测报告目录</a><small>银行制度 · 首轮</small><a href="逐题回答与判卷.html" aria-current="page"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h10l4 4v14H5z M14 3v5h5 M9 12h6m-6 4h4"/></svg>逐题回答与判卷</a><a href="复测清单.html"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6l2 2 4-4m2 3h10M3 16l2 2 4-4m2 3h10"/></svg>复测清单</a></nav>
+<nav class="toc" aria-label="本页目录"><small>本页目录</small><a href="#top">首轮概览</a><a href="#criteria">评分说明</a><a href="#process">构建过程</a><a href="#performance">题型表现</a><a href="#cost">用量与耗时</a><a href="#questions">逐题核对</a></nav>
+<a class="return" href="/#evaluation">←　返回评测中心</a>
+</aside>
+<div class="bar"><a href="/#evaluation">← 返回评测中心</a><span> / </span>逐题回答与判卷<span class="tag">首轮归档 · 只读</span></div>
+<main>
+<header><div class="wrap"><h1>银行制度问答评测</h1><p id="intro"></p></div></header>
+<section id="metrics" class="metrics"></section>
+<p class="note" id="criteria"></p>
+<section class="quick" aria-label="复核入口">
+<p id="high-mark"></p><p><a href="#performance">题型表现</a>　<a href="#cost">用量与耗时</a>　<a href="#questions">逐题查阅</a></p>
+<div id="review-links"></div></section>
+<h2 id="process">构建过程</h2><p class="note" id="recovery"></p><div id="build" class="panel"></div>
+<div id="build-notes"></div>
+<h2 id="performance">题型表现</h2><div id="types" class="panel"></div>
+<p class="note" id="checks"></p>
+<h2 id="cost">模型调用与已报告用量</h2><div id="usage" class="panel"></div>
+<h3>分段用量</h3><div id="segment-usage" class="panel"></div>
+<h3>提交未收到完整用量回执</h3><div id="unreceived" class="panel"></div>
+<p class="note" id="meter"></p>
+<h2 id="questions">逐题核对</h2>
+<div class="filters">
+<input id="search" placeholder="搜索题号、问题或实际回答" aria-label="搜索题号、问题或实际回答">
+<select id="type" aria-label="按题型筛选"><option value="">所有题型</option></select>
+<select id="result" aria-label="按结果筛选"><option value="">所有结果</option><option>合格</option><option>未合格</option><option>否决</option><option>系统失败</option><option>待处理</option><option>合格但证据为零</option><option>合格且证据满分</option></select>
+<button id="reset">重置</button><span id="count" class="muted" aria-live="polite"></span>
+</div><div class="pager-wrap" data-pager="archive"></div><div id="items"></div><div data-pager="archive"></div>
+<footer id="foot"></footer>
+</main>
+<script src="逐题回答与判卷.js"></script></body></html>

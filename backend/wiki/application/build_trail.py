@@ -20,7 +20,9 @@ class BuildTrail:
         self._sink = sink  # 单个构建专用的持久化出口。
         self._self_reports: dict[tuple[str, str | None, int], dict[str, object]] = {}  # 分次保留已通过的正式提交字段。
         self._reported_fragments: set[str] = set()  # 只汇入调度图确认成功的提取尝试。
+        self._reported_files: set[str] = set()  # 成功提交中由提取者逐一报出的实际文件名。
         self._reported_pages: int | None = None  # 整理回执中的有效页面总数，与索引可达条目口径不同。
+        self._index_entries: int | None = None  # 整理者自报且与程序生成的有效索引入口一致。
         self._local: set[str] = set()  # 图已开始本地复核的批次。
         self._reused: list[str] = []  # 原任务已完成、本次仅做本地核对的提取批次。
         self._confirmed_catalog = False  # 整理者确认完整清单时，编号由程序汇总，不能标作逐项自报。
@@ -39,36 +41,54 @@ class BuildTrail:
             elif kind == "工具回执" and data.get("tool") == "finish":
                 response = data.get("result")
                 if isinstance(response, dict) and response.get("ok") is True and isinstance(response.get("data"), dict):
-                    self._self_reports[key] = response["data"]
-                    if agent == "organizer":
-                        arguments = data.get("arguments")
-                        if isinstance(arguments, str):
-                            try:
-                                arguments = json.loads(arguments)
-                            except (ValueError, RecursionError):
-                                arguments = None
-                        self._confirmed_catalog = arguments == {"result": {"confirm_catalog": True}}
+                    report = response["data"].copy()
+                    arguments = data.get("arguments")
+                    if isinstance(arguments, str):
+                        try:
+                            arguments = json.loads(arguments)
+                        except (ValueError, RecursionError):
+                            arguments = None
+                    declared = arguments.get("result") if isinstance(arguments, dict) else None
+                    if isinstance(declared, dict):
+                        if agent == "extractor":
+                            report["documents_filed"] = declared.get("documents_filed")
+                        elif agent == "organizer":
+                            report["index_entries"] = declared.get("index_entries")
+                            self._confirmed_catalog = declared == {"confirm_catalog": True}
+                    self._self_reports[key] = report
             elif kind == "尝试完成" and key in self._self_reports:
                 report = self._self_reports.pop(key)
                 fragments, pages = report.get("fragments"), report.get("pages")
                 if agent == "extractor" and isinstance(fragments, list):
-                    self._reported_fragments.update(fragments)
+                    documents = report.get("documents_filed")
                     if batch and batch in self._local:
                         self._reused.append(batch)
+                    elif isinstance(documents, list) and all(isinstance(name, str) for name in documents):
+                        self._reported_files.update(documents)
+                    else:
+                        self._reported_fragments.update(fragments)
                 if agent == "organizer" and isinstance(pages, list):
                     self._reported_pages = len(pages)
+                    index = report.get("index_entries")
+                    if type(index) is int:
+                        self._index_entries = index
         if kind in _STATES or kind in ("阶段汇合", "未启动", "派发被阻止", "规划通过"):
             self._rows.append((kind, deepcopy(data)))
 
     def summaries(self) -> tuple[str, ...]:
         entries = []
+        if self._reported_files:
+            entries.append(f"成功提取批次自报归档 {len(self._reported_files)} 个不同文件，分段按实际文件名计。")
         if self._reported_fragments:
             entries.append(f"成功提取批次自报归档 {len(self._reported_fragments)} 个不同正文片段。")
         if self._reused:
             entries.append("已在本地核对并复用提取，无重复提取请求的批次为 " + "、".join(self._reused) + "。")
         if self._reported_pages is not None:
-            origin = "整理者确认清单，程序汇总" if self._confirmed_catalog else "整理者自报"
-            entries.append(f"{origin} {self._reported_pages} 个有效页面，索引实际入口另计。")
+            if self._index_entries is not None:
+                entries.append(f"整理者提交 {self._index_entries} 个有效索引入口，程序在提交时汇总 {self._reported_pages} 个候选页面。")
+            else:
+                origin = "整理者确认清单，程序汇总" if self._confirmed_catalog else "整理者自报"
+                entries.append(f"{origin} {self._reported_pages} 个有效页面，索引实际入口另计。")
         return tuple(entries)
 
     def matches(self, run: PreparedRun, events: list[Progress], analyzed: tuple[str, ...]) -> bool:

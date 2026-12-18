@@ -12,7 +12,10 @@ from scripts import check_gateway as probe
 @patch("builtins.print", new=lambda *args, **kwargs: None)
 class GatewayChecks(unittest.TestCase):
     def test_official_route_rejects_missing_key_before_network(self) -> None:
+        config = probe.settings().model_copy(update={"model": probe.OFFICIAL_MODEL})
         with (patch("sys.argv", ["probe", "--live", "all"]),
+              patch.object(probe, "MODEL", probe.OFFICIAL_MODEL),
+              patch.object(probe, "settings", return_value=config),
               patch.object(probe, "project_key", return_value=None),
               patch("scripts.check_gateway.subprocess.run") as magpie,
               patch.object(httpx, "Client") as client):
@@ -30,14 +33,19 @@ class GatewayChecks(unittest.TestCase):
 
     def test_high_effort_and_tool_identity_on_both_requests(self) -> None:
         calls = 0
+        config = probe.settings()
 
         def reply(request: httpx.Request) -> httpx.Response:
             nonlocal calls
             calls += 1
             data = json.loads(request.content)
-            self.assertEqual(data["model"], "deepseek-flash")
-            self.assertEqual(data["thinking"], {"type": "enabled"})
-            self.assertEqual(str(request.url), "https://api.deepseek.com/chat/completions")
+            self.assertEqual(data["model"], config.model)
+            if config.model == probe.OFFICIAL_MODEL:
+                self.assertEqual(data["thinking"], {"type": "enabled"})
+                self.assertEqual(str(request.url), "https://api.deepseek.com/chat/completions")
+            else:
+                self.assertNotIn("thinking", data)
+                self.assertEqual(str(request.url), "http://127.0.0.1:3425/v1/chat/completions")
             self.assertEqual(data["reasoning_effort"], "high")
             if calls == 1:
                 result = {"role": "assistant", "reasoning_content": "合成推理", "tool_calls": [{
@@ -52,5 +60,5 @@ class GatewayChecks(unittest.TestCase):
             return httpx.Response(200, json={"model": probe.MODEL, "choices": [{"message": result}]})
 
         with httpx.Client(base_url=probe.GATEWAY, transport=httpx.MockTransport(reply)) as client:
-            probe.tool_probe(client, probe.settings())
+            probe.tool_probe(client, config)
         self.assertEqual(calls, 2)

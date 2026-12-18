@@ -30,6 +30,7 @@ OUTPUT = Path(os.getenv("WIKI_UI_OUTPUT") or Path(__file__).resolve().parents[1]
 DIST = Path(os.getenv("WIKI_UI_DIST") or Path(__file__).resolve().parents[1] / "frontend" / "dist")
 VERSION = "合成问答验收版"
 QUESTION = "合成交易每股多少钱？"
+FOLLOW_UP = "这个价格的单位是什么？"
 SOURCE_ZH = "材料事实标记：合成交易每股八十元。"
 SOURCE_EN = "SYNTHETIC SOURCE ONLY: eighty yuan per share."
 WIKI_START, RAW_START = "合成问答：每股", "原文复核：每股"
@@ -95,6 +96,8 @@ class _BrowserScript(_Script):
             (ModelReply(calls=(_call(1, "search", scope="raw", query="合成交易", cursor=None),)),),
             (ModelReply(calls=(_call(2, "read_lines", scope="raw", target="d0001", start=1, end=1),)),),
             _frames(RAW_START, ending),
+            (ModelReply(calls=(_call(1, "read_lines", scope="wiki", target="example", start=2, end=2),)),),
+            _frames(f"单位是元 [{citation}]。"),
         )
 
     async def receive(self, request: ModelRequest) -> AsyncIterator[ModelReply | TextDelta]:
@@ -142,14 +145,22 @@ def check_browser(browser: Browser, base: str, script: _BrowserScript, run_id: s
         turns = f"/api/v1/chats/{chat_id}/turns"
         turn = f"{turns}/1"
         events = f"{turn}/events"
-        page.get_by_label("输入问题").fill(QUESTION)
+        question = page.get_by_label("输入问题")
         send = page.get_by_role("button", name="发送问题")
+        expect(page.locator(".compose input[type=checkbox]")).to_have_count(0)
+        question.fill("   ")
         expect(send).to_be_disabled()
-        page.get_by_label("我确认问题可外发").check()
-        send.click()
+        question.fill(QUESTION)
+        expect(send).to_be_enabled()
+        page.screenshot(path=OUTPUT / "P7-chat-mock-直接提问.png")
+        with page.expect_request(lambda req: req.method == "POST" and urlsplit(req.url).path == turns) as sent:
+            send.evaluate("(button) => { button.click(); button.click() }")
+        assert sent.value.post_data_json == {"question": QUESTION}
         primary = page.locator(".answer")
         assert script.wiki_frame.wait(10)
         expect(primary.locator(".preview")).to_have_text(WIKI_START)
+        question.fill(FOLLOW_UP)
+        expect(send).to_be_disabled()
         expect(primary.locator(".tag")).to_have_text("生成中的文字 · 待核验")
         primary_logo = primary.locator(".answer-label img")
         expect(primary_logo).to_be_visible()
@@ -224,10 +235,26 @@ def check_browser(browser: Browser, base: str, script: _BrowserScript, run_id: s
         assert calls["GET", events] == 3, calls
         assert [request.role for request in script.requests] == ["analyst"] * 3 + ["baseline"] * 3
         assert WIKI_START not in json.dumps([r.messages for r in script.requests[3:]], ensure_ascii=False)
+
+        click(page, "收起")
+        page.set_viewport_size({"width": 390, "height": 844})
+        question.fill(FOLLOW_UP)
+        expect(page.locator(".compose input[type=checkbox]")).to_have_count(0)
+        expect(send).to_be_enabled()
+        expect(send).to_be_in_viewport()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.screenshot(path=OUTPUT / "P7-chat-mock-窄屏追问.png")
+        with page.expect_request(lambda req: req.method == "POST" and urlsplit(req.url).path == turns) as follow:
+            send.click()
+        assert follow.value.post_data_json == {"question": FOLLOW_UP}
+        expect(primary.last.locator(".reply")).to_contain_text("单位是元")
+        expect(question).to_have_value("")
+        assert calls["POST", turns] == 2 and calls["GET", f"{turns}/2/events"] == 1
+        assert [request.role for request in script.requests[6:]] == ["analyst"] * 2
         assert not outside and not errors, (outside, errors)
-        print(f"合成版本 {run_id}，会话 {chat_id}，第 1 轮，引用 {citation}")
+        print(f"合成版本 {run_id}，会话 {chat_id}，首问和追问，引用 {citation}")
         print("临时文字、刷新的只读重接、桌面及窄屏标题标志、双语行段、双侧结果、会话资料分类与原轮高亮通过。")
-        print("浏览器实测：1 次新建、1 次提问、1 次对照、3 次流订阅，内存桩 6 次（两侧各 3 次）。")
+        print("桌面首问和窄屏追问均只提交问题。1 次新建、2 次提问、1 次对照、4 次流订阅，内存桩 8 次。")
         print("生成中和完成后各刷新 1 次，引用阅读及再次打开对照结果均未新增模型桩请求。")
     finally:
         script.wiki_visible.set()

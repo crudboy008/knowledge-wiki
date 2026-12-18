@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLES = json.loads((ROOT / "docs/04-契约样例.json").read_bytes())
+SAMPLES = json.loads((ROOT / "contracts/examples/接口契约样例.json").read_bytes())
 
 
 def sample(key: str) -> dict[str, Any]:
@@ -109,6 +109,10 @@ class DemoFixture:
             return [{"sample_id": "demo", "name": "合成测试样例", "documents": [self.document]}]
         if key == "GET runs":
             return [self.run()] if self.published or self.started else []
+        if key in {"GET runs/r1/trace", "GET runs/r2/trace"}:
+            # 本组只合成进度事件，验证缺少可追溯档案时仍可查看进度和用量。
+            return {"available": False, "reason": "本次构建未保留追溯档案。",
+                    "page": 1, "size": int(request.query_params.get("size", 5)), "total": 0, "items": []}
         if key == "POST runs":
             form = await request.form()
             if form.get("confirmed") != "true" or form.get("sample_id") != "demo":

@@ -3,17 +3,21 @@
 import asyncio
 import json
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
-from backend.tests.test_knowledge import Command, KnowledgeFixtureModel, Script
+from backend.tests.test_knowledge import Command, KnowledgeFixtureModel, LegacyKnowledgeWorker, Script
 from backend.wiki.application.build_ports import Progress, StageTask
 from backend.wiki.application.build_records import recording
 from backend.wiki.domain.materials import PreparedRun, SourceInput, digest
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
-from backend.wiki.infrastructure.material_files import SourceManifest, write_preparation, write_snapshots
-from backend.wiki.runtime.knowledge import KnowledgeWorker
+from backend.wiki.infrastructure.material_files import SourceManifest, read_source, write_preparation, write_snapshots
+from backend.wiki.runtime import restore_resolved
+from backend.wiki.runtime.extraction_reuse import _rows
 from backend.wiki.runtime.loop import ToolLoop
 from backend.wiki.runtime.protocol import RuntimeFailure
 
@@ -21,6 +25,8 @@ from backend.wiki.runtime.protocol import RuntimeFailure
 _SOURCE = (Path(__file__).resolve().parents[2] / "artifacts/evaluations/银行制度14份81题/首轮/data/runs"
            / "r-585ac75f8a20431581d838f87af550dd")
 _ORGANIZER_SOURCE = _SOURCE.parents[2] / "核查接续/data/runs" / _SOURCE.name
+_CHANNEL_STOP_SOURCE = (_SOURCE.parents[4] / "银行制度50份305题/新版构建-第3次/data/runs"
+                        / "r-7fbf49f4428e4f3e95a1a2178915bf50")
 
 
 class _ReadOnlyContinuation(KnowledgeFixtureModel):
@@ -78,7 +84,7 @@ class ResolvedRestoreTests(unittest.IsolatedAsyncioTestCase):
         async def emit(_: Progress) -> None:
             pass
 
-        self.worker = KnowledgeWorker(ToolLoop(self.model), self.run_input, self.target / "text", self.target / "wiki", emit)
+        self.worker = LegacyKnowledgeWorker(ToolLoop(self.model), self.run_input, self.target / "text", self.target / "wiki", emit)
 
     async def test_restores_and_executes_only_pending_analyzer(self) -> None:
         before = {_SOURCE / name: digest((_SOURCE / name).read_bytes())
@@ -177,3 +183,49 @@ class ResolvedRestoreTests(unittest.IsolatedAsyncioTestCase):
             self.worker.restore_organizing(_SOURCE)
         self.assertFalse((self.target / "wiki").exists())
         self.assertEqual(self.model.requests, [])
+
+
+@unittest.skipUnless((_CHANNEL_STOP_SOURCE / "records/trace.jsonl").is_file(), "本机没有渠道停机原档")
+class ChannelStoppedRestoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        manifest = SourceManifest.model_validate_json((_CHANNEL_STOP_SOURCE / "sources.json").read_bytes())
+        documents = tuple(prepare_document(entry.doc_id, read_source(_CHANNEL_STOP_SOURCE, entry),
+                                           batch_chars=entry.batch_chars) for entry in manifest.documents)
+        self.run_input = prepare_batches(manifest.run_id, documents, batch_chars=documents[0].batch_chars)
+        self.target = Path(self.enterContext(TemporaryDirectory()))
+        copytree(_CHANNEL_STOP_SOURCE / "source", self.target / "source")
+        write_preparation(self.target, self.run_input)
+
+    def test_organizer_channel_stop_keeps_completed_candidate(self) -> None:
+        restored = restore_resolved.load_resolved(_CHANNEL_STOP_SOURCE, self.target, self.run_input, organizing=True)
+        self.assertEqual(restored.sequence, 11079)
+        self.assertEqual((len(restored.pages), len(restored.extraction), len(restored.analysis)), (219, 25, 25))
+        self.assertEqual(
+            restored.organizer,
+            restore_resolved.OrganizerHandoff(26032, (), {"glob": 11, "read": 6, "grep": 11}, None),
+        )
+        resolutions = [issue for issue in restored.issues.values() if issue.target == "d0029"]
+        self.assertTrue(any(issue.resolution_calls and issue.resolution_trace and issue.resolution_facts
+                            for issue in resolutions))
+        self.assertFalse((self.target / "wiki").exists())
+
+    def test_organizer_restore_rejects_changed_file_receipt_or_stop_reason(self) -> None:
+        def alter_rows(root: Path, name: str) -> Iterator[dict[str, Any]]:
+            for row in _rows(root, name):
+                if name == "records/trace.jsonl" and row["seq"] == sequence:
+                    if field == "arguments":
+                        args = json.loads(row["data"][field])
+                        row["data"][field] = json.dumps(dict(args, target="wiki/entities/d0028.md"))
+                    else:
+                        row["data"][field] = "整理执行失败（其他错误）。"
+                yield row
+
+        cases = (
+            (11023, "arguments", "解疑原始回执文件路径与核验的目标不同"),
+            (26033, "reason", "整理中断未保持未完成状态"),
+        )
+        for sequence, field, expected in cases:
+            with self.subTest(sequence=sequence), patch.object(restore_resolved, "_rows", side_effect=alter_rows):
+                with self.assertRaisesRegex(ValueError, expected):
+                    restore_resolved.load_resolved(_CHANNEL_STOP_SOURCE, self.target, self.run_input, organizing=True)
+        self.assertFalse((self.target / "wiki").exists())

@@ -172,7 +172,12 @@ class BuildGraphTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(request.max_tokens)
                 task = request.messages[-1]["content"]
                 assert isinstance(task, str)
-                self.assertEqual(json.loads(task), {"batches": run.planning_batches()})
+                task_payload = json.loads(task)
+                self.assertEqual(task_payload["batches"], [
+                    {"batch_id": b.batch_id, "path": f"batches/{b.batch_id}/"} for b in run.batches
+                ])
+                self.assertIn("四个预定义智能体", task_payload["任务"])
+                self.assertEqual(set(task_payload), {"任务", "batches"})
                 self.assertNotIn(_BODY, repr(request.messages))
                 self.assertEqual([event.plan for event in events if event.plan], [{"steps": steps}])
                 self.assertNotIn("私有合成推理", repr(events))

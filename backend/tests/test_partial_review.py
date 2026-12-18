@@ -12,8 +12,8 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.tests.release_fixture import prepare_release
-from backend.tests.test_inquiry_runtime import _call, _final, _Script
-from backend.tests.test_knowledge import FIXTURE_SOURCES, KnowledgeFixtureModel, Script
+from backend.tests.test_inquiry_runtime import _call, _frames, _Script
+from backend.tests.test_knowledge import FIXTURE_SOURCES, KnowledgeFixtureModel, Script, LegacyKnowledgeWorker
 from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import BuildError, BuildSelection, SourceInput, UncheckedRange, digest
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
@@ -65,6 +65,7 @@ class _ReviewModel(KnowledgeFixtureModel):
 
 class PartialReviewTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("backend.wiki.main.KnowledgeWorker", LegacyKnowledgeWorker))
         self.enterContext(patch("backend.wiki.main.project_key", return_value=None))
 
     def _build(self, root: Path, model: _ReviewModel) -> dict[str, Any]:
@@ -111,7 +112,7 @@ class PartialReviewTests(unittest.TestCase):
                              ("d0002", FIXTURE_SOURCES[1].display_name, "b0002", 1, 1))
             url = "/api/v1/runs/" + run["run_id"]
             cid = "d0002-c0001"
-            answer = _final("supported", f"修订后为每股九美元 [{cid}]。")
+            answer = _frames(f"修订后为每股九美元 [{cid}]。")
             script = _OfflineAnswers(
                 (ModelReply(calls=(_call(1, "read_lines", scope="wiki", target="metrics-d0002", start=1, end=60),)),),
                 answer,
@@ -135,7 +136,7 @@ class PartialReviewTests(unittest.TestCase):
                                    headers={"Idempotency-Key": "chat"})
                 self.assertEqual(chat.status_code, 201, chat.text)
                 turns = "/api/v1/chats/" + chat.json()["chat_id"] + "/turns"
-                question = client.post(turns, json={"question": "修订后的价格？", "confirmed": True},
+                question = client.post(turns, json={"question": "修订后的价格？"},
                                        headers={"Idempotency-Key": "wiki"})
                 self.assertEqual(question.status_code, 202, question.text)
                 for side in ("wiki", "raw"):

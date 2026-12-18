@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Literal, Protocol, TypeAlias, cast, runtime_checkable
 
-from ..model_route import BANK_MODEL, MODEL as MODEL, OFFICIAL_MODEL
+from ..model_route import MAGPIE_FLASH_MODEL, MODEL as MODEL, OFFICIAL_MODEL
 
 Role = Literal["builder", "extractor", "resolver", "analyzer", "organizer", "analyst", "baseline"]
 Scope = Literal["wiki", "raw"]
@@ -20,7 +20,7 @@ ROLES = frozenset(("builder", "extractor", "resolver", "analyzer", "organizer", 
 
 ErrorCode = Literal[
     "INVALID_ARGUMENT", "NOT_FOUND", "FORBIDDEN", "BUDGET_EXHAUSTED", "NO_PROGRESS",
-    "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT", "TOOL_ERROR", "INVALID_RESULT", "CANCELLED", "CONTEXT_EXCEEDED",
+    "CHANNEL_STOPPED", "SUBSCRIPTION_EXHAUSTED", "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT", "TOOL_ERROR", "INVALID_RESULT", "CANCELLED", "CONTEXT_EXCEEDED",
 ]
 
 _MESSAGES: dict[ErrorCode, str] = {
@@ -30,6 +30,8 @@ _MESSAGES: dict[ErrorCode, str] = {
     "BUDGET_EXHAUSTED": "本次尝试已达到预算上限",
     "NO_PROGRESS": "连续工具请求没有产生新证据或写入",
     "CONTEXT_EXCEEDED": "模型上下文容量不足，本轮未完成。",
+    "CHANNEL_STOPPED": "模型渠道已停止，请核对代理及订阅记录",
+    "SUBSCRIPTION_EXHAUSTED": "模型订阅窗口已无剩余额度",
     "UPSTREAM_ERROR": "模型响应异常或连接中断",
     "UPSTREAM_TIMEOUT": "等待模型响应超时",
     "TOOL_ERROR": "受限工具执行异常",
@@ -96,8 +98,9 @@ class Usage:
 class RejectedModelReply(RuntimeFailure):
     """保留可核对的用量及白名单结束原因，不携带上游原文。"""
 
-    def __init__(self, usage: Usage, reason: str | None = None) -> None:
+    def __init__(self, usage: Usage, reason: str | None = None, response_id: str | None = None) -> None:
         super().__init__("UPSTREAM_ERROR")
+        self.response_id = response_id  # 仅在内存核对供应商用量归属。
         self.usage = usage  # 有效回报的词元用量，缺失字段仍为空。
         self.reason = reason if reason in ("length", "content_filter", "close_error") else None  # 未知原因不外传。
 
@@ -134,6 +137,8 @@ class ModelReply:
     usage: Usage = field(default_factory=Usage)  # 该次请求的可得词元数
     reasoning_content: str | None = field(default=None, repr=False)  # 同轮回填所需私有推理
     reported_effort: str | None = None  # 上游响应报告的档位，缺失时未知
+
+    response_id: str | None = field(default=None, repr=False, compare=False)  # 仅核对本次模型响应，绝不回填。
 
     def tool_message(self) -> JsonObject:
         message: JsonObject = {
@@ -230,7 +235,7 @@ def request_body(request: ModelRequest, *, stream: bool) -> JsonObject:
         body["tools"] = list(request.tools)  # 仅包含当前角色获准工具
     if request.max_tokens is not None:
         body["max_tokens"] = request.max_tokens  # 本轮可用的生成额度，含推理
-    if stream and (request.model in (OFFICIAL_MODEL, BANK_MODEL)
+    if stream and (request.model in (OFFICIAL_MODEL, MAGPIE_FLASH_MODEL)
                    or request.role not in ("analyst", "baseline") or request.max_tokens is not None):
         body["stream_options"] = {"include_usage": True}  # 请求结束前返回词元用量，缺失时按预留值记账
     return body

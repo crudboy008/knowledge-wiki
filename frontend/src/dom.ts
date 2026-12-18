@@ -28,6 +28,7 @@ export function icon(name: string) {
     runs: 'M4 5h16v14H4zm3 8h3l2-4 2 6 2-3h1',
     knowledge: 'M12 6C9 4 6 4 3 5v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-3-1-6-1-9 1zm0 0v14',
     chat: 'M4 5h16v11H10l-6 4zm4 4h8m-8 3h5',
+    evaluation: 'M4 4h16v16H4z M8 16v-4m4 4V8m4 8v-6',
     archives: 'M4 4h16v4H4zm2 4v12h12V8m-8 4h4',
     plus: 'M12 5v14M5 12h14',
     send: 'M12 19V6m-5 5 5-5 5 5',

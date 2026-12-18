@@ -1,7 +1,8 @@
 import type {
-  Answer, Archives, Ask, Build, Chat, Chats, Evidence, Gaps, Page, Pages, Problem, Run,
-  RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
+  Answer, Archives, Ask, Build, Chat, Chats, Evidence, Gaps, Library, LibraryCreate, LibraryUpdate, Page, Pages, Problem, Run,
+  RetrievalEvent, RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
 } from './contracts'
+import type { TracePageResult, TraceQuery, TraceView } from './build-trace'
 
 export class ApiError extends Error {
   constructor(
@@ -69,6 +70,13 @@ function isProblem(value: unknown): value is Problem {
     && typeof value.retryable === 'boolean' && Array.isArray(value.items) && value.items.every(text)
 }
 
+function isLibrary(value: unknown): value is Library {
+  return record(value) && identifier(value.library_id) && identifier(value.name) && text(value.description)
+    && typeof value.favorite === 'boolean' && typeof value.archived === 'boolean'
+    && typeof value.evaluation === 'boolean' && Array.isArray(value.run_ids) && value.run_ids.every(identifier)
+    && (value.current_run_id === null || value.run_ids.includes(value.current_run_id))
+}
+
 function isRun(value: unknown): value is Run {
   return record(value) && identifier(value.run_id) && typeof value.status === 'string'
     && ['queued', 'running', 'ready', 'failed', 'incomplete', 'cancelled'].includes(value.status)
@@ -92,12 +100,31 @@ function isEvidence(value: unknown): value is Evidence {
     && nullableText(value.as_of) && nullableText(value.basis)
 }
 
+export function isRetrievalEvent(value: unknown): value is RetrievalEvent {
+  return record(value) && identifier(value.title) && identifier(value.detail)
+    && (value.call_id === undefined || identifier(value.call_id))
+}
+
+function isPreviousRetrieval(value: unknown) {
+  return record(value) && identifier(value.stream_id) && (value.status === 'failed' || value.status === 'stopped')
+    && (value.elapsed_ms === undefined || nullableCount(value.elapsed_ms))
+    && Array.isArray(value.retrieval_events) && value.retrieval_events.every(isRetrievalEvent)
+}
+
 export function isAnswer(value: unknown, mode: Answer['mode']): value is Answer {
   if (!record(value) || value.mode !== mode || !identifier(value.stream_id)
     || typeof value.status !== 'string' || !['queued', 'running', 'done', 'failed', 'stopped'].includes(value.status)
     || !Array.isArray(value.citations) || !value.citations.every(isEvidence)
     || !nullableCount(value.elapsed_ms) || !nullableCount(value.tokens)
-    || !Array.isArray(value.trace) || !value.trace.every(identifier)) return false
+    || !Array.isArray(value.trace) || !value.trace.every(identifier)
+    || (value.retrieval_events !== undefined &&
+      (!Array.isArray(value.retrieval_events) || !value.retrieval_events.every(isRetrievalEvent)))) return false
+  const previous = value.previous_retrievals
+  if (previous !== undefined) {
+    if (!Array.isArray(previous) || (mode === 'wiki' && previous.length) || !previous.every(isPreviousRetrieval)) return false
+    const streams = new Set(previous.map(item => item.stream_id))
+    if (streams.has(value.stream_id) || streams.size !== previous.length) return false
+  }
   if (value.status !== 'done') {
     return value.answer === null && value.evidence === null && value.citations.length === 0
       && (value.status === 'failed' ? isProblem(value.error) : value.error === null)
@@ -157,11 +184,20 @@ const chat = (id: string) => `/chats/${encodeURIComponent(id)}`
 const turn = (id: string, no: number) => `${chat(id)}/turns/${no}`
 
 export const api = {
+  libraries: () => request<Library[]>(endpoint('/libraries'), undefined,
+    { status: 200, validate: (v): v is Library[] => Array.isArray(v) && v.every(isLibrary) }),
+  createLibrary: (input: LibraryCreate) => request<Library>(endpoint('/libraries'), json('POST', input),
+    { status: 201, validate: isLibrary }),
+  updateLibrary: (id: string, input: LibraryUpdate) => request<Library>(
+    endpoint('/libraries/' + encodeURIComponent(id)), json('PATCH', input),
+    { status: 200, validate: (v): v is Library => isLibrary(v) && v.library_id === id }),
   samples: () => request<Samples>(endpoint('/samples')),
   runs: () => request<Runs>(endpoint('/runs')),
   run: (id: string) => request<RunDetail>(endpoint(run(id))),
-  build: (input: Build, key: string) => request<Run>(endpoint('/runs'), {
-    method: 'POST', headers: { 'Idempotency-Key': key }, body: buildForm(input),
+  trace: <View extends TraceView>(id: string, view: View, query: TraceQuery, signal?: AbortSignal) =>
+    request<TracePageResult<View>>(endpoint(`${run(id)}/trace`, { view, ...query }), signal ? { signal } : undefined),
+  build: (input: Build, key: string, libraryId?: string) => request<Run>(endpoint('/runs'), {
+    method: 'POST', headers: { 'Idempotency-Key': key, ...(libraryId ? { 'X-Library-Id': libraryId } : {}) }, body: buildForm(input),
   }, { status: 202, validate: isRun }),
   renameVersion: (id: string, name: string) => request<Run>(endpoint(run(id)), json('PATCH', { name }),
     { status: 200, validate: (value): value is Run => isRun(value) && value.run_id === id }),

@@ -1,0 +1,19 @@
+.orb .logo{border-radius:50%;background:url("/assets/wiki.png") center/152.5% no-repeat}
+.orb{position:relative;width:26px;height:26px;display:inline-block;vertical-align:middle;flex:none;isolation:isolate;pointer-events:none}
+.orb .orb-core{position:absolute;inset:0;transform-origin:center bottom}
+.orb .logo{position:absolute;inset:0;width:100%;height:100%;margin:0}
+.orb .shine{position:absolute;inset:0;border-radius:50%;overflow:hidden}
+.orb .shine i{position:absolute;top:-10px;left:5px;height:46px;width:16px;background:linear-gradient(90deg,transparent,#fff9e24d 20%,#fffef6f5 46%,#ffffffed 54%,#fffadc5c 71%,transparent);opacity:0}
+.orb .halo{position:absolute;inset:-16px;background:radial-gradient(circle,#ffefb6 13%,#ffd77a88 34%,transparent 71%);opacity:0}
+.orb .flare{position:absolute;top:4px;left:20px;opacity:0}
+.orb .flare:before,.orb .flare:after{content:"";position:absolute;left:0;top:0;transform:translate(-50%,-50%);border-radius:50%;background:linear-gradient(90deg,transparent,#ffdc80 24%,white 48% 52%,#ffdc80 76%,transparent);height:2px;width:38px;box-shadow:0 0 5px #ffe8aa}
+.orb .flare:after{transform:translate(-50%,-50%) rotate(90deg);width:20px}
+.orb .shade{position:absolute;width:22px;bottom:-3px;left:2px;height:5px;background:#86421540;filter:blur(1.4px);border-radius:50%;opacity:0}
+/* 失败时仅球芯轻颤。外层保留槽位坐标或标题占位，柔光与球面同心。 */
+.orb .alarm-layer{display:none}
+.orb[data-alarm] .orb-core{transform-origin:center;transform:var(--tremor,none)}
+.orb[data-alarm] .alarm-layer{display:block;position:absolute;inset:0;border-radius:50%;opacity:var(--red-glow,.4)}
+.orb[data-alarm] .aura{inset:-116.667%;background:radial-gradient(circle,#da6355e6 0 18%,#dc675ad6 23%,#e07a6c99 32%,#e6877445 45%,#e8978715 59%,transparent 71%);transform:scale(var(--spread,1))}
+.orb[data-alarm] .rim{inset:-1.5px;border:1.5px solid #d86451;box-shadow:0 0 5px #d9695580,0 0 12px 2px #df6a584f,0 0 19px 3px #e589782b}
+.orb[data-alarm] .wave{inset:-2px;border:1px solid #dd7966;box-shadow:0 0 4px #db766448;opacity:var(--wave,0);transform:scale(var(--radius,1))}
+.orb[data-alarm] .wash{opacity:calc(var(--red-glow,.4)*.78);background:radial-gradient(circle at 36% 26%,#fff8e687 1%,#f5927110 26%,#d7533759 76%,#cd452c8c);box-shadow:inset 0 0 5px #d96942a6}

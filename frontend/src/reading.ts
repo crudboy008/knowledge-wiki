@@ -2,6 +2,7 @@ import { api } from './api/client'
 import type { Doc, Evidence, Gap, PageLink, Text } from './api/contracts'
 import { button, dateTime, Dialog, externalLink, icon, loading, node, pressed, problem } from './dom'
 import { markdown } from './markdown'
+import { Pager } from './pager'
 
 export function documentRow(doc: Doc, open: () => void) {
   const row = button('', open, 'line')
@@ -96,17 +97,28 @@ export function evidenceReader(version: string, citation: string) {
   return body
 }
 
-export function renderDocuments(target: HTMLElement, version: string, dialog: Dialog) {
+const documentPages = new Map<string, Pager>()
+
+export function renderDocuments(target: HTMLElement, version: string, dialog: Dialog, add: () => void) {
   const content = node('div')
-  target.replaceChildren(node('div', 'wrap', node('h1', '', '原始资料'), content))
+  target.replaceChildren(node('div', 'wrap',
+    node('div', 'row documents-heading', node('h1', '', '原始资料'), button('添加文档', add, 'chip documents-add')),
+    content))
   const load = async () => {
     content.replaceChildren(loading())
     try {
       const detail = await api.run(version)
       if (detail.run.run_id !== version) throw new Error('资料清单与当前版本不一致。')
-      content.replaceChildren(node('p', 'muted', `当前版本的全部 ${detail.documents.length} 份输入资料。`),
-        ...detail.documents.map(doc => documentRow(doc, () =>
-          dialog.show('资料详情', documentReader({ version, document: doc })))))
+      const pager = documentPages.get(version) ?? new Pager('份', 5)
+      documentPages.set(version, pager)
+      const draw = () => {
+        content.replaceChildren(node('p', 'muted', `当前版本的全部 ${detail.documents.length} 份输入资料。`),
+          pager.controls(detail.documents.length, draw),
+          ...pager.slice(detail.documents).map(doc => documentRow(doc, () =>
+            dialog.show('资料详情', documentReader({ version, document: doc })))),
+          pager.controls(detail.documents.length, draw, true))
+      }
+      draw()
     } catch (error) {
       content.replaceChildren(problem(error, () => void load()))
     }
@@ -135,6 +147,16 @@ export function renderArchives(target: HTMLElement, dialog: Dialog) {
     }
   }
   void load()
+}
+
+// 仅缩短显示文字。跳转仍按本页已登记的编号，完整标题保留在提示中。
+export function pageLinkLabel(title: string) {
+  if (title.length <= 30) return title
+  const number = title.match(/(?:制度编号[：:\s]*|^本行制度\s+)([A-Z]+\d+)\b/)?.[1]
+  const name = title.match(/《([^《》]{2,36})》/)?.[1]
+    ?? title.match(/制定的([^，。；（(]{2,36})[（(]制度编号/)?.[1]
+  if (name && number) return number + ' ' + name
+  return title
 }
 
 export function renderKnowledge(
@@ -172,7 +194,7 @@ export function renderKnowledge(
             // 交付正文的目标只解码一次。目录中出现的页面不等于本页已登记的关联。
             try {
               const link = pagesById.get(decodeURIComponent(marker.slice(2, -2)))
-              return link ? { label: link.title, title: `查看${link.title}`, open: () => void showPage(link.page_id) } : null
+              return link ? { label: pageLinkLabel(link.title), title: `查看${link.title}`, pageLink: true, open: () => void showPage(link.page_id) } : null
             } catch {
               return null
             }
@@ -189,7 +211,11 @@ export function renderKnowledge(
         ? null : node('h2', '', page.page.title)
       const article = node('article', 'panel knowledge-article', title, body)
       if (page.links.length) article.append(node('h3', '', '关联页面'),
-        node('div', 'related', ...page.links.map(link => button(link.title, () => void showPage(link.page_id), 'chip'))))
+        node('div', 'related', ...page.links.map(link => {
+          const entry = button(pageLinkLabel(link.title), () => void showPage(link.page_id), 'chip')
+          entry.title = link.title
+          return entry
+        })))
       if (page.citations.length) article.append(node('h3', '', '来源'),
         node('div', 'related', ...page.citations.map((citation, index) =>
           button(`引用 ${index + 1}`, () => cite(citation), 'chip'))))
@@ -232,7 +258,7 @@ export function renderKnowledge(
               try {
                 const id = decodeURIComponent(marker.slice(2, -2))
                 const title = links.get(id)
-                return title ? { label: '查看' + title, title: '查看' + title, open: () => void showPage(id, true) } : null
+                return title ? { label: pageLinkLabel(title), title: '查看' + title, pageLink: true, open: () => void showPage(id, true) } : null
               } catch {
                 return null
               }

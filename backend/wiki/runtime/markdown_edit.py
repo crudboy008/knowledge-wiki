@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import replace
+from unicodedata import category
 
 from ..domain.page_names import is_deferred_link_name as is_deferred_link_name
+from ..domain.page_names import URL_PATTERN, WIKI_MARKER, markup_view, page_name_error, replace_markers
+from ..domain.record_privacy import safe_to_echo
 from .files import NewPage, PageChange, PageInfo, PageSnapshot, Span, _covered
-from .knowledge_editor import CITATION, FACT, HEADER_LINES, LINK, header, link_page_id, plain, references
+from .knowledge_editor import CITATION, FACT, LINK, header, link_page_id, plain, references
 from .protocol import Role, RuntimeFailure
 from .schema import EditText, WritePage
 
@@ -17,6 +20,19 @@ _SOURCE = re.compile(r"(metrics|relations|contract|amendment)-(d[0-9]+)(?:-part-
 _HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]+(.*)|\Z)")
 _CLOSING_HASHES = re.compile(r"(?:\A|[ \t]+)#+\Z")
 _LIST_MARKER = re.compile(r"\A(?:[-+*]|[0-9]{1,9}[.)])[ \t]+")
+_PROVENANCE = re.compile(
+    r"\[\s*(?:source|来源)\s*[:：]\s*[^\[\]|｜]+"
+    r"(?:[|｜]\s*(?:as-of|截至)(?:\s*[:：]\s*|\s+)[^\[\]]+)?\]",
+    re.IGNORECASE,
+)
+_SPACED_CITATION = re.compile(r"(?<!\[)\[\s*([a-zA-Z0-9_-]{1,128})\s*\](?![\](])")
+_CITATION_SHAPE = re.compile(r"(?<!\[)\[\s*[dD]\s*[0-9]+\s*[-－–—:：]?\s*[cC]\s*[0-9]+\s*\](?![\](])")
+_EMBED = re.compile(
+    r"!\[|\]\(|<!--|<!\[|<![A-Z]|<\?|</?[A-Za-z][A-Za-z0-9-]*(?=[ \t/>])[^<>]*>"
+    r"|<(?:[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s@]+)>"
+    r"|^\[[^\[\]]+\]:[ \t]*(?:[a-z][a-z0-9+.-]*://|(?:javascript|data|vbscript):|[.]{0,2}/)",
+    re.IGNORECASE,
+)
 _START = "<!-- 系统维护区开始 -->"
 _END = "<!-- 系统维护区结束 -->"
 
@@ -33,18 +49,25 @@ class DraftTextError(PageTextError):
     """正文结构或引证写法可以就地修正，原稿能否回带另由工具核对授权。"""
 
 
-def check_name(key: str, *, entity: bool = True) -> None:
-    if (not is_deferred_link_name(key) or key.startswith("questions-")
-            or (entity and key.startswith(("metrics-", "relations-", "contract-", "amendment-")))):
-        raise PageTextError("请使用小写字母、数字和连字符组成的简短裸名。不要附路径、扩展名或占用系统和资料页名。")
+def check_name(key: str, *, entity: bool = True, writing: bool = False) -> None:
+    problem = page_name_error(key)
+    if problem is None and key.startswith("questions-"):
+        problem = "占用了构建疑问页的保留前缀。"
+    if problem is None and entity and key.startswith(("metrics-", "relations-", "contract-", "amendment-")):
+        problem = "使用了来源页专用前缀，请按实际资料编号填写来源页名称，或为普通主体使用其他名称。"
+    if problem is None:
+        return
+    if writing:
+        raise PageTextError(f"文件规范名（末级文件名中 .md 之前的部分）{problem}请继续提交完整文件路径，仅修正该规范名。")
+    raise PageTextError(f"新的页面规范名{problem}请仅提交修正后的裸名。")
 
 
 def source_of(key: str) -> tuple[str, str | None, int | None]:
     match = _SOURCE.fullmatch(key)
     if not match:
-        check_name(key)
+        check_name(key, writing=True)
         return "entities", None, None
-    check_name(key, entity=False)
+    check_name(key, entity=False, writing=True)
     prefix, source, part = match.groups()
     category = prefix if prefix in ("metrics", "relations") else "entities"
     return category, source, int(part) if part else None
@@ -64,7 +87,7 @@ def new_info(
 def _span(page: PageSnapshot, edit: EditText) -> tuple[int, int]:
     if edit.start is None and edit.end is None:
         return len(page.lines) + 1, len(page.lines) + 1
-    if edit.start is None or edit.end is None or not HEADER_LINES < edit.start <= edit.end <= len(page.lines):
+    if edit.start is None or edit.end is None or not len(header(page.info)) < edit.start <= edit.end <= len(page.lines):
         raise PageTextError("追加时省略起止行。修订须同时指定已读正文的起行和末行，不能覆盖页首。")
     start, stop = edit.start, edit.end + 1
     maintained = False
@@ -102,18 +125,33 @@ def _body(
             body = _CLOSING_HASHES.sub("", (heading[1] or "").strip(" \t"))
         else:
             body = _LIST_MARKER.sub("", line, count=1)
-        links = LINK.findall(body)
-        if any(link_page_id(key) not in available and not is_deferred_link_name(key) for key in links):
-            raise PageTextError(f"{where}的链接不可用。请使用目录中的准确页号，或用小写字母、数字和连字符写待补页裸名。")
-        # 保留对知识节点和本版证据的引用，杜绝外链、嵌入内容和额外的显示标记。
-        prose = LINK.sub("", CITATION.sub("", body))
-        if (any(c in prose for c in "[]<>\\\x60") or "://" in body or not body.isprintable()
-                or "](" in body or "![" in body):
-            raise PageTextError(f"{where}含不支持的写法。方括号仅用于本版知识链接或逐条证据，勿嵌入外链、网页或代码。")
+        # 保留可见文字。制表符换为空格，单方括号证据编号按约定去除内部两侧空格。
+        body = body.replace("\t", " ")
+        if _EMBED.search(body):
+            raise PageTextError(f"{where}检测到外链、图片或嵌入标记。网址可直接写为文字，知识跳转请使用双方括号。")
+        if not all(char.isprintable() or category(char) == "Zs" for char in body):
+            raise PageTextError(f"{where}含控制字符。请保持每条事实一行，并删除不可见的控制字符。")
+        for match in URL_PATTERN.finditer(body):
+            address = match[0]
+            if not safe_to_echo(address):
+                raise PageTextError(f"{where}含带凭据的网址。请填写可公开查看的资料地址，去除认证信息。")
+        links = []
+        for marker in WIKI_MARKER.finditer(markup_view(body)):
+            link = LINK.fullmatch(marker[0])
+            if link is None or (link_page_id(link[1]) not in available and not is_deferred_link_name(link[1])):
+                raise PageTextError(f"{where}的链接不可用。请使用 [[知识裸名]] 书写目录中的准确页号，或用小写字母、数字和连字符写待补页裸名。")
+            links.append(link[1])
         # 可纠正错误可能回带原稿，先查完剩余行是否含禁止的写法或链接。
         if draft_error is not None:
             continue
-        citations = CITATION.findall(body)
+        body = replace_markers(_SPACED_CITATION, body, lambda match: f"[{match[1]}]")
+        view = markup_view(body)
+        citations = CITATION.findall(view)
+        if any(CITATION.fullmatch(marker[0]) is None for marker in _CITATION_SHAPE.finditer(view)):
+            draft_error = f"{where}的引证编号写法有误。请从实际查读回执原样复制证据编号。"
+            continue
+        # 来源注记的末尾方括号可能紧邻网址，先从原文剔除注记以核对事实是否为空。
+        prose = LINK.sub("", CITATION.sub("", markup_view(_PROVENANCE.sub("", body))))
         if any(key not in evidence for key in citations):
             draft_error = f"{where}的引证不在本次已读集合。请先查读对应正文，按实际回执修正证据编号。"
             continue
@@ -127,9 +165,9 @@ def _body(
             seen_heading = True
             continue
         if navigation:
-            if citations or not any(
+            if citations or ((info.category == "index" or links) and not any(
                 (target := link_page_id(key)) != info.id and target in available for key in links
-            ):
+            )):
                 draft_error = f"{where}需链接至少一个已有的其他页面。业务事实及证据请写在对应知识页。"
                 continue
         else:
@@ -185,5 +223,5 @@ def rename_text(page: PageSnapshot, new_id: str, title: str) -> PageSnapshot:
         raise PageTextError("重命名只用于共享主体，来源页保留资料归属。")
     names = dict.fromkeys((page.info.title, *page.info.aliases))
     info = replace(page.info, id=new_id, title=plain(title, 180), aliases=tuple(n for n in names if n != title))
-    lines = (*header(info), *page.lines[HEADER_LINES:])
+    lines = (*header(info), *page.lines[len(header(page.info)):])
     return PageSnapshot(info, lines, references(lines))

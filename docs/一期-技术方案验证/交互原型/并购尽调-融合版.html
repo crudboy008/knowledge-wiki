@@ -1,0 +1,506 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>并购尽调 · 知识库 D 融合版</title>
+<!-- D 融合版。所有操作均为离线样例。 -->
+<style>
+*{box-sizing:border-box}body{margin:0;color:#302f2b;background:#faf9f5;font:15px/1.7 "Segoe UI","Microsoft YaHei",sans-serif;--line:#e5e2da;--rust:#b45332;--paper:#fffefa}button,textarea{font:inherit;color:inherit}button{background:none;border:none;cursor:pointer;padding:7px 12px;border-radius:9px;transition:background .15s}button:hover,.on{background:#eae8df}button:focus-visible{outline:2px solid var(--rust)}h1,h2,.serif{font-family:Georgia,"Songti SC",SimSun,serif;font-weight:600;line-height:1.4}h1{font-size:34px;letter-spacing:-.8px;margin:18px 0 8px}h2{font-size:21px;margin:14px 0}small,.muted{color:#706d66;font-size:13px}svg{vertical-align:-4px;margin-right:9px}#app{display:grid;height:100dvh;grid-template-columns:228px 1fr}aside{background:#f1f0e9;padding:23px 14px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:5px}aside button{text-align:left;font-size:14px}aside small{margin:22px 12px 5px}.brand{font: bold 22px Georgia;margin:0 10px 24px}
+/* 原图 473 像素，居中显示圆形图案，隐藏外围白底。 */
+.logo{display:inline-block;width:24px;height:24px;flex:none;vertical-align:middle;margin-right:9px;border-radius:50%;background:url("知识库标志.png") center/152.5% no-repeat}
+.brand .logo{width:30px;height:30px;vertical-align:-6px;margin-right:10px}
+@media(max-width:720px){.logo{width:22px;height:22px;margin-right:7px}.brand .logo{width:26px;height:26px;vertical-align:-5px;margin-right:8px}}
+footer{margin-top:auto;border-top:1px solid var(--line);padding:15px 9px 0}main{min-width:0;overflow:auto}header,.row,nav,.switch,.rowline{display:flex;align-items:center;gap:10px}header{padding:0 26px;height:62px;border-bottom:1px solid var(--line);font-size:14px;justify-content:space-between}.tag{font-size:12px;color:#875032;background:#f5e7dd;border-radius:6px;padding:3px 8px}.wrap{max-width:980px;margin:auto;padding:28px 5% 100px}nav{margin-top:26px;border-bottom:1px solid var(--line);gap:22px;overflow:auto}nav button{white-space:nowrap;border-radius:0;border-bottom:2px solid transparent;padding:9px 1px;color:#726e65}nav button.active{border-color:#302f2b;color:#302f2b;font-weight:600}.primary{background:#302f2b;color:white}.primary:hover{background:#554f48}.row{justify-content:space-between;flex-wrap:wrap}.panel{border:1px solid var(--line);background:var(--paper);border-radius:16px;padding:20px 24px;margin:20px 0}.line{width:100%;display:flex;gap:12px;align-items:center;text-align:left;border-bottom:1px solid var(--line);border-radius:0;padding:14px 4px}.line small:last-child{margin-left:auto}.rust{color:var(--rust)}.track{display:flex;justify-content:space-between;position:relative;margin:20px 0 10px}.track:before{content:'';position:absolute;top:16px;left:8%;right:8%;border-top:1px solid #c5b6a3}.track button{position:relative;padding:0 4px;font-size:13px}.track b{display:block;margin:auto auto 8px;background:#eae8df;color:#777;border-radius:50%;line-height:32px;width:32px}.track .done b{background:#e5eee4;color:#356443}.track .current b{background:#bd603f;color:white}.cols{display:grid;grid-template-columns:1fr 1fr;gap:32px}.chatgrid{display:grid;grid-template-columns:1.1fr 1fr;height:calc(100dvh - 63px);padding:14px 16px 70px 0}.chat{display:flex;flex-direction:column;min-width:0;padding:6px clamp(18px,3vw,56px) 8px;overflow:auto}.talk{max-width:710px;margin:0 auto;width:100%;padding-bottom:18px}.bubble{border-radius:17px;background:#eeece5;width:fit-content;margin:24px 0 24px auto;padding:11px 17px}.reply{font:17px/1.95 Georgia,"Microsoft YaHei";margin:12px 0}.reply button{padding:0 7px;background:#ebe8df;font:13px/1.6 sans-serif;vertical-align:2px}.side{background:var(--paper);border:1px solid #dedbd3;box-shadow:0 3px 12px #31200006;border-radius:16px;padding:16px 24px;overflow:auto;min-width:0}.side nav{margin-top:4px;gap:17px;font-size:14px}.compose{margin:auto 0 0;background:white;padding:15px;border:1px solid #dcd8cf;border-radius:19px;box-shadow:0 3px 10px #433b3010}textarea{resize:none;border:0;outline:0;width:100%;background:none}.send{background:#bf6042;color:white;font-size:22px;line-height:1.1;padding:5px 9px}.switch{position:fixed;z-index:6;bottom:13px;left:50%;transform:translateX(-50%);border-radius:25px;background:#302f2b;box-shadow:0 5px 20px #0002;color:white;padding:4px 8px;white-space:nowrap;font-size:13px}.switch button:hover{background:#ffffff21}.switch .sel{background:#f7f3ea;color:#292723;border-radius:20px}.price{font:38px Georgia;letter-spacing:-1px}.note{background:#f7f3ea;padding:14px 17px;border-left:3px solid #cb815d;margin:18px 0}.chip{border:1px solid #dcd8cf;padding:5px 10px;font-size:13px;margin:4px 3px}.mini{display:none}.stack{margin:10px 0 10px 9px;padding-left:22px;border-left:1px solid #dedbd3}.entry{position:relative;padding:6px 0 18px}.entry:before{content:'';position:absolute;width:9px;height:9px;border-radius:9px;left:-27px;top:15px;background:#c87151}.entry button{padding:4px 0;color:#955137}p{margin:9px 0 15px}dialog{border:1px solid var(--line);border-radius:20px;padding:25px;width:min(520px,94vw);color:inherit;background:#fffefa}dialog::backdrop{background:#25201b44}
+@media(max-width:1050px){#app{grid-template-columns:1fr}aside{display:none}aside.open{display:flex;position:fixed;inset:0 auto 0 0;width:230px;z-index:8;box-shadow:0 0 0 100vw #0003}.mini{display:inline}header{padding:0 12px}}@media(max-width:720px){.chatgrid,.cols{display:block;height:auto}.chatgrid{padding:5px 12px 90px}.chat{padding:5px}.panel,.side{padding:14px}.line{font-size:13px}.line small{font-size:11px}.brand{font-size:19px}h1{font-size:27px}nav{gap:15px}.track button{font-size:12px}.rowline{flex-wrap:wrap}header{font-size:12px}.switch{gap:0}.switch button{padding:7px 10px}}
+/* 对话布局：只滚动消息内容，输入区保持可见。 */
+.chatgrid{grid-template-columns:minmax(0,1fr) minmax(380px,39%);padding:14px 16px 72px;gap:16px}
+.chatgrid.solo{grid-template-columns:1fr}
+.chatgrid .chat{width:100%;margin:auto;max-width:800px;height:100%;min-height:0;padding:0 12px;overflow:hidden}
+.chatgrid .talk{overflow:auto;max-width:none;min-height:0;padding:0 14px 28px;scrollbar-width:thin}
+.chatgrid .compose{flex-shrink:0;margin-top:auto;margin-bottom:4px}
+.chatgrid .side{padding:0 20px 20px;scrollbar-width:thin}
+.tools{position:sticky;top:0;background:var(--paper);z-index:2;padding-top:10px}
+.tools nav{gap:14px}
+.chatgrid .reply button:hover,.chatgrid .chip:hover{background:#eddaca}
+.chatgrid .line{padding:10px 4px}
+.chatgrid .track button{font-size:12px}
+.chatgrid .panel{padding:12px}
+.chatgrid .chip[aria-pressed="true"]{color:#9b4329;background:#f6e8df;border-color:#e7c7b6}
+#app aside .recent{font-size:13px;line-height:1.5}
+.mobile-knowledge{display:none}
+@media(max-width:900px){
+.chatgrid{display:grid;padding:4px 6px 65px;grid-template-columns:1fr}
+.chatgrid .side{position:fixed;inset:6px 0 0 auto;width:min(460px,100%);z-index:10;box-shadow:0 0 0 100vw #2223}
+.mobile-knowledge{display:block;border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:15px}
+}
+@media(max-width:720px){.chatgrid .chat{padding:0 4px}.chatgrid .talk{padding:0 7px 15px}.chatgrid .compose{padding:10px}.chatgrid .reply{font-size:15px}.chatgrid .bubble{margin:12px 0 12px auto}.chatgrid .track button{padding:0 1px}.chatgrid .side{padding:0 12px 16px}}
+@media(min-width:1051px){.chatgrid .explore{display:none}} .chatgrid .talk{padding-top:clamp(0px,5vh,52px)}.chatgrid .reply button{white-space:nowrap}aside{overflow-y:auto}
+#app.hybrid aside .recent{padding-left:38px}
+.hybrid .recent.selected{color:var(--rust);font-weight:600}
+.hybrid .wrap{padding-top:14px}
+.hybrid .wrap h1{font-size:29px}
+.hybrid .wrap .line{padding:14px 10px}
+.hybrid .side .tools{padding-bottom:10px;border-bottom:1px solid var(--line)}
+.hybrid .chatgrid.solo .chat{max-width:770px}
+.hybrid .chatgrid .talk{padding-top:clamp(0px,3vh,36px)}
+.hybrid .chatgrid .compose{box-shadow:0 3px 12px #4836120b}
+@media(max-width:610px){.switch{gap:0;font-size:12px}.switch button{padding:7px 6px}.switch button:first-child,.switch button:last-child{display:none}.hybrid header .tag{display:none}}
+.hybrid main{height:calc(100dvh - 65px)}.hybrid .chatgrid{height:calc(100dvh - 127px);padding-bottom:7px}.hybrid .wrap{padding-bottom:25px}header .actions{display:flex;align-items:center;gap:4px;white-space:nowrap}
+header .actions button{font-size:13px;padding:6px 9px}
+dialog input:not([type=checkbox]),.search{font:inherit;border:1px solid var(--line);background:white;border-radius:10px;width:100%;padding:9px 12px;margin:12px 0}
+dialog{overflow-wrap:anywhere}.sourceRow{padding:15px 0;border-bottom:1px solid var(--line)}
+.sourceRow button{font-size:13px}.chat .chip{margin:3px 5px 3px 0}
+@media(max-width:850px){header:has(.actions) .scope,header:has(.actions) .hdname{display:none}header:has(.actions){padding:0 8px;gap:3px}}
+@media(max-width:420px){header .actions button{padding:5px}header .row{gap:0}}
+.gapRow{padding:14px 0;overflow-wrap:anywhere}
+.gapRow+.gapRow{border-top:1px solid var(--line)}
+.gapRow h2{margin:6px 0;font-size:18px}
+.bubble.located{background:#f9e3cf;outline:2px solid var(--rust);outline-offset:2px}
+.excerpt{margin:16px 0;overflow-wrap:anywhere}.excerpt button{display:block;margin:8px 0}.excerpt div{border-left:3px solid #b76b40;background:#fcf5e9;padding:12px;white-space:pre-wrap;line-height:1.7;max-height:42vh;overflow:auto}.stageRow{margin:8px 0;padding:8px 12px;border-left:2px solid var(--line);overflow-wrap:anywhere}
+</style>
+<style>
+#app{grid-template-columns:245px minmax(0,1fr)}
+#app main{height:100dvh}
+#app .chatgrid{height:calc(100dvh - 62px);padding-bottom:20px}
+#app .chatgrid.solo .chat{max-width:805px}
+aside small{margin-top:13px}aside{gap:3px}aside select{width:100%;font:inherit;border:1px solid #d8d6ce;color:#423e35;background:#faf9f5;border-radius:9px;padding:9px;font-size:14px}
+aside .brand{margin-bottom:12px}aside .plus{border:1px solid #d5d2ca;margin-top:12px}
+aside .selected{background:#ece3d9}
+aside footer{padding:10px 5px;font-size:12px;color:#706d66}
+aside .recent{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scope{font-size:13px;background:#efeee8;padding:4px 10px;border-radius:9px;color:#66635b}
+.reply{font-size:16px}button.link{color:var(--rust);padding:3px 6px}
+.talk .bubble{max-width:95%;overflow-wrap:anywhere}
+main .wrap{max-width:935px}.line{gap:10px;flex-wrap:wrap}
+.count{font-size:12px;color:#a45134;margin-left:auto;float:right}
+.tag.ok{color:#46664f;background:#e6eee4}
+.tag.bad{color:#a03d2f;background:#fae5df}
+.mini{display:none}a{color:var(--rust)}
+.dots{margin:18px 0}.dots button{margin:4px 2px}
+#app .side{overflow-wrap:anywhere}
+button:disabled{opacity:.45;cursor:default}
+#app .chat .talk{padding-top:12px}
+#app .chat .compose{margin-bottom:0}
+
+
+#app .sidebarTitle{margin:16px 8px 4px;font-size:12px;color:#767368}
+@media(max-width:1050px){#app{grid-template-columns:100%}.mini{display:inline-block}aside.open{max-width:90vw}}
+@media(max-width:720px){.scope{font-size:11px}header{gap:4px}.hdname{display:none}#app .tag{font-size:11px}.chatgrid .compose small{font-size:11px}.chatgrid .compose{padding:8px}#app .chatgrid{padding-bottom:8px}}
+#app aside button{flex-shrink:0}#app .wrap nav{flex-wrap:wrap}#app .wrap .chip.key{background:#f5e9df;color:#984626;margin-bottom:12px;white-space:normal}#app .scope{margin-left:auto}
+header .actions{display:flex;align-items:center;gap:4px;white-space:nowrap}
+header .actions button{font-size:13px;padding:6px 9px}
+dialog input:not([type=checkbox]),.search{font:inherit;border:1px solid var(--line);background:white;border-radius:10px;width:100%;padding:9px 12px;margin:12px 0}
+dialog{overflow-wrap:anywhere}.sourceRow{padding:15px 0;border-bottom:1px solid var(--line)}
+.sourceRow button{font-size:13px}.chat .chip{margin:3px 5px 3px 0}
+@media(max-width:850px){header:has(.actions) .scope,header:has(.actions) .hdname{display:none}header:has(.actions){padding:0 8px;gap:3px}}
+@media(max-width:420px){header .actions button{padding:5px}header .row{gap:0}}
+.gapRow{padding:14px 0;overflow-wrap:anywhere}
+.gapRow+.gapRow{border-top:1px solid var(--line)}
+.gapRow h2{margin:6px 0;font-size:18px}
+.bubble.located{background:#f9e3cf;outline:2px solid var(--rust);outline-offset:2px}
+.unchecked-notice{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 12px;margin:10px 16px 0;border-left:3px solid #cb815d;background:#f7f3ea;border-radius:0 8px 8px 0;font-size:14px}
+.unchecked-list{padding-left:20px;overflow-wrap:anywhere}.unchecked-list li{margin-top:12px}
+#app .review-chat{display:flex;flex-direction:column}#app .review-chat .chatgrid{flex:1;min-height:0;height:auto}
+@media(max-width:720px){.unchecked-notice{margin-inline:8px}}
+</style><div id="app" class="hybrid"></div><dialog id="modal"></dialog><script>
+const steps=['知识提取','疑问处理','知识核查','全局整理','构建报告'], desc=['按批次阅读文档，记录实体、金额和来源。','交叉核对不同日期的交易条款。','回到原文检查金额、日期与统计口径。','生成知识索引，保留历史值及未决事项。','复核文件覆盖范围与引用位置。'];
+const icons=['M3 3h18v18H3zM9 3v18','M5 3h14v18H5zM8 8h8M8 12h8M8 16h5','M4 7h16M4 12h16M4 17h16','M3 4q5 -2 9 1 4 -3 9 -1v16q-5 -2 -9 1 -4 -3 -9 -1zM12 5v16','M4 4h16v13H9l-5 4z'];
+function icon(n){return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="'+icons[n]+'"/></svg>'}
+const btn=(label,action,cl='')=>'<button class="'+cl+'" onclick="'+action+'">'+label+'</button>';
+function pop(title,body){modal.innerHTML='<div class="row"><b>'+title+'</b>'+btn('✕','modal.close()')+'</div>'+body;modal.showModal()}
+const paths=['000149696323000010/sqsp-20221231.htm','000149696324000010/sqsp-20231231.htm','000149696324000017/sqsp-20240418.htm','000149696324000032/sqsp-20240331.htm','000149696324000038/sqsp-20240513.htm','000114036124038138/ny20030653x9_defm14a.htm','000114036124040626/ny20030653x13_8k.htm','000114036124043631/ny20030653x27_8k.htm'];
+const docsFallback=[["2023-03-09","2022 财年年度报告","10-K","核查历史经营情况与财务基准。"],["2024-02-28","2023 财年年度报告","10-K","查阅公司披露的年度经营指标及口径。"],["2024-04-22","年度股东大会委托书","DEF 14A","了解股东大会和公司治理信息。"],["2024-05-07","第一季度报告","10-Q","查看交易公告前的季度经营情况。"],["2024-05-13","初始并购公告","8-K","初始现金对价为每股 44.00 美元。"],["2024-08-22","并购委托书","DEFM14A","追溯修订前的交易安排及股东表决材料。"],["2024-09-09","修订协议公告","8-K","每股现金对价由 44.00 美元调整至 46.50 美元。"],["2024-10-17","交割公告","8-K","交易已完成，每股现金对价为 46.50 美元。"]];
+
+// 每个资料项按顺序保存披露日期、中文名称、表单类型、中文摘要。
+const files=docsFallback;
+files.push(['模拟材料','分析师快报','示例','按信贷协议口径估算约 2.52 亿美元，未经核实。'],['模拟材料','数据供应商摘录','示例','用于对照外部数据和公司披露。'])
+const extra=['analyst_note_synthetic.md','data_provider_extract.csv']
+const price=[4,6,7],full=files.map((_,i)=>i);
+const pages=['概览','原始资料','构建记录','知识页面','智能问答']
+// 构建：编号、发布版本（失败无版本）、资料集合、进度下标、是否失败。
+// 只供静态交互核对。下列行号是模拟定位，与实际构建报告无关。
+const reviewExample=[
+ {doc:8,batch:'b0003',fragment:'f0009',start:1,end:4},
+ {doc:9,batch:'b0003',fragment:'f0010',start:1,end:1}
+]
+const runs=[{id:3,v:2,docs:full,step:5,unchecked:reviewExample},{id:2,v:null,docs:full,step:2,failed:true},{id:1,v:1,docs:price,step:5}]
+// 会话绑定版本；消息由问题序号和用户输入组成。数据仅在本页内保留。
+function session(v){return {v,m:[],draft:''}}
+const sessions=[session(2),session(1)]
+// 当前会话、主视图、证据面板、知识主题、构建详情、模拟进度计时器
+let current=sessions[0],page=4,drawer=null,topic=0,detail=null,timer=null;
+// 同一标签页刷新恢复。只保存已发送的问答和已发布样例的关联，不保存未发送的草稿。
+const cacheKey='wiki-demo-chat-v1'
+let storageWarning=false
+function saveChat(){
+ try{
+  // active（当前对话下标）、history（各版本对话）、versions（新增发布版本及其材料范围）
+  const history=sessions.map(s=>({v:s.v,m:s.m,name:s.name,pending:s.pending}))
+  const versions=runs.filter(r=>r.v>2).map(r=>({id:r.id,v:r.v,all:r.docs===full}))
+  sessionStorage.setItem(cacheKey,JSON.stringify({active:sessions.indexOf(current),history,versions}))
+ }catch{storageWarning=true}
+}
+function restoreChat(){
+ try{
+  const saved=JSON.parse(sessionStorage.getItem(cacheKey))
+  if(!saved)return
+  const added=saved.versions.map(r=>({id:r.id,v:r.v,docs:r.all?full:price,step:5}))
+  const restored=saved.history.map(s=>({...session(s.v),m:s.m,name:s.name,pending:s.pending}))
+  if(!restored[saved.active]||restored.some(s=>!Array.isArray(s.m)||![...added,...runs].some(r=>r.v===s.v)))return
+  runs.unshift(...added)
+  sessions.splice(0,sessions.length,...restored)
+  current=sessions[saved.active]
+ }catch{storageWarning=true}
+}
+const ver=()=>current.v, published=()=>runs.filter(x=>x.v), data=()=>published().find(x=>x.v===ver()).docs
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const same=()=>sessions.filter(x=>x.v===ver())
+function remember(){const t=document.querySelector('textarea');if(t)current.draft=t.value}
+let fromFindings=false
+function go(i,t=0,returnToFindings=false){remember();fromFindings=returnToFindings;page=i;topic=t;detail=null;drawer=null;render()}
+function selectSession(s){remember();current=s;page=4;drawer=null;render();bottom()}
+function fresh(){let s=same().find(x=>!x.m.length&&!x.draft);if(!s){s=session(ver());sessions.unshift(s)}selectSession(s)}
+function switchVersion(v){remember();current=sessions.find(s=>s.v===v);goVersion()}
+function goVersion(){topic=0;detail=null;drawer=null;render()}
+function bottom(){const a=document.querySelector('.talk');if(a)a.scrollTop=a.scrollHeight}
+const demoOptions=new URLSearchParams(location.search)
+function msg(k,text){
+ if(k===1&&!data().includes(8))k=5
+ current.m.push({k,text,natural:true,wikiFailure:demoOptions.get('answer')==='failed',wikiClarified:demoOptions.get('answer')==='clarify'});current.draft='';page=4;drawer=null
+ const i=current.m.length-1
+ current.pending={i,raw:false,start:Date.now(),preview:samplePreview(current.m[i],i,false)}
+ render();bottom()
+}
+// 静态原型用预设正文演示分段显示，不生成真实回答或引证。
+function samplePreview(m,i,raw){
+ if(raw)return rawExample(m.k).summary.replace(/\[\d+\]/g,'')
+ if(m.wikiFailure)return ''
+ if(m.wikiClarified)return '请明确所指的公告或财年。'
+ const sample=document.createElement('template')
+ sample.innerHTML=answer(m.k,i)
+ sample.content.querySelectorAll('button').forEach(el=>el.remove())
+ return sample.content.textContent.trim()
+}
+function partialPreview(job){
+ if(!job)return '模拟查证中…'
+ const fraction=Math.min(1,Math.max(0,(Date.now()-job.start-420)/1220))
+ const shown=Math.floor(job.preview.length*fraction)
+ return shown?'模拟生成中…\n'+job.preview.slice(0,shown):'模拟查证中…'
+}
+function stopPreview(){
+ remember()
+ const job=current.pending
+ if(!job)return
+ const m=current.m[job.i]
+ if(job.raw)m.rawStopped=true
+ else m.wikiStopped=true
+ delete current.pending
+ render()
+}
+function updatePreview(){
+ for(const s of sessions){
+  const job=s.pending
+  if(!job)continue
+  if(Date.now()-job.start<1800){
+   if(s===current&&page===4){
+    const text=partialPreview(job)
+    document.querySelectorAll('[data-answer-preview]').forEach(el=>{if(el.textContent!==text)el.textContent=text})
+   }
+   continue
+  }
+  if(job.raw){
+   const m=s.m[job.i]
+   m.rawFailed=job.attempt===1&&demoOptions.get('compare')==='failed'
+   m.compared=!m.rawFailed
+  }
+  delete s.pending
+  saveChat()
+  if(s===current&&page===4){remember();render();if(!job.raw)bottom()}
+ }
+}
+setInterval(updatePreview,120)
+function send(){
+ if(current.pending)return
+ const text=document.querySelector('textarea').value.trim();if(!text)return
+ const last=current.m.filter(m=>m.k>=0&&m.k!==5&&!m.wikiStopped&&!m.wikiFailure&&!m.wikiClarified).at(-1)?.k;
+ const mixed=/2025|25年/.test(text)&&/收入|营收/.test(text)&&/最终.*价|收购价|交割价/.test(text)
+ const k=/2026|26年/.test(text)&&/净利润/.test(text)?7:mixed?6:/2025|25年/.test(text)?2:/口径|利润|EBITDA/i.test(text)?1:/交割|哪天|完成/.test(text)?4:/最初|之前|原来/.test(text)&&[0,3,4].includes(last)?3:/收购|报价|价格|股价/.test(text)?0:5
+ msg(k,text)
+}
+// 仅嵌入样例已登记的中英行段。资料编号沿用本页清单下标。
+const excerpts={"1": [["5–15", "以下两个财年都在当年的 12 月 31 日结束。下表金额以百万美元计。括号表示亏损。\n\n|经营指标|2023 财年|2022 财年|\n|---|---:|---:|\n|营业收入|1,012.3|867.0|\n|净亏损|(7.1)|(252.2)|\n|经营活动产生的现金流量净额|231.1|164.2|\n|调整后息税折旧摊销前利润|235.4|147.5|\n|无杠杆自由现金流|241.0|165.6|\n\n年报第 7 项“管理层对财务状况和经营成果的讨论与分析”说明了关键绩效指标的计算方法，也列出了从美国通用会计准则下的数字调整到公司自定义指标的过程。"], ["1–7", "We generated in the years ended December 31, 2023 and 2022, respectively:\n•revenue of $1,012.3 million and $867.0 million;\n•net loss of $7.1 million and $252.2 million;\n•net cash provided by operating activities of $231.1 million and $164.2 million;\n•adjusted EBITDA of $235.4 million and $147.5 million; and\n•unlevered free cash flow of $241.0 million and $165.6 million.\nFor additional information about our non-GAAP financial measures, including reconciliations of the non-GAAP financial measures to the most directly comparable financial measures stated in accordance with U.S. Generally Accepted Accounting Principles (“GAAP”), see “Item 7. Management’s Discussion and Analysis of Financial Condition and Results of Operations, Key Performance Indicators and Non-GAAP Financial Measures.”"]], "4": [["63", "（i）下列股份不适用本项所述现金转换规则。第一类包括公司、买方各方及其任何子公司持有的股份，以及下列各方按下文所述滚存的公司普通股股份，即（i）Anthony Casalena（股东）、Anthony Casalena 2019 Family Trust（家族信托）、Anthony Casalena Revocable Trust（可撤销信托）及 Casalena Foundation（基金会，以上合称“卡萨莱纳方”），（ii）General Atlantic (SQRS II), L.P.（股东，以下简称“泛大西洋方”）及（iii）Accel Leaders 3 L.P.（股东）及其关联基金（合称“阿克塞尔方”）。以上所持及滚存股份统称“自有公司股份”。第二类为股东依据《特拉华州普通公司法》第 262 条就有关股份适当且有效地行使法定估价请求权而持有的公司普通股股份（以下简称“异议公司股份”）。除上述两类股份外，紧接生效时点之前已发行在外的每股公司普通股均将注销并消灭，自动转换为收取 44.00 美元现金的权利，不计利息（以下简称“每股价格”）。"], ["34–35", "(i) each share of Company common stock outstanding as of immediately prior to the Effective Time (other than shares held by the Company, the Buyer Parties and any of their subsidiaries and the shares of Company common stock rolled over by (i) Anthony Casalena, the Anthony Casalena 2019 Family Trust, the Anthony Casalena Revocable Trust and the Casalena Foundation (“Casalena”), (ii) General Atlantic (SQRS II), L.P. (“General Atlantic”) and (iii) Accel Leaders 3 L.P.\nand affiliated funds (“Accel”) as described below) (the “Owned Company Shares”) and shares of Company common stock held by stockholders who have properly and validly exercised their statutory rights of appraisal in respect of such shares in accordance with Section 262 of the DGCL (the “Dissenting Company Shares”)) will be cancelled and extinguished and automatically converted into the right to receive cash in an amount equal to $44.00, without interest thereon (the “Per Share Price”); and"]], "6": [["51", "2024 年 9 月 9 日，特拉华州公司 Squarespace, Inc.（以下简称“公司”）与特拉华州公司 Spaceship Purchaser, Inc.（以下简称“母公司”）及母公司的全资子公司、特拉华州公司 Spaceship Group MergerCo, Inc.（以下简称“合并子公司”，与母公司合称“买方各方”）签订了《经修订及重述的合并协议与计划》（以下简称“经修订及重述的合并协议”）。根据该协议的条款并在满足其中规定的条件的前提下，合并子公司将发出现金收购要约（以下简称“要约”），以每股 46.50 美元的价格购买公司全部发行在外的普通股（每股面值 0.0001 美元），不计利息，并扣缴任何适用的预扣税款。要约完成后，合并子公司将并入公司，公司作为存续公司继续存在（以下简称“合并”）。"], ["39", "On September 9, 2024, Squarespace, Inc., a Delaware corporation (the “Company”), entered into an Amended and Restated Agreement and Plan of Merger (the “A&R Merger Agreement”) with Spaceship Purchaser, Inc., a Delaware corporation (“Parent”), and Spaceship Group MergerCo, Inc., a Delaware corporation and wholly owned subsidiary of Parent (“Merger Sub”, and together with Parent, the “Buyer Parties”), providing for a cash tender offer by Merger Sub (the “Offer”) to purchase all of the outstanding shares of Company Common Stock, par value $0.0001 per share, at a price per share of $46.50, without interest and subject to any applicable withholding Taxes, and, following the completion of the Offer, a merger of Merger Sub with and into the Company, with the Company continuing as the surviving corporation (the “Merger”), on the terms and subject to the conditions set forth in the A&R Merger Agreement."]], "7": [["87", "在生效时点，紧接生效时点之前已发行且流通在外的每股股份均自动转换为持有人收取每股净额 46.50 美元现金的权利，不计利息，但须扣除任何适用的预扣税款（与本次要约支付的每股金额相同）。例外情形包括母公司在本次要约中已不可撤销地接纳购买的股份，以及合并协议指定的某些股份（包括滚存股份，以及持有人已根据《特拉华州普通公司法》第 262 条就该等股份适当且有效地行使法定估价请求权的股份）。"], ["56", "At the Effective Time, each Share issued and outstanding immediately prior to the Effective Time, other than Shares irrevocably accepted for purchase by Parent in the Offer and certain Shares specified in the Merger Agreement (including Rollover Shares and Shares as to which the holder thereof has properly and validly exercised their statutory rights of appraisal in respect of such Shares in accordance with Section 262 of the DGCL), were converted automatically into the right to receive $46.50 in cash, net to the holder of such Share in cash, without interest, but subject to any applicable withholding taxes (which is the same amount per Share paid in the Offer)."]], "8": [["6", "盈利方面，我们按信贷协议的定义估算，2023 财年合并口径息税折旧摊销前利润约为 2.52 亿美元。该定义允许在公司自身非公认会计准则指标的基础上额外加回若干项目。Squarespace（目标公司）披露的 2023 财年调整后息税折旧摊销前利润为 2.354 亿美元。这两项数字均不能与无杠杆自由现金流直接比较。投资者跨来源比较杠杆水平时，应在引用倍数前核对所用定义。"], ["6", "On profitability: we estimate FY2023 Consolidated EBITDA of approximately $252M on the Credit Agreement definition, which permits addbacks beyond the company's own non-GAAP measure. Squarespace's reported adjusted EBITDA for FY2023 was $235.4M. Neither figure is comparable to unlevered free cash flow. Investors comparing leverage math across sources should check which definition is in play before quoting a multiple."]]}
+function excerpt(i,english=false){
+ if(!excerpts[i])return ''
+ const [lines,text]=excerpts[i][Number(english)]
+ const toggle=btn(english?'查看中文正文':'查看英文正文','this.parentElement.outerHTML=excerpt('+i+','+!english+')','chip')
+ return '<section class="excerpt"><small>'+(i===1?'短版审阅稿 · ':'')+(english?'英文':'中文')+'第 '+lines+' 行 · 定位摘段</small>'+toggle+'<div>'+esc(text)+'</div></section>'
+}
+function fileBody(i){
+ const f=files[i],url=i<8?'https://www.sec.gov/Archives/edgar/data/1496963/'+paths[i]:'https://github.com/anthropics/claude-quickstarts/blob/main/managed-agents/knowledge-wiki/example_data/'+extra[i-8]
+ return '<h2>'+f[1]+'</h2><small>'+f[0]+' · '+f[2]+'</small><div class="note">'+f[3]+'</div>'+(excerpt(i)||'<p class="muted">仅展示摘要，未嵌入定位摘段。</p>')+'<a href="'+url+'" target="_blank" rel="noopener">查看英文原件 ↗</a>'
+}
+function openDoc(i){pop('V'+ver()+' · 资料详情',fileBody(i))}
+function listDocs(ids,action='openDoc'){return ids.map(i=>btn(icon(1)+files[i][1]+'<small>'+files[i][0]+'　›</small>',action+'('+i+')','line')).join('')}
+function chooseBuild(){if(timer)return viewRun(0);pop('新建构建任务','<p>仅模拟构建过程，资料不会上传。完成后可切换到新版本。</p>'+btn('现场小样 · 三份交易公告','confirmBuild(false)','line')+btn('完整案例 · 披露文件和模拟材料','confirmBuild(true)','line'))}
+function cancelRun(){
+ if(!timer)return
+ clearInterval(timer);timer=null;runs[0].cancelled=true;render()
+}
+function confirmBuild(all){
+ pop('确认构建资料','<p>本次将全量处理 '+(all?full:price).length+' 份内置资料。正式运行会将选定资料发给 DeepSeek（深度求索官方接口）。此原型不上传、不外发。</p>'+(all?full:price).map(i=>'<div>'+files[i][1]+'</div>').join('')+'<p><label><input type="checkbox" onchange="this.closest(\'dialog\').querySelector(\'.primary\').disabled=!this.checked"> 已核对范围，模拟确认外发</label></p><button class="primary" disabled onclick="build('+all+')">开始模拟构建</button>')
+}
+function build(all){if(timer)return;modal.close();const run={id:runs[0].id+1,v:null,docs:all?full:price,step:0};runs.unshift(run);viewRun(0);timer=setInterval(()=>{if(++run.step===5){run.v=published()[0].v+1;sessions.push(session(run.v));clearInterval(timer);timer=null}if(page===2)render()},1150)}
+function viewRun(i){go(2);detail=runs[i];render()}
+function reviewNotice(r){
+ if(!r?.unchecked?.length)return ''
+ return '<div class="unchecked-notice"><strong>部分资料未核查</strong>'+btn('查看未核查片段','reviewList('+r.id+')','chip')+'</div>'
+}
+function reviewList(id){
+ const r=runs.find(item=>item.id===id)
+ const rows=r.unchecked.map(x=>'<li><b>'+esc(files[x.doc][1])+'</b><div>批次 '+x.batch+' · 片段 '+x.fragment+' · 中文第 '+x.start+(x.start===x.end?'':'–'+x.end)+' 行 · 资料编号 d'+String(x.doc+1).padStart(4,'0')+'</div></li>')
+ pop('部分资料未核查','<p>静态样例，仅模拟未核查范围。正式页面按标准中文文本标明首尾行。</p><ul class="unchecked-list">'+rows.join('')+'</ul>')
+}
+function badge(r){return r.cancelled?'<span class="tag">已取消 · 未发布</span>':r.failed?'<span class="tag bad">失败 · 未发布</span>':r.v?'<span class="tag ok">已发布 · V'+r.v+'</span>'+(r.unchecked?.length?' <span class="tag">部分资料未核查</span>':''):'<span class="tag">构建中</span>'}
+function runList(){return runs.map((r,i)=>btn('<b>构建 #'+r.id+'</b>　'+(r.docs===full?'完整并购资料':'交易公告小样')+'<small>'+r.docs.length+' 份资料　'+badge(r)+'　›</small>','viewRun('+i+')','line')).join('')}
+function stageDetail(r,i){
+ const line=x=>'<div class="stageRow">'+x+'</div>'
+ if(i>r.step)return line('未执行')
+ if(i!==0&&i!==2)return line([null,'集中解疑一次 · 查证修订价格是否替代初始值',null,'独占整理 · 核对交易页、历史值及来源链接','核对归档、回读与核查范围后发布'][i])
+ const batches=r.docs===full?[[0,1,2,3],[4,5,6,7],[8,9]]:[price]
+ const complete=i<r.step
+ return line('模拟分批，仅示意并行与汇合，实际分批以构建计划为准。')+batches.map((ids,n)=>{
+  const fail=i===2&&(r.failed||r.unchecked?.some(x=>x.batch==='b'+String(n+1).padStart(4,'0')))
+  const status=fail?'补跑仍失败 · 未核查':complete?'已完成':r.cancelled?'已取消':r.failed?'已完成':'执行中'
+  return '<details class="stageRow" '+(innerWidth>700?'open':'')+'><summary>批次 '+'b'+String(n+1).padStart(4,'0')+' · '+status+'</summary>'+ids.map(id=>files[id][1]).join('、')+'<br><small>'+(i===0?'查找、写入与回读':'核对知识页与原文')+'</small></details>'
+ }).join('')+line(complete?'本阶段已汇合':r.failed||r.cancelled?'未通过汇合，停止后续阶段':'等待全部批次完成')
+}
+function runDetail(r){
+ const done=r.step===5;
+ return btn('← 全部构建记录','go(2)','link')+'<div class="row"><h1>构建 #'+r.id+'</h1>'+badge(r)+'</div><p>本次输入 '+r.docs.length+' 份　·　'+(r.v?'发布版本 V'+r.v:'没有可用版本')+'</p><div class="panel"><b>执行计划与进度</b><p>静态模拟 · 展开阶段查看批次与结果</p>'+steps.map((s,i)=>'<details class="entry" style="padding:12px 0;border-bottom:1px solid var(--line)"><summary style="cursor:pointer">'+(i<r.step?'✓ ':i===r.step?r.failed?'× ':'◉ ':'○ ')+s+'　<small>'+(i===2&&r.unchecked?.length?'部分资料未核查':i<r.step?'已完成':i===r.step?r.cancelled?'已取消':r.failed?'失败':'执行中':'未执行')+'</small></summary>'+desc[i]+stageDetail(r,i)+'</details>').join('')+'</div>'+(r.unchecked?.length?'<h2>构建报告</h2>'+reviewNotice(r)+'<p>已核查 8 / 10 个片段 · 模拟记录</p>':'')+(r.failed?'<div class="note">所有核查批次补跑后仍未返回结果，未发布。其他成功版本不受影响。</div>':done?btn('查看 V'+r.v+' 知识页面','switchVersion('+r.v+');go(3)','primary'):'')+(!done&&!r.failed&&!r.cancelled?btn('取消本次构建','cancelRun()','chip'):(r.failed||r.cancelled)&&!timer?btn('用相同资料重新构建','confirmBuild('+(r.docs===full)+')','primary'):'')+'<h2>本次构建材料</h2>'+r.docs.map(i=>'<div class="line">'+files[i][1]+'</div>').join('')
+}
+
+// 证据按回答绑定，检索页面与最终引用分别展示。
+const refs=[[7,4,6],[1,8],[],[4],[7],[],[7],[]]
+const citationState=verified=>verified?'引用来源已核验':'引用来源未完全核验'
+function wikiCites(m){return m.wikiStopped||m.wikiFailure||m.wikiClarified?[]:refs[m.k]||[]}
+function resultBadge(m){
+ const {k,natural}=m
+ const label=natural?citationState(wikiCites(m).length>0):k===6?'部分有据':k===2||k===7?'未找到依据':'有据'
+ return '<span class="tag">'+label+'</span> '
+}
+function answer(k,i){
+ const cite=n=>btn('['+(n+1)+']','panel('+i+','+refs[k][n]+')')
+ const natural=current.m[i].natural
+ const gapLink=natural?'':btn('查看待解决问题 →','go(3,2)','link')
+ switch(k){
+ case 0:return '最终收购价为 <b>每股 46.50 美元</b>，以现金支付。'+cite(0)+'<p>初始协议约定每股 44.00 美元。'+cite(1)+' 双方在 9 月修订协议，每股上调 2.50 美元。'+cite(2)+'</p>'
+ case 1:return '不能直接比较。公司披露的调整后息税折旧摊销前利润为 2.354 亿美元。'+cite(0)+' 模拟分析师快报采用信贷协议口径，估算约 2.52 亿美元，未经核实。'+cite(1)
+ case 7:return '<b>当前版本未覆盖 2026 财年净利润。</b><p>需补充该年度财务报告。</p>'+gapLink
+ case 6:return '最终收购价为<b>每股 46.50 美元</b>。'+cite(0)+'<p>2025 财年实际营业收入需补充该年度财务报告。</p>'+gapLink
+ case 2:return '<b>当前版本没有覆盖 2025 财年收入。</b><p>需要补充该年度的收入披露或经审计财务报告。'+(natural?'':'该问题已标记为问答发现。')+'</p>'+gapLink
+ case 3:return '最初为每股 44.00 美元，见 2024 年 5 月的并购公告。'+cite(0)
+ case 4:return '交易于 2024 年 10 月 17 日完成。'+cite(0)
+ default:return '静态原型没有对应的回答样例，尚未接入模型。'
+ }
+}
+function panel(i,mode){remember();drawer=mode===null?null:{i,mode};render()}
+function evidence(){
+ const {i,mode}=drawer,m=current.m[i],k=m.k
+ const back=btn('← 本次引用','panel('+i+',-1)','link')
+ let content='';
+ if(mode>=0)content=back+fileBody(mode)
+ if(mode===-1)content='<h2>本次回答引用</h2><p>'+esc(m.text)+'</p>'+(refs[k].length?refs[k].map((id,j)=>btn('['+(j+1)+'] '+files[id][1]+'<small>›</small>','panel('+i+','+id+')','line')).join(''):'<div class="note">没有找到可引用的依据，不能据此推断收入为零。</div>')+btn('查看 V'+ver()+' 全部原始资料 →','go(1)','link')
+ if(mode===-2)content='<h2>本次检索过程</h2><p>'+esc(m.text)+'</p><small>模拟工具记录 · 仅展示读取操作</small><div class="stack">'+['读取知识索引','定位 Squarespace 公司页面',k===7?'搜索 2026 财年净利润':k===6?'核对交割价格及财年范围':k===2?'搜索 2025 财年收入':k===1?'核对财务指标口径':'查找交易条款和生效日期',refs[k].length?'整理 '+refs[k].length+' 条引用':'未发现有效依据'].map(t=>'<div class="entry">'+t+'</div>').join('')+'</div>'+back
+ if(mode===-4){
+  const c=rawExample(k)
+   content='<section class="mobile-knowledge"><h2><span class="logo" aria-hidden="true"></span>知识库回答</h2>'+wikiReply(m,i)+'</section><section class="raw-comparison"><h2>原文对照</h2><p>'+esc(m.text)+'</p>'
+  if(m.compared){
+   const paragraph=esc(c.summary).replace(/\[([1-9]\d*)\]/g,(mark,index)=>c.cite[index-1]===undefined?mark:btn(mark,'openDoc('+c.cite[index-1]+')','chip'))
+   content+='<span class="tag">'+(m.natural?citationState(c.cite.length>0):c.state)+'</span><div class="note">'+paragraph+'</div><h2>本侧引用</h2>'+(c.cite.map((id,n)=>btn('['+(n+1)+'] '+files[id][1],'openDoc('+id+')','line')).join('')||'无可引用依据')+'<h2>仅检索</h2>'+(listDocs(recordedReads(c).filter(id=>data().includes(id)&&!c.cite.includes(id)))||'无')
+  }else if(m.rawStopped||m.rawFailed){
+   content+=(m.rawStopped?'<p>已停止生成。</p>':'<p class="note" role="alert">模拟定位 · 原文检索第 2 次调用未返回有效游标。</p>')+comparisonButton(m.rawStopped?'重新对照':'重试对照','compareTurn('+i+')',Boolean(current.pending))
+   }else content+='<p data-answer-preview style="white-space:pre-wrap">'+esc(partialPreview(current.pending))+'</p>'+btn('停止对照','stopPreview()','chip')
+  content+='</section>'
+ }
+ if(mode===-3)content='<h2>资料摘要 · 可进入英文原件</h2>'+(refs[k].map(id=>'<div class="note">'+files[id][3]+'</div>'+btn(files[id][1]+' ↗','panel('+i+','+id+')','link')).join('')||'未找到对应披露。')
+ return '<div class="side"><div class="tools row"><b>V'+ver()+' · 回答 '+(i+1)+'</b>'+btn('收起　×','panel(0,null)','chip')+'</div>'+content+'</div>'
+}
+// 只选中当前回答对应的面板。单份引用详情属于“查看证据”。
+function manageChat(){
+ remember()
+ pop('管理当前会话','<label>会话名称<input id="rename" maxlength="60"></label><div class="row">'+btn('删除会话','confirmDelete()','link')+btn('保存名称','renameChat()','primary')+'</div>')
+ modal.querySelector('input').value=current.name||current.m[0]?.text.slice(0,60)||'新对话'
+}
+function renameChat(){
+ const name=modal.querySelector('input').value.trim()
+ if(!name)return
+ current.name=name;modal.close();render()
+}
+function confirmDelete(){
+ if(current.pending)return pop('暂时无法删除','<p>请先停止生成或等待当前回答结束。</p>')
+ pop('删除当前会话？','<p>将移除本次对话、会话资料关联和问答缺口。知识版本和原始资料会保留。</p><div class="row">'+btn('取消','modal.close()')+btn('确认删除','removeChat()','primary')+'</div>')
+}
+function removeChat(){
+ const v=ver()
+ sessions.splice(sessions.indexOf(current),1)
+ current=sessions.find(s=>s.v===v)||session(v)
+ if(!sessions.includes(current))sessions.unshift(current)
+ modal.close();drawer=null;render()
+}
+// 原文模拟记录仅用于交互评审。每轮单独列出阅读范围与引用，知识页命中不推算为读过原文。
+const comparisons=[
+ {state:'有据',read:[4,5,6,7],cite:[4,6,7],summary:'初始公告为每股 44 美元。[1][1] 修订和交割公告均为每股 46.50 美元。[2][3]'},
+ {state:'有据',read:[1,8,9],cite:[1,8],summary:'年报与模拟快报使用不同定义，不能直接比较。[1][2]'},
+ {state:'未找到依据',read:[0,1,3],cite:[],summary:'本次导入的原文中未找到该年度收入，需补充 2025 财年报告。'},
+ {state:'有据',read:[4,6],cite:[4],summary:'初始公告列明每股 44 美元。[1]'},
+ {state:'有据',read:[6,7],cite:[7],summary:'交割公告日期为 2024 年 10 月 17 日。[1]'},
+ null,
+ {state:'部分有据',read:[7,1],cite:[7],summary:'交割公告确认每股 46.50 美元。[1] 当前资料未覆盖 2025 财年实际营业收入，需查该年度报告。'},
+ {state:'未找到依据',read:[0,1,3],cite:[],summary:'本次导入的原文中未找到 2026 财年净利润，需补充该年度报告。'}
+]
+const noRawExample={state:'未找到依据',read:[],cite:[],summary:'请补充所指资料或事项，以便核对原文。'}
+function rawExample(k){return comparisons[k]||noRawExample}
+// 静态演示只模拟缺少一条年报检索记录，不影响已确认引用和版本资料。
+const incompleteDemo=demoOptions.get('trace')==='incomplete'
+function recordedReads(c){return c.read.filter(id=>!incompleteDemo||id!==0||c.cite.includes(id))}
+function sourceUses(){
+ const byId=new Map()
+ function add(id,i,side,cited){
+  if(!data().includes(id))return
+  if(!byId.has(id))byId.set(id,{id,cited:false,uses:[]})
+  const doc=byId.get(id)
+  doc.cited ||= cited
+  doc.uses.push({i,side,cited})
+ }
+ current.m.forEach((m,i)=>{
+  if(!isPending(i))wikiCites(m).forEach(id=>add(id,i,'知识',true))
+  const c=rawExample(m.k)
+  if(m.compared)recordedReads(c).forEach(id=>add(id,i,'原文',c.cite.includes(id)))
+ })
+ return [...byId.values()]
+}
+function showSources(filter=0){
+ remember()
+ const docs=sourceUses(),cited=docs.filter(d=>d.cited).length
+ const incomplete=incompleteDemo&&current.m.some(m=>m.compared&&[2,7].includes(m.k)&&data().includes(0))
+ const warning=incomplete?'<p class="note" role="status">部分检索记录不完整，仅展示已确认的资料，实际检索范围可能更大。</p>':''
+ const tabs=[(incomplete?'已记录 ':'全部 ')+docs.length,'已引用 '+cited,'仅检索 '+(docs.length-cited)]
+ const rows=docs.filter(d=>!filter||d.cited===(filter===1)).map(d=>
+  '<div class="sourceRow"><div class="row"><b>'+files[d.id][1]+'</b>'+btn('查看资料 ›','sourceDetail('+d.id+','+filter+')','link')+'</div>'+
+  d.uses.map(u=>btn('第 '+(u.i+1)+' 轮 · '+u.side+' · '+(u.cited?'引用':'检索'),'jumpTurn('+u.i+','+(u.side==='原文')+')','chip')).join('')+'</div>').join('')
+ pop('会话资料 · V'+ver(),warning+'<p class="muted">汇总当前会话的所有轮次。同一份资料只列一次，引用优先。仅阅读知识页不算检索原文。</p><nav>'+tabs.map((t,i)=>btn(t,'showSources('+i+')',i===filter?'active':'')).join('')+'</nav>'+(rows||'<p>暂无符合条件的已确认记录。</p>'))
+}
+function sourceDetail(id,f){pop('资料详情',btn('← 返回会话资料','showSources('+f+')','link')+fileBody(id))}
+function jumpTurn(i,raw){
+ modal.close();panel(i,raw?-4:-1)
+ document.querySelectorAll('.bubble')[i].scrollIntoView({block:'start'})
+}
+function compareTurn(i){
+ if(current.pending?.raw&&current.pending.i===i)return panel(i,-4)
+ if(!current.m[i].compared){
+  if(current.pending)return pop('正在生成','<p>请先停止生成或等待回答完成。</p>')
+  current.m[i].rawStopped=false
+  current.m[i].rawFailed=false
+  // 每次手动发起独立计次，静态预览不生成真实服务端流编号。
+  const attempt=(current.m[i].rawAttempt||0)+1
+  current.m[i].rawAttempt=attempt
+   current.pending={i,raw:true,start:Date.now(),attempt,preview:samplePreview(current.m[i],i,true)}
+ }
+ panel(i,-4)
+ document.querySelectorAll('.bubble')[i].scrollIntoView({block:'start'})
+}
+function comparisonButton(label,action,disabled,selected=false){
+ return '<button class="chip" aria-pressed="'+selected+'" onclick="'+action+'"'+(disabled?' disabled':'')+'>'+label+'</button>'
+}
+function answerActions(i){
+ const m=current.m[i]
+ const running=current.pending?.raw&&current.pending.i===i
+ const canView=running||m.compared||m.rawStopped||m.rawFailed
+ const selected=drawer?.i===i?(drawer.mode>=0?-1:drawer.mode):null
+ const evidenceActions=wikiCites(m).length?[[-1,'查看证据'],[-2,'检索过程'],[-3,'核对资料']]:[]
+ const link=canView?'panel('+i+','+(selected===-4?'null':'-4')+')':'compareTurn('+i+')'
+ return evidenceActions.map(([mode,label])=>comparisonButton(label,'panel('+i+','+mode+')',false,selected===mode)).join('')+
+  comparisonButton(running?'查看生成中的对照':m.compared?'查看对照结果':canView?'查看对照状态':'原文对照',link,!canView&&Boolean(current.pending),selected===-4)
+}
+function isPending(i){return current.pending?.i===i&&!current.pending.raw}
+function wikiReply(m,i){
+ if(isPending(i))return '<p data-answer-preview style="white-space:pre-wrap">'+esc(partialPreview(current.pending))+'</p>'
+ if(m.k<0||m.wikiStopped)return '已停止生成。'
+ if(m.wikiFailure)return '<p class="note" role="alert">模拟定位 · 知识检索第 2 次调用未返回有效游标。</p>'
+ if(m.wikiClarified)return resultBadge(m)+'请明确所指的公告或财年。'
+ return resultBadge(m)+answer(m.k,i)
+}
+function chatView(){
+ const history=current.m.map((m,i)=>'<div class="bubble">'+esc(m.text)+'</div><b><span class="logo" aria-hidden="true"></span>知识库回答</b><div class="reply">'+wikiReply(m,i)+'</div>'+(isPending(i)?'':answerActions(i))).join('')
+ const action=current.pending?btn('停止生成','stopPreview()','primary'):'<button class="send" aria-label="发送问题" onclick="send()" disabled>↑</button>'
+ return '<div class="chatgrid '+(drawer?'':'solo')+'"><div class="chat"><div class="talk">'+(history||'<h1>想核对哪条并购信息？</h1><p>本次对话使用 V'+ver()+'。</p>')+'</div><div class="compose"><textarea rows="2" aria-label="输入问题" placeholder="输入你的问题…" onkeydown="if(event.key===&quot;Enter&quot;&&!event.isComposing&&!event.shiftKey){event.preventDefault();send()}"></textarea><div class="row"><small>V'+ver()+' · 静态样例回放</small>'+action+'</div></div></div>'+(drawer?evidence():'')+'</div>'
+}
+// 只汇总按旧格式保存的缺口。当前模拟自然回答没有结构化问答缺口。
+function gaps(){
+ return same().flatMap(s=>s.m.flatMap((m,i)=>{
+  if(m.natural||![2,6,7].includes(m.k)||(s.pending?.i===i&&!s.pending.raw))return []
+  const title=m.k===6?'2025 财年实际营业收入':m.text
+  return [{s,i,title,year:m.k===7?'2026':'2025'}]
+ }))
+}
+function gapRow({s,i,title,year}){
+ const name=s.name||s.m[0].text
+ return '<section class="gapRow"><small>问答发现 · '+esc(name)+' · 第 '+(i+1)+' 轮</small><h2>'+esc(title)+'</h2><p>需补充 '+year+' 财年年度报告。</p><p class="muted">'+(s.m[i].compared?'原文对照已完成 · 保留知识侧缺口':s.pending?.raw&&s.pending.i===i?'原文对照进行中':s.m[i].rawStopped?'原文对照已停止':'尚未对照')+'</p>'+btn('返回原会话整轮 →','returnGap('+sessions.indexOf(s)+','+i+')','link')+'</section>'
+}
+function returnGap(index,i){
+ const s=sessions[index]
+ if(!gaps().some(g=>g.s===s&&g.i===i)){render();return}
+ selectSession(s)
+ const target=document.querySelectorAll('.talk .bubble')[i]
+ target.classList.add('located')
+ target.tabIndex=-1
+ target.focus({preventScroll:true})
+ target.scrollIntoView({block:'center'})
+}
+function findKnowledge(text){
+ const q=text.trim().toLowerCase()
+ const items=['交易条款 · 价格与交割时间线',data()===full?'财务指标 · 披露与估算口径':'','待解决问题'+(gaps().length?' · '+gaps().map(g=>g.title).join('、'):''),'风险与冲突']
+ document.getElementById('matches').innerHTML=q?(items.map((t,i)=>t.toLowerCase().includes(q)?btn(i===2?'待解决问题 · '+gaps().length:t,'go(3,'+i+')','line'):'').join('')||'<p>未找到匹配的知识标题。</p>'):''
+}
+function wiki(){
+ const issues=gaps()
+ const tabs=['交易条款','财务指标','待解决问题','风险与冲突']
+ let body=''
+ if(topic===0)body=(fromFindings?btn('← 返回构建发现','go(3,2)','link'):'')+'<h2>每股现金对价</h2><div class="price">$46.50 <small>美元 / 股</small></div><div class="stack">'+price.map(i=>'<div class="entry"><small>'+files[i][0]+'</small><br>'+files[i][3]+'<br>'+btn('查看证据 ['+(price.indexOf(i)+1)+'] · '+files[i][1],'openDoc('+i+')','link')+'</div>').join('')+'</div>'
+ if(topic===1)body=data()===full?'<h2>调整后息税折旧摊销前利润</h2><p>公司披露 2.354 亿美元。模拟快报采用另一口径，估算约 2.52 亿美元。</p>'+listDocs([1,8]):'当前小样只含交易公告，未收录年度财报。'
+ if(topic===2)body=(issues.length?issues.map(gapRow).join(''):'<p>本版本暂无问答发现的缺口。</p>')+'<hr><h2>构建发现</h2><details open><summary>构建疑问 · 修订公告</summary><p class="muted">已解决 · 初始报价是否仍有效？修订后每股 46.50 美元，原报价仅作历史值。</p>'+btn('查看交易条款 →','go(3,0,true)','link')+btn('核对修订公告 [1]','openDoc(6)','chip')+'</details><p class="muted">问答缺口独立展示，不写回知识库。</p>'
+ if(topic===3)body='<h2>核查提示</h2><p>初始报价已由修订协议替代，不能作为最终对价。</p>'+btn('查看交易条款 →','go(3,0)','link')+(data()===full?'<p>财务指标存在口径差异，不应直接判定为数据冲突。</p>'+btn('查看财务指标 →','go(3,1)','link'):'')
+ return '<input class="search" type="search" placeholder="搜索本版知识标题或关键词" aria-label="搜索知识" oninput="findKnowledge(this.value)"><div id="matches"></div><nav>'+tabs.map((name,i)=>btn(name+(i===2&&issues.length?' · '+issues.length:''),'go(3,'+i+')',i===topic?'active':'')).join('')+'</nav><div class="panel">'+body+'</div>'
+}
+
+function bodyView(){
+ if(page===4)return chatView()
+ const r=published().find(x=>x.v===ver())
+ let body='<h1>'+pages[page]+'</h1>'
+ if(page===0)body+='<h2>Squarespace 私有化</h2><p>V'+ver()+' 由构建 #'+r.id+' 发布。切换版本后，资料、知识和对话随之切换。</p>'+btn('原始资料 · '+data().length+' 份　→','go(1)','line')+btn('查看本版本构建过程　→','viewRun('+runs.indexOf(r)+')','line')+btn('每股收购价格变更　→','go(3)','line')+(gaps().length?btn('待解决问题 · '+gaps().length+' 条　→','go(3,2)','line'):'')+btn('进入智能问答','go(4)','primary')
+ if(page===1)body+='<p>V'+ver()+' 全部 '+data().length+' 份材料 · 来自构建 #'+r.id+'。单条回答的引用请在智能问答中点“查看证据”。</p>'+listDocs(data())
+ if(page===2)body=detail?runDetail(detail):body+'<p>所有版本的构建任务，含未发布记录。提问只检索已有知识，不触发构建。</p>'+runList()
+ if(page===3)body+=(gaps().length&&topic!==2?btn('查看待解决问题 · '+gaps().length+' 条 →','go(3,2)','chip key'):'')+wiki()
+ return '<div class="wrap">'+body+'</div>'
+}
+function render(){
+ saveChat()
+ const top=document.querySelector('.talk')?.scrollTop||0
+ const sideTop=document.querySelector('aside')?.scrollTop||0
+ const scope=page===2?'全部版本 · 构建记录':'V'+ver()+' · '+['版本概览','全部资料','构建记录','知识与待解问题','当前会话'][page]
+ const notice=[0,3,4].includes(page)?reviewNotice(published().find(r=>r.v===ver())):''
+ const choices=published().map((r,i)=>'<option value="'+r.v+'" '+(r.v===ver()?'selected':'')+'>'+(r.unchecked?.length?'部分资料未核查 · ':'')+'V'+r.v+' · '+(r.docs===full?'完整资料':'交易小样')+(i?'':'（最新）')+'</option>').join('')
+ const history=same().map(s=>btn(s.name||s.m.length?esc(s.name||s.m[0].text):'新对话','selectSession(sessions['+sessions.indexOf(s)+'])','recent '+(page===4&&s===current?'selected':''))).join('')
+ app.innerHTML='<aside><div class="brand row"><span><span class="logo" aria-hidden="true"></span>知识库</span>'+btn('×','remember();render()','mini')+'</div>'+btn('＋　新建构建任务','chooseBuild()','primary')+'<label class="sidebarTitle" for="version">知识库版本</label><select id="version" onchange="switchVersion(+this.value)">'+choices+'</select><div class="sidebarTitle">工作空间</div>'+pages.map((n,i)=>btn(icon(i)+n,'go('+i+')',i===page?'on':'')).join('')+btn('＋　新建对话','fresh()','plus')+'<div class="sidebarTitle">V'+ver()+' · 最近对话</div>'+history+'<footer style="margin-top:auto">静态交互原型 · 样例回放</footer></aside><main class="'+(page===4&&notice?'review-chat':'')+'"><header><div class="row">'+btn('☰','document.querySelector(&quot;aside&quot;).classList.toggle(&quot;open&quot;)','mini')+'<span class="hdname">并购尽调　/　Squarespace　/　</span>'+pages[page]+'</div><span class="scope">'+scope+'</span>'+(page===4?'<div class="actions">'+btn('会话资料','showSources()','chip')+btn('管理','manageChat()')+'</div>':'')+'<span class="tag">样例回放</span></header>'+notice+bodyView()+'</main>'
+ document.querySelector('aside').scrollTop=sideTop
+ if(storageWarning)document.querySelector('.scope').textContent='浏览器存储不可用，刷新可能丢失对话'
+ if(page===4){
+  const input=document.querySelector('.compose textarea'),submit=document.querySelector('.compose .send')
+  input.value=current.draft
+  const update=()=>{current.draft=input.value;if(submit)submit.disabled=!input.value.trim()}
+  input.oninput=update
+  update()
+  document.querySelector('.talk').scrollTop=top
+ }
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!modal.open){remember();drawer=null;render()}})
+restoreChat()
+render()
+bottom()
+</script></html>

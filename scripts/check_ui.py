@@ -37,11 +37,42 @@ def click(page: Page, label: str) -> None:
     page.get_by_role("button", name=label, exact=True).first.click()
 
 
+def choose_sample(page: Page) -> None:
+    with page.expect_file_chooser():
+        click(page, "上传文档")
+    click(page, "内置案例")
+
+
+def check_upload(browser: Browser) -> None:
+    fixture = DemoFixture(published=True)
+    with scenario(browser, fixture, "上传文档与追加资料") as page:
+        form = page.locator(".build-form")
+        submit = form.get_by_role("button", name="开始构建", exact=True)
+        for action in ("上传文档", "添加文档"):
+            if action == "添加文档":
+                click(page, "原始资料")
+            with page.expect_file_chooser() as event:
+                click(page, action)
+            assert event.value.is_multiple()
+            event.value.set_files([{"name": name, "mimeType": "text/plain", "buffer": "合成资料".encode()}
+                                   for name in ("制度.txt", "说明.md")])
+            expect(form.locator(".file-row")).to_have_count(2)
+            if action == "添加文档":
+                expect(form.locator(".build-kept-list input").first).to_be_checked()
+            expect(submit).to_be_disabled()
+            form.get_by_label("我确认清单内资料均可外发").check()
+            expect(submit).to_be_enabled()
+            form.get_by_role("button", name="移除").first.click()
+            expect(submit).to_be_disabled()
+            click(page, "取消")
+        assert not any(key.startswith("POST") for key in fixture.calls)
+
+
 def check_build(browser: Browser) -> None:
     fixture = DemoFixture(published=False)
     with scenario(browser, fixture, "构建断线恢复") as page:
         expect(page.get_by_role("heading", name="暂无已发布版本")).to_be_visible()
-        click(page, "新建构建任务")
+        choose_sample(page)
         page.locator(".build-form select").select_option("demo")
         submit = page.get_by_role("button", name="开始构建", exact=True)
         expect(submit).to_be_disabled()
@@ -51,7 +82,8 @@ def check_build(browser: Browser) -> None:
         page.screenshot(path=OUTPUT / "模拟-核对外发.png")
         submit.evaluate("(button) => { button.click(); button.click() }")
         expect(page.get_by_text("规划校验失败", exact=False).first).to_be_visible()
-        expect(page.get_by_text("失败阶段 · 构建规划")).to_be_visible()
+        expect(page.get_by_text("最后记录阶段 · 构建规划")).to_be_visible()
+        expect(page.locator('.build-stage-orb[data-alarm]')).to_be_visible()
         expect(page.locator('#build-usage-title')).to_be_visible()
         expect(page.locator('[data-usage-budget]')).to_have_count(0)
         assert fixture.calls["POST runs"] == fixture.calls["GET runs/r1/events"] == 1
@@ -123,7 +155,7 @@ def check_usage(browser: Browser) -> None:
 
     live = UsageFixture(published=False)
     with scenario(browser, live, "构建用量-部分回执与取消") as page:
-        click(page, "新建构建任务")
+        choose_sample(page)
         page.locator(".build-form select").select_option("demo")
         page.get_by_label("我确认清单内资料均可外发").check()
         click(page, "开始构建")
@@ -136,7 +168,7 @@ def check_usage(browser: Browser) -> None:
         toggle = panel.locator('button[aria-controls="build-usage-roles"]')
         toggle.click()
         live.advance.set()
-        expect(page.get_by_text("#2 · 合成工具已回读，未产生新调用。", exact=True)).to_be_visible()
+        expect(page.get_by_text("合成工具已回读，未产生新调用。", exact=True)).to_be_visible()
         assert live.resumed.wait(8), "等待断线重连超时"
         expect(budget).to_contain_text("4,416 / 320,000")
         expect(toggle).to_have_attribute("aria-expanded", "false")
@@ -219,8 +251,13 @@ def check_interleaved(browser: Browser) -> None:
         fixture = InterleavedFixture(published=True)
         with scenario(browser, fixture, f"交错补跑-{width}", width) as page:
             page.get_by_text("查看本版本构建过程", exact=True).click()
-            expect(page.locator(".build-stage")).to_have_count(2)
-            stage = page.locator(".build-stage").filter(has=page.get_by_role("heading", name="核查", exact=True))
+            expect(page.locator(".build-stage-pin")).to_have_count(5)
+            click(page, "查看提取阶段")
+            stage = page.locator(".build-phase-panel")
+            expect(stage.get_by_role("heading", name="知识提取")).to_be_visible()
+            expect(stage.locator(".build-batches details")).to_have_count(2)
+            click(page, "查看核查阶段")
+            expect(stage.get_by_role("heading", name="知识核查")).to_be_visible()
             expect(stage.locator("summary")).to_have_text(["批次 b0001 · 已完成", "批次 b0002 · 已完成"])
             group = stage.locator("details").first
             if width == 390:
@@ -280,10 +317,12 @@ def ask(page: Page) -> None:
     question = page.locator("textarea").first
     if not question.is_visible():
         click(page, "新建对话")
-    question.fill(sample("ask_question")["question"])
     submit = page.get_by_role("button", name="发送问题")
+    expect(page.locator(".compose input[type=checkbox]")).to_have_count(0)
+    question.fill("   ")
     expect(submit).to_be_disabled()
-    page.get_by_label("我确认问题可外发").check()
+    question.fill(sample("ask_question")["question"])
+    expect(submit).to_be_enabled()
     submit.click()
 
 
@@ -315,11 +354,16 @@ def check_interrupted(browser: Browser) -> None:
     fixture.broken_receipt = True
     with scenario(browser, fixture, "受理回执截断") as page:
         expect(page.get_by_role("heading", name="暂无已发布版本")).to_be_visible()
-        click(page, "新建构建任务")
+        choose_sample(page)
         page.locator(".build-form select").select_option("demo")
         page.get_by_label("我确认清单内资料均可外发").check()
         click(page, "开始构建")
         expect(page.get_by_text("回执待核实", exact=False).first).to_be_visible()
+        expect(page.get_by_label("我确认清单内资料均可外发")).to_be_disabled()
+        click(page, "上传文件")
+        click(page, "内置案例")
+        expect(page.get_by_label("我确认清单内资料均可外发")).to_be_disabled()
+        expect(page.get_by_role("button", name="开始构建")).to_be_disabled()
         assert fixture.calls["GET runs"] >= 2
         assert fixture.calls["POST runs"] == 1
 
@@ -331,7 +375,7 @@ def check_recovery(browser: Browser) -> None:
         fixture.refuse_snapshot = not cancel
         with scenario(browser, fixture, "安全取消" if cancel else "断线拒绝与手工读取") as page:
             expect(page.get_by_role("heading", name="暂无已发布版本")).to_be_visible()
-            click(page, "新建构建任务")
+            choose_sample(page)
             page.locator(".build-form select").select_option("demo")
             page.get_by_label("我确认清单内资料均可外发").check()
             click(page, "开始构建")
@@ -343,7 +387,8 @@ def check_recovery(browser: Browser) -> None:
             else:
                 expect(page.get_by_text("构建连接已关闭", exact=False)).to_be_visible()
                 click(page, "重新读取构建状态")
-                expect(page.get_by_text("失败阶段 · 构建规划")).to_be_visible()
+                expect(page.get_by_text("最后记录阶段 · 构建规划")).to_be_visible()
+                expect(page.locator('.build-stage-orb[data-alarm]')).to_be_visible()
                 assert fixture.calls["GET runs/r1"] == 3
             assert fixture.calls["POST runs"] == 1
     fixture = DemoFixture(published=True)
@@ -370,6 +415,7 @@ if __name__ == "__main__":
             "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         ])
         try:
+            check_upload(chrome)
             check_build(chrome)
             check_usage(chrome)
             check_knowledge(chrome)
