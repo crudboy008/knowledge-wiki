@@ -4,7 +4,6 @@ from unittest import TestCase
 
 from backend.tests import test_knowledge_shared as fixtures
 from backend.wiki.runtime.files import FileTools
-from backend.wiki.runtime.knowledge_editor import HEADER_LINES
 from backend.wiki.runtime.loop import ToolLoop
 from backend.wiki.runtime.protocol import JsonObject, ToolCall, tool_content
 from backend.wiki.runtime.schema import parse_arguments
@@ -17,6 +16,7 @@ class EditRangeFeedbackTests(TestCase):
         self.scenario.setUp()
         self.key = self.scenario.seed()
         self.before = self.scenario.worker._pages[self.key]
+        self.header_end = self.before.lines.index("---", 1) + 1
         self.last = len(self.before.lines)
         _, self.tools = self.scenario.open("organizer")
 
@@ -32,7 +32,7 @@ class EditRangeFeedbackTests(TestCase):
             ({"start": self.last}, "只提供了"),
             ({"end": self.last}, "只提供了"),
             ({"start": self.last, "end": self.last - 1}, "起行晚于末行"),
-            ({"start": 1, "end": self.last}, "不可覆盖的页首"),
+            ({"start": 1, "end": self.last}, "请使用正式文件编辑工具修订页首"),
             ({"start": self.last + 1, "end": self.last + 1}, "超出当前页末行"),
         )
         for positions, reason in cases:
@@ -46,7 +46,7 @@ class EditRangeFeedbackTests(TestCase):
                 self.assertEqual(self.scenario.worker._pages[self.key], self.before)
                 next_action = rejected["next_action"]
                 assert isinstance(next_action, dict)
-                self.assertEqual(next_action["页首末行"], HEADER_LINES)
+                self.assertEqual(next_action["页首末行"], self.header_end)
                 self.assertEqual(next_action["当前页末行"], self.last)
                 for key in ("追加参数示意", "单行替换参数示意"):
                     shape = next_action[key]

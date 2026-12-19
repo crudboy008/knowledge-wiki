@@ -9,10 +9,12 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from hashlib import sha256
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from typing import Literal, Protocol, cast
 from uuid import uuid4
+
+from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from . import schema
 from .protocol import ROLES, Json, JsonObject, LineRangeFailure, Role, RuntimeFailure, Scope, tool_content
@@ -45,14 +47,37 @@ class LookupDenied(RuntimeFailure):
     def __init__(self, reason: Literal[
         "page", "cursor", "cursor_unknown", "cursor_query", "scope", "raw_document", "raw_batch", "raw_span",
         "edit_target", "edit_missing", "edit_evidence", "create_scope", "source_scope",
-        "organizer_edit", "fragment", "issue",
+        "organizer_edit", "fragment", "issue", "file",
     ]) -> None:
         self.reason = reason  # 拒绝发生的查询种类，不携带请求参数。
         super().__init__("FORBIDDEN")
 
 
 class ReadWindowFull(RuntimeFailure):
-    """本轮消息容纳不下完整的查读正文。本次不产生已读凭据。"""
+    """本次读取需缩小窗口或分轮提交，尚未产生已读凭据。"""
+
+    def __init__(self, detail: str | None = None, retry: JsonObject | None = None) -> None:
+        self.detail = detail
+        self.retry = retry  # 已核对的可重读位置及授权行段。
+        super().__init__("INVALID_ARGUMENT")
+
+
+class InvalidInquiryPath(RuntimeFailure):
+    """相对目录或通配式不合法，拒绝将其解释为系统路径。"""
+
+    def __init__(self) -> None:
+        super().__init__("INVALID_ARGUMENT")
+
+
+class InvalidSearchPattern(RuntimeFailure):
+    """正则无效或超出引擎限制，不携带原始表达式。"""
+
+    def __init__(self) -> None:
+        super().__init__("INVALID_ARGUMENT")
+
+
+class SearchQueryTooLarge(RuntimeFailure):
+    """搜索词超过当前工具可查读的内容容量。"""
 
     def __init__(self) -> None:
         super().__init__("INVALID_ARGUMENT")
@@ -70,7 +95,7 @@ class ResolutionFailure(RuntimeFailure):
 
     def __init__(self, reason: Literal[
         "receipts", "citations", "wiki_first", "resolved_fields", "target_category",
-        "unread_fact", "missing_needed", "open_fields", "choose_rows",
+        "unread_fact", "missing_needed", "open_fields", "choose_rows", "prior_verdict", "empty_lookup",
     ]) -> None:
         self.detail = {
             "receipts": "查读回执无效或在本项重复。请从本次尝试已收到的搜索或按行读取结果中，逐字复制与本项有关的 "
@@ -82,6 +107,8 @@ class ResolutionFailure(RuntimeFailure):
             "unread_fact": "所填回执未覆盖目标页中含此引证的行。请按行读取并复制对应回执和证据编号。",
             "choose_rows": "请在 rows（正文行号列表）中指定目标页上确实支持原结论的已读行号，每行须有对应引证。",
             "missing_needed": "材料不足时请填写需要补齐的具体文件、条款或披露信息。",
+            "prior_verdict": "该项已有查证结论。请依据查读回执更正结论，未处理不能覆盖已有查证。",
+            "empty_lookup": "当前只有知识搜索位置或空结果，请查读相关正文或查找授权原文后说明材料缺口。",
             "open_fields": "未处理的疑问请将查读回执和证据编号均传空列表。",
         }[reason]  # 可回填给模型的固定中文纠正提示。
         super().__init__("INVALID_ARGUMENT")
@@ -178,6 +205,8 @@ class PageInfo:
     title: str  # 页面规范名称
     aliases: tuple[str, ...] = ()  # 页面已确认别名
     source_segment: int | None = None  # 原文分段序号，非分段资料为空。拆知识续页不改变原文归属。
+    entity_type: str | None = None  # 知识规范页首的实体类型，未登记时省略。
+    description: str | None = None  # 模型编写的页面用途，旧档缺省时为空。
 
 
 @dataclass(frozen=True)
@@ -214,6 +243,9 @@ class Issue:
     resolution_trace: str | None = field(default=None, repr=False)  # 处置时查读的资源与行段，和模型原话分开。
 
     linked_citations: tuple[str, ...] = ()  # 改写后由模型重新选择的证据，保留原处置引证。
+    resolution_calls: tuple[str, ...] = ()  # 支持原处置的上游工具调用编号。
+    question_part: str | None = None  # 整理模型指定的同资料疑问分册。
+    review_required: bool = False  # 回链无法定位且原处置仍可追溯时标记为待复核。
 
     def payload(self) -> JsonObject:
         return {
@@ -224,14 +256,23 @@ class Issue:
             "related_issue": self.related_issue, "resolution_citations": list(self.resolution_citations),
             "resolution_needed": self.resolution_needed,
             **({"linked_citations": list(self.linked_citations)} if self.linked_citations else {}),
+            **({"resolution_calls": list(self.resolution_calls)} if self.resolution_calls else {}),
+            **({"question_part": self.question_part} if self.question_part else {}),
+            **({"review_required": True} if self.review_required else {}),
         }
+
+
+def merge_issue_discovery(prior: Issue, args: schema.RegisterIssue) -> Issue:
+    """同片段的重复问句保留编号，合并新证据和待核事项，可由档案回执重放。"""
+    needed = "；".join(dict.fromkeys(filter(None, (*prior.needed.split("；"), *args.needed.strip().split("；")))))
+    return replace(prior, citations=tuple(dict.fromkeys((*prior.citations, *args.citations))), needed=needed)
 
 
 @dataclass(frozen=True)
 class RuntimeContext:
     role: Role  # 后端分配的角色，不读取模型自报角色
     version_id: str  # 构建候选或查询绑定的原版本
-    confirmed: bool  # 本次传给模型的材料与问题已通过应用层外发确认
+    confirmed: bool  # 应用已准入本次执行。构建须确认资料可外发，问答和原文对照由用户直接发起。
     batch_id: str | None = None  # 提取和核查必须绑定到当前批次，其余角色为空
 
     def check(self) -> None:
@@ -247,6 +288,12 @@ class PageSnapshot:
     lines: tuple[str, ...] = field(repr=False)  # 只读、完整的当前快照行
     evidence: tuple[Evidence, ...]  # 快照中的证据及有效范围
     source_doc_id: str | None = None  # 来源页所属原文，空值表示共享页
+
+
+@dataclass(frozen=True)
+class MigrationProof:
+    origin: PageSnapshot  # 写入迁移标记前已经完整读取的旧页。
+    destination: PageSnapshot  # 写入迁移标记时已经完整回读的目标页。
 
 
 class SharedCandidate(Protocol):
@@ -348,6 +395,7 @@ class ChangeSet:
 class ToolOutcome:
     data: JsonObject = field(repr=False)  # 仅回填当前模型请求的结果
     progress: bool = False  # 是否新增真实读证或改变候选状态
+    new_query: bool = False  # 首次合法关键词只影响问答整体停滞判断。
 
 
 def _restricted_read(root: Path, relative: Path, expected: str | None) -> tuple[str, ...]:
@@ -382,6 +430,31 @@ def _checked_id(value: str) -> None:
 
 def _normal(value: str) -> str:
     return " ".join(value.split()).casefold()
+
+
+def _search_matcher(query: str) -> Callable[[str], bool]:
+    # 复用已有的非回溯正则引擎，每次工具请求只编译一次。保留原式的转义、空白和大小写。
+    try:
+        validator = SchemaValidator(core_schema.str_schema(pattern="(?i)" + query, regex_engine="rust-regex"))
+    except SchemaError:
+        raise InvalidSearchPattern() from None
+    return validator.isinstance_python
+
+
+def _inquiry_path(value: str, *, directory: bool = False) -> str:
+    # 仅筛选授权快照的相对名称。绝不将参数交给文件系统，也不自动去掉越界路径。
+    path = value.removesuffix("/") if directory else value
+    if (not path.strip() or len(path) > 1024 or any(ch in path for ch in "\\:\x00\r\n")
+            or any(part in ("", ".", "..") for part in path.split("/"))
+            or (directory and any(ch in path for ch in "*?[]")) or path.count("**") > 2):
+        raise InvalidInquiryPath()
+    return path
+
+
+def _pattern_attempt(query: str) -> str:
+    # 防空转仍忽略普通字母大小写和空白变体，但 \d 与 \D 等转义含义相反。
+    parts = re.split(r"(\\.)", " ".join(query.split()))
+    return "".join(part if i % 2 else part.casefold() for i, part in enumerate(parts))
 
 
 def _covered(spans: Sequence[Span], target: Span) -> bool:
@@ -450,15 +523,31 @@ class FileTools:
         issues: Sequence[Issue] = (), selected_issues: frozenset[str] = frozenset(), shared: SharedCandidate | None = None,
         source_parts: Mapping[str, Collection[int | None]] | None = None,
         prior_pages: Collection[str] = (),  # 隔离复测中，本批曾经写入但未完成确认的相关页号。
+        public_build: bool = False,  # 正式构建只使用通用文件接口，旧档案夹具沿用原内部工具。
+        issue_sources: Mapping[str, str] | None = None,  # 疑问所在文件的来源键，不提供跨批原文权限。
+        resume_writes: Collection[str] = (),  # 整理中断接续时仍须核对的已提交候选页。
+        resume_migrations: Sequence[MigrationProof] = (),  # 从档案复原的真实迁移快照。
     ) -> None:
         context.check()
-        self.context = context  # 本次角色、版本、批次和外发确认
+        self.context = context  # 本次角色、版本、批次和应用准入状态
         self.may_rephrase = False  # 仅知识问答收到历史提问且未取得任何查读结果时可补全问题。
         self._raw_root = raw_root  # 只读原文授权目录，未提供时禁止读取
         self._wiki_root = wiki_root  # 候选或已发布知识区授权目录，未提供时禁止读取
         self._editor = editor  # 构建页面业务校验与局部计划，缺失时禁止写页面
         self._prior_pages = frozenset(prior_pages) if context.role == "extractor" else frozenset()
         self._shared = shared  # 正式构建共享的提交端，问答和独立夹具为空。
+        self.organizer_baseline: dict[str, PageSnapshot] = {}  # 整理前页面，用于核实事实拆分去向。
+        self.public_build = public_build
+        if public_build and (shared is None or context.role not in schema.BUILD_RESULTS):
+            raise RuntimeFailure("FORBIDDEN")
+        self._warned_links: set[str] = set()  # 已反馈到模型的断链疑问，后续由程序核验能否待复核发布。
+        self._question_pending: dict[str, set[str]] = {}  # 虚拟疑问文件写入后尚未读取的疑问编号。
+        self._question_written: set[str] = set()  # 本轮实际新增或编辑过的虚拟疑问文件路径。
+        self._issue_sources = dict(issue_sources or ())
+        self._resume_writes = tuple(resume_writes)
+        self._migration_feedback: set[str] = set()  # 本次响应待送达的合并差异摘要。
+        self._migration_seen: set[str] = set()  # 已交给整理模型核对的具体差异。
+        self._migration_proofs = {proof.origin.info.id: proof for proof in resume_migrations}
         self._documents = {doc.id: doc for doc in documents if doc.version_id == context.version_id}
         # 可登记的资料编号和分段，不含原文位置或读取权限。
         self._source_parts = {
@@ -494,6 +583,7 @@ class FileTools:
         self._acknowledged_issues: set[str] = set()  # 本次分页实际取得的疑问编号。
         self._selected_now: set[str] = set()  # 逐项处置时实际获选的问题编号。
         self._read_room: int | None = None  # 工具循环为本次真实读行留下的回填字节数；独立调用无此预算。
+        self.inquiry_read_capacity = _MAX_READ_BYTES  # 本侧独立一轮可查读的最大内容字节数。
         self._call_id: str | None = None  # 当前模型工具调用编号，独立工具夹具可为空。
         self._lookups: dict[str, LookupReceipt] = {}  # 本次查读调用的已交付回执。
         self._facts: dict[str, tuple[str, Span]] = {}  # 本次已验证事实回链与实际定位
@@ -502,7 +592,9 @@ class FileTools:
         self._read_cursors: set[str] = set()  # 已读目录或疑问续页，重复读取不算进展
         self._directory_first: set[str] = set()  # 本次实际取得的目录首页，重复获取不算进展。
         self._search_hits: set[tuple[Scope, str, int]] = set()  # 已交付的命中位置，跨查询词去重。
-        self._question_pages: set[str] = set()  # 本侧目录实际交付的页编号，跨分类与续页凭据去重。
+        self._inquiry_queries: set[tuple[Scope, str | None, str | None, str]] = set()  # 已尝试的范围、资源、目录和搜索式。
+        self._inquiry_directories: set[tuple[Scope, str]] = set()  # 实际交付的目录编号，跨分类和游标去重。
+        self._build_catalog_paths: set[str] = set()  # 通用文件目录已经实际交付的知识文件路径。
         self._searched_wiki = False  # 本次尝试已检查候选身份
         self._catalog_seen = False  # 已读取无分类约束目录的最后一页。
         self._issues_seen = False  # 已读取本次授权疑问清单的最后一页。
@@ -516,6 +608,12 @@ class FileTools:
         self.discard()
         self._used = True
         self._active = True
+        if self.public_build and self._resume_writes:
+            for key in self._resume_writes:
+                if key not in self._pages:
+                    continue
+                page = self._page(key)
+                self._pending[key] = _PendingWrite(Span(1, len(page.lines)), page.lines)
 
     def discard(self) -> None:
         self._staged.clear()
@@ -543,11 +641,16 @@ class FileTools:
         self._read_cursors.clear()
         self._directory_first.clear()
         self._search_hits.clear()
-        self._question_pages.clear()
+        self._inquiry_queries.clear()
+        self._inquiry_directories.clear()
+        self._build_catalog_paths.clear()
         self._searched_wiki = False
         self._catalog_seen = self._issues_seen = False
         self._active = False
         self._finished = False
+        self._warned_links.clear()
+        self._question_pending.clear()
+        self._question_written.clear()
 
     def set_read_room(self, remaining: int | None) -> None:
         """限制这一笔读取的回填量，读取前的权限、行号与真实读证要求保持不变。"""
@@ -558,6 +661,8 @@ class FileTools:
         if self._shared is not None:
             self._sent_evidence = frozenset(self._visible)
             self._sent_lookups = frozenset(self._lookups)
+            self._migration_seen.update(self._migration_feedback)
+            self._migration_feedback.clear()
             self._sent_issues = frozenset(self._acknowledged_issues)
             self._delivered = {
                 key: (revision, tuple(self._revision_reads.get(key, ()))) for key, revision in self._read_revisions.items()
@@ -873,7 +978,7 @@ class FileTools:
     @property
     def requires_catalog_review(self) -> bool:
         """共享构建的整理者须实际收到最后的工具回执，再确认完整清单。"""
-        return self.context.role == "organizer" and self._shared is not None
+        return self.context.role == "organizer" and self._shared is not None and not self.public_build
 
     def catalog_receipt(self) -> JsonObject:
         """只有整理角色明确认可完整目录后，程序才按合并后的实际编号生成回执。"""
@@ -983,10 +1088,15 @@ class FileTools:
                 return
             # 下一步操作提示只引用本次工具已知的页号与实际变更区间。
             prefix = "并行编辑改变了待回读内容。" if pending.recheck else ""
-            data["next_action"] = (
-                f"{prefix}请用 read_lines（按行读取）核对知识页 {target} 第 {segment.start} 至 {segment.end} 行。"
-                "核对全部改动后可继续编辑或结束。修订号由已读记录核对。"
-            )
+            if self.public_build:
+                path = f"wiki/{self._pages[target].path.as_posix()}"
+                data["next_read"] = {"file_path": path, "view_range": [segment.start, segment.end]}
+                data["next_action"] = f"{prefix}请用 read（读取）按 next_read（下一段回读位置）核对改动。"
+            else:
+                data["next_action"] = (
+                    f"{prefix}请用 read_lines（按行读取）核对知识页 {target} 第 {segment.start} 至 {segment.end} 行。"
+                    "核对全部改动后可继续编辑或结束。修订号由已读记录核对。"
+                )
             return
         page = self._pages[target]
         if page.info.category not in ("entities", "metrics", "relations"):
@@ -1004,13 +1114,32 @@ class FileTools:
                                    f"此页归档于资料 {page.source_doc_id}{part}。优先按实际来源分写，"
                                    "需要在此页补充或核对时引用本次实际读到的依据。")
 
-    def _list_documents(self, cursor: str | None = None) -> ToolOutcome:
-        start = self._cursor_start("docs", cursor)
+    def _inquiry_name(self, scope: Scope, target: str) -> str:
+        resource = self._pages[target] if scope == "wiki" else self._documents[target]
+        return resource.path.as_posix()
+
+    def _catalog_filter(self, pattern: str | None) -> Callable[[str], bool] | None:
+        if pattern is None:
+            return None
+        if self.context.role not in _INQUIRY:
+            raise RuntimeFailure("FORBIDDEN")
+        from .build_files import _glob_name
+
+        checked = _inquiry_path(pattern)
+        return lambda name: _glob_name(name, checked)
+
+    def _list_documents(self, cursor: str | None = None, pattern: str | None = None) -> ToolOutcome:
+        matches = self._catalog_filter(pattern)
+        key = "docs" if pattern is None else f"docs:{pattern}"
+        start = self._cursor_start(key, cursor)
         items: list[Json] = []
+        listed: set[str] = set()
         used = 0
         next_cursor = None
         documents = [doc for doc in self._documents.values() if self._fragments(doc)]
         for index, doc in enumerate(documents[start:], start):
+            if matches and not matches(self._inquiry_name("raw", doc.id)):
+                continue
             fragments: list[Json] = [
                 {"fragment_id": part.id, "start": part.span.start, "end": part.span.end,
                  "context": [{"start": auxiliary.start, "end": auxiliary.end} for auxiliary in part.context],
@@ -1025,11 +1154,14 @@ class FileTools:
             if len(items) == _PAGE_SIZE or used + size > _CATALOG_ITEMS_BYTES:
                 if not items:
                     raise _ReadResultTooLarge()
-                next_cursor = self._next_cursor("docs", index)
+                next_cursor = self._next_cursor(key, index)
                 break
             used += size
             items.append(item)
-        return ToolOutcome({"docs": items, "cursor": next_cursor}, self._directory_progress("docs", cursor, bool(items)))
+            listed.add(doc.id)
+        progress = (self._inquiry_directory_progress("raw", listed) if self.context.role in _INQUIRY
+                    else self._directory_progress("docs", cursor, bool(items)))
+        return ToolOutcome({"docs": items, "cursor": next_cursor}, progress)
 
     def _cursor_start(self, key: str, cursor: str | None) -> int:
         if cursor is None or cursor == "":
@@ -1061,41 +1193,35 @@ class FileTools:
             return True
         return nonempty and self._new_continuation(cursor)
 
-    def _search(self, args: schema.Search) -> ToolOutcome:
+    def _inquiry_directory_progress(self, scope: Scope, listed: set[str]) -> bool:
+        entries = {(scope, target) for target in listed}
+        progress = not entries.issubset(self._inquiry_directories)
+        self._inquiry_directories.update(entries)
+        return progress
+
+    def _search(self, args: schema.Search, checkpoint: Callable[[], None]) -> ToolOutcome:
         self._check_scope(args.scope)
-        query = _normal(args.query)
-        if not query or len(query) > 256:
-            raise RuntimeFailure("INVALID_ARGUMENT")
-        key = f"{args.scope}:{query}"
         inquiry = self.context.role in _INQUIRY
-        start = self._cursor_start(key, args.cursor) if inquiry else 0
-        hits: list[tuple[str, int, int, Span]] = []
-        if args.scope == "raw":
-            for doc in self._documents.values():
-                parts = self._fragments(doc)
-                if parts:
-                    lines = self._read(self._raw_root, doc.path, doc.source_digest)
-                    physical = Span(1, len(lines))
-                    visible: dict[int, Span] = {}
-                    for part in parts:
-                        if not physical.covers(part.span):
-                            raise RuntimeFailure("TOOL_ERROR")
-                        for number in range(part.span.start, part.span.end + 1):
-                            visible.setdefault(number, part.span)
-                    hits.extend((doc.id, number, physical.end, visible[number]) for number in sorted(visible)
-                                if query in _normal(lines[number - 1]))
-        else:
-            for info in self._page_infos():
-                page = self._page(info.id)
-                physical = Span(1, len(page.lines))
-                hits.extend((info.id, number, physical.end, physical)
-                            for number, line in enumerate(page.lines, 1) if query in _normal(line))
-            self._searched_wiki = True
-        if not inquiry:
-            start = self._cursor_start(key, args.cursor)
+        if inquiry and len(args.query.encode("utf-8")) > self.inquiry_read_capacity:
+            raise SearchQueryTooLarge()
+        query = args.query if inquiry else _normal(args.query)
+        if not query.strip() or (not inquiry and len(query) > 256):
+            raise RuntimeFailure("INVALID_ARGUMENT")
+        if not inquiry and (args.target is not None or args.view != "lines" or args.directory is not None):
+            raise RuntimeFailure("FORBIDDEN")
+        if args.directory is not None and args.target is not None:
+            raise InvalidInquiryPath()
+        directory = _inquiry_path(args.directory, directory=True) if args.directory is not None else None
+        # 粒度、全版和单文件分别分页。更改粒度不产生一次新的关键词尝试。
+        key = f"search:{args.scope}:{args.target or ''}:{args.view}:{directory or ''}:{query}"
+        start = self._cursor_start(key, args.cursor)
+        matches = _search_matcher(query) if inquiry else lambda line: query in _normal(line)
+        positions = self._search_positions(args, matches, checkpoint, directory)
+        page_hits = list(islice(positions, start, start + _PAGE_SIZE + 1))
         end = start + _PAGE_SIZE
-        page_hits = hits[start:end]
-        cursor = self._next_cursor(key, end) if end < len(hits) else None
+        cursor = self._next_cursor(key, end) if len(page_hits) > _PAGE_SIZE else None
+        page_hits = page_hits[:_PAGE_SIZE]
+        self._searched_wiki |= args.scope == "wiki" and args.target is None and directory is None
         locations = {(args.scope, target, number) for target, number, _, _ in page_hits}
         progress = not locations.issubset(self._search_hits)
         self._search_hits.update(locations)
@@ -1108,7 +1234,56 @@ class FileTools:
             items.append(item)
         if self._call_id is not None:
             self._lookups[self._call_id] = LookupReceipt(args.scope, query=args.query)
-        return ToolOutcome({"hits": items, "cursor": cursor}, progress)
+        data: JsonObject = {"hits": items, "cursor": cursor}
+        query_key = (args.scope, args.target, directory, _pattern_attempt(query) if inquiry else query)
+        new_query = inquiry and not args.cursor and query_key not in self._inquiry_queries
+        if new_query:
+            self._inquiry_queries.add(query_key)
+        if args.view == "files":
+            data["view"] = args.view
+        return ToolOutcome(data, progress, new_query)
+
+    def _search_positions(
+        self, args: schema.Search, matches: Callable[[str], bool], checkpoint: Callable[[], None], directory: str | None,
+    ) -> Iterator[tuple[str, int, int, Span]]:
+        if args.scope == "raw":
+            documents = self._documents.values() if args.target is None else (self._document(args.target),)
+            for doc in documents:
+                checkpoint()
+                if directory is not None and not self._inquiry_name("raw", doc.id).startswith(directory + "/"):
+                    continue
+                parts = self._fragments(doc)
+                if not parts:
+                    continue
+                lines = self._read(self._raw_root, doc.path, doc.source_digest)
+                physical = Span(1, len(lines))
+                visible: dict[int, Span] = {}
+                for part in parts:
+                    if not physical.covers(part.span):
+                        raise RuntimeFailure("TOOL_ERROR")
+                    for number in range(part.span.start, part.span.end + 1):
+                        visible.setdefault(number, part.span)
+                for number in sorted(visible):
+                    if number % 256 == 0:
+                        checkpoint()
+                    if matches(lines[number - 1]):
+                        yield doc.id, number, physical.end, visible[number]
+                        if args.view == "files":
+                            break
+        else:
+            pages = ((self._page(args.target),) if args.target is not None
+                     else (self._page(info.id) for info in self._page_infos()
+                           if directory is None or self._inquiry_name("wiki", info.id).startswith(directory + "/")))
+            for page in pages:
+                checkpoint()
+                physical = Span(1, len(page.lines))
+                for number, line in enumerate(page.lines, 1):
+                    if number % 256 == 0:
+                        checkpoint()
+                    if matches(line):
+                        yield page.info.id, number, physical.end, physical
+                        if args.view == "files":
+                            break
 
     def _read_lines(
         self, args: schema.ReadLines, *, expected_lines: tuple[str, ...] | None = None,
@@ -1119,6 +1294,7 @@ class FileTools:
         if args.start < 1 or args.end < args.start:
             raise RuntimeFailure("INVALID_ARGUMENT")
         inquiry = self.context.role in _INQUIRY
+        next_start: int | None = None  # 仅当下一行属于已验证的相邻授权时给出。
         if args.scope == "raw":
             doc = self._document(args.target)
             fragments = self._fragments(doc)
@@ -1132,9 +1308,22 @@ class FileTools:
                 raise LookupDenied("raw_span")
             lines = self._read(self._raw_root, doc.path, doc.source_digest)
             if inquiry:
+                if span.start > len(lines):
+                    raise RuntimeFailure("TOOL_ERROR")
                 span = Span(span.start, min(span.end, len(lines)))
-                if not any(region.covers(span) for region in authorized):
-                    raise LookupDenied("raw_span")
+                readable = max(authorized, key=lambda region: (region.end, -region.start))
+                if not readable.covers(span):
+                    if not _covered(body + auxiliary, span):
+                        raise ReadWindowFull("请求行段跨出连续授权范围，尚未读取。请先读取当前授权行段。", {
+                            "readable_start": readable.start, "readable_end": readable.end,
+                            "start": span.start, "suggested_end": readable.end,
+                        })
+                    # 整段连续覆盖后，每次仍只交付当前授权片段，下一次重新检查起止行。
+                    span = Span(span.start, readable.end)
+                    next_start = span.end + 1
+            else:
+                # 构建的正式读取从单个分片发起，兼容工具仍逐段校验覆盖。
+                readable = next((region for region in body + auxiliary if region.covers(span)), span)
             evidence = tuple(item for item in doc.evidence if any(region.covers(item.span) for region in body))
         else:
             page = self._page(args.target)
@@ -1142,13 +1331,27 @@ class FileTools:
             if inquiry and span.start <= len(lines):
                 span = Span(span.start, min(span.end, len(lines)))
             body = [span]
+            readable = Span(1, len(lines))
         if span.end > len(lines):
             if args.scope == "raw":
                 raise RuntimeFailure("TOOL_ERROR")
             raise LineRangeFailure(len(lines))
+        limited_end = min(span.end, span.start + _MAX_LINES - 1)
+        used = 0
+        for number in range(span.start, limited_end + 1):
+            used += len(lines[number - 1].encode("utf-8"))
+            if used > _MAX_READ_BYTES:
+                limited_end = number - 1
+                break
+        if limited_end < span.end:
+            if max_result_bytes is not None:
+                raise _ReadResultTooLarge()
+            message = ("单行正文超过读取容量，无法按行拆读。" if limited_end < span.start
+                       else "本次读取的行数或正文过大，尚未读取。请缩小起止行后重读。")
+            retry: JsonObject = {"readable_start": readable.start, "readable_end": readable.end,
+                                 "start": span.start, "suggested_end": limited_end if limited_end >= span.start else None}
+            raise ReadWindowFull(message, retry)
         selected = lines[span.start - 1:span.end]
-        if len(selected) > _MAX_LINES or sum(len(line.encode("utf-8")) for line in selected) > _MAX_READ_BYTES:
-            raise _ReadResultTooLarge()
         if expected_lines is not None and selected != expected_lines:
             raise RuntimeFailure("INVALID_RESULT")
         resource = (args.scope, args.target)
@@ -1183,12 +1386,19 @@ class FileTools:
                 data["revision"] = self._pages[args.target].revision
         if inquiry:
             data["line_count"] = len(lines)
-            if span.end < args.end:
+            if next_start is not None:
+                data.update(requested_end=args.end, truncation_reason="fragment_end", next_start=next_start)
+            elif span.end < args.end:
                 data.update(requested_end=args.end, truncation_reason="file_end")
         # 先核实消息能完整交付，再登记读取、解疑回执和可用证据。给回读提示、来源和回执号留出空间。
-        if self._read_room is not None and _serialized_item_bytes(data) > self._read_room:
-            raise ReadWindowFull()
-        if max_result_bytes is not None and _serialized_item_bytes(data) > max_result_bytes:
+        size = _serialized_item_bytes(data) if self._read_room is not None or max_result_bytes is not None else 0
+        if self._read_room is not None and size > self._read_room:
+            single_large_line = inquiry and span.start == span.end and size > self.inquiry_read_capacity
+            detail = "单行回填超过一轮可读容量，无法按行拆读。" if single_large_line else None
+            suggested = None if single_large_line else span.start + (span.end - span.start) // 2
+            raise ReadWindowFull(detail, {"readable_start": readable.start, "readable_end": readable.end,
+                                          "start": span.start, "suggested_end": suggested})
+        if max_result_bytes is not None and size > max_result_bytes:
             raise _ReadResultTooLarge()
 
         if newly_read:
@@ -1223,7 +1433,8 @@ class FileTools:
         if args.category is not None and not re.fullmatch(r"[\w-]{1,128}", args.category):
             raise RuntimeFailure("INVALID_ARGUMENT")
         # 合并时保留原目录下标，只跳过已删除项。统计长度不授予正文引用权限。
-        key = f"pages:{args.category or ''}"
+        matches = self._catalog_filter(args.pattern)
+        key = f"pages:{args.category or ''}" + (f":{args.pattern}" if args.pattern is not None else "")
         start = self._cursor_start(key, args.cursor)
         items: list[Json] = []
         listed: set[str] = set()
@@ -1232,10 +1443,16 @@ class FileTools:
         for index, info in enumerate(self._page_infos(keep_positions=True)):
             if index < start or info.id in self._removed or (args.category is not None and args.category != info.category):
                 continue
+            if matches and not matches(self._inquiry_name("wiki", info.id)):
+                continue
             if len(items) == _PAGE_SIZE:
                 cursor = self._next_cursor(key, index)
                 break
             item = _page_summary(self._page(info.id))
+            if self.context.role in _INQUIRY and info.description:
+                with_description = {**item, "description": info.description}
+                if _serialized_item_bytes(with_description) <= _CATALOG_ITEMS_BYTES:
+                    item = with_description
             size = _serialized_item_bytes(item)
             if items and used + size > _CATALOG_ITEMS_BYTES:
                 cursor = self._next_cursor(key, index)
@@ -1243,12 +1460,10 @@ class FileTools:
             used += size
             items.append(item)
             listed.add(info.id)
-        self._searched_wiki |= args.category is None and cursor is None
-        self._catalog_seen |= args.category is None and cursor is None
+        self._searched_wiki |= args.category is None and matches is None and cursor is None
+        self._catalog_seen |= args.category is None and matches is None and cursor is None
         if self.context.role in _INQUIRY:
-            progress = bool(args.cursor) and not listed.issubset(self._question_pages)
-            self._question_pages.update(listed)
-            return ToolOutcome({"pages": items, "cursor": cursor}, progress)
+            return ToolOutcome({"pages": items, "cursor": cursor}, self._inquiry_directory_progress("wiki", listed))
         catalog: JsonObject = {"pages": items, "cursor": cursor}
         if self._shared is not None:
             catalog["next_action"] = (
@@ -1285,10 +1500,12 @@ class FileTools:
 
     def _compose(self, page: PageSnapshot, change: PageChange, allowed: set[str]) -> tuple[PageSnapshot, Span]:
         if (page.info.id != change.page_id or not 1 <= change.start <= change.stop <= len(page.lines) + 1
-                or not change.lines or any("\n" in line or "\r" in line for line in change.lines)):
+                or any("\n" in line or "\r" in line for line in change.lines)):
             raise RuntimeFailure("INVALID_RESULT")
         changed = Span(change.start, change.start + len(change.lines) - 1)
         lines = (*page.lines[:change.start - 1], *change.lines, *page.lines[change.stop - 1:])
+        if not any(line.strip() for line in lines):
+            raise RuntimeFailure("INVALID_RESULT")
         if sum(len(line.encode("utf-8")) + 1 for line in lines) > _MAX_FILE_BYTES:
             raise RuntimeFailure("BUDGET_EXHAUSTED")
         if any(item.id not in allowed or not Span(1, len(change.lines)).covers(item.span) for item in change.evidence):
@@ -1312,8 +1529,8 @@ class FileTools:
         page_id = page.info.id
         self._staged[page_id] = page
         self._loaded[page_id] = page
-        self._pending[page_id] = _PendingWrite(span, change.lines)
-        difference = span.end + 1 - change.stop
+        self._pending[page_id] = _PendingWrite(span, page.lines[span.start - 1:span.end], recheck=not change.lines)
+        difference = change.start + len(change.lines) - change.stop
         resource: tuple[Scope, str] = ("wiki", page_id)
         for ranges in (self._read_ranges, self._exposed_ranges):
             retained_reads: list[Span] = []
@@ -1344,10 +1561,12 @@ class FileTools:
         if change.fact_target is not None:
             self._facts[change.fact_target] = (page_id, span)
 
-    def _write_text(self, args: schema.WritePage | schema.EditText,
-                    checkpoint: Callable[[], None]) -> ToolOutcome:
+    def _write_text(
+        self, args: schema.WritePage | schema.EditText, checkpoint: Callable[[], None],
+        *, entity_type: str | None = None,
+    ) -> ToolOutcome:
         """将一组逐行引证的知识作为一次局部改动。修订由先前真实读取记录提供。"""
-        from .knowledge_editor import HEADER_LINES, KnowledgeEditor
+        from .knowledge_editor import KnowledgeEditor, frontmatter_end
         from .markdown_edit import PageTextError, new_info, source_of
 
         if not isinstance(self._editor, KnowledgeEditor) or self._shared is None:
@@ -1369,6 +1588,8 @@ class FileTools:
                 other = self._page(info.id)
                 return ToolOutcome({"page_id": info.id, "existing": True, "line_count": len(other.lines),
                                     "next_action": "已有候选页，本次未写入。先读候选再核对身份。同一主体局部编辑；同名异主体用独立页名新建，保留消歧依据。"})
+            if entity_type is not None:
+                info = replace(info, entity_type=entity_type)
             page = PageSnapshot(info, (), (), source)
             change = editor.write_text(info, source, args, self._draft_evidence())
         else:
@@ -1377,6 +1598,7 @@ class FileTools:
             if pending := self._pending.get(key):
                 raise PendingReadback(pending.span.start, pending.span.end, recheck=pending.recheck)
             page = self._page(key)
+            header_end = frontmatter_end(page.lines)
             read_here = self._editable_read(key)
             if not read_here:
                 raise StaleRevision()
@@ -1391,14 +1613,14 @@ class FileTools:
                     detail = "只提供了一个行号。追加时省略两个行号；替换时同时填写起行和末行。"
                 elif start > end:
                     detail = "替换范围的起行晚于末行。请按正文顺序填写起止行；替换单行时填写同一行号。"
-                elif start <= HEADER_LINES:
-                    detail = "替换范围触及不可覆盖的页首。请选择现行版本已读的可编辑正文行。"
+                elif start <= header_end:
+                    detail = "替换范围触及页首。请使用正式文件编辑工具修订页首，或选取已读正文。"
                 elif end > len(page.lines):
                     detail = "替换范围超出当前页末行。请重新核对真实正文行号；若需追加，省略两个行号。"
                 else:
                     raise
                 failure.detail = detail
-                setattr(failure, "edit_range_feedback", EditRangeFeedback(HEADER_LINES, len(page.lines)))
+                setattr(failure, "edit_range_feedback", EditRangeFeedback(header_end, len(page.lines)))
                 raise
             # 完整重发已存在的内容时，追加也可能定位到当前页的旧行。
             if change.start < change.stop and not _covered(
@@ -1414,7 +1636,7 @@ class FileTools:
 
     def _rename(self, args: schema.RenamePage, checkpoint: Callable[[], None]) -> ToolOutcome:
         """只在整理独占期重命名主体，并同时重定向各页入链。旧入口在整理完成后统一收回。"""
-        from .knowledge_editor import KnowledgeEditor, references
+        from .knowledge_editor import KnowledgeEditor, redirect_name, references
         from .markdown_edit import PageTextError, rename_text
 
         if self.context.role != "organizer" or self._shared is None or not isinstance(self._editor, KnowledgeEditor):
@@ -1433,7 +1655,7 @@ class FileTools:
                 continue
             before = self._page(info.id)
             target = renamed if info.id == old else before
-            lines = tuple(line.replace(f"[[{old}]]", f"[[{new}]]") for line in target.lines)
+            lines = tuple(redirect_name(line, old, new) for line in target.lines)
             if info.id != old and lines == before.lines:
                 continue
             self._check_write(info.id)
@@ -1513,6 +1735,17 @@ class FileTools:
                      checkpoint: Callable[[], None]) -> ToolOutcome:
         page_id = page.info.id
         updated, affected = self._compose(page, change, citations)
+        if self.public_build and page.lines:
+            from .knowledge_editor import frontmatter_end
+            from .markdown_edit import page_title
+
+            old_title = page_title(page.lines[frontmatter_end(page.lines):], page_id)
+            new_title = page_title(updated.lines[frontmatter_end(updated.lines):], page_id)
+            if old_title != new_title:
+                updated = replace(updated, info=replace(updated.info, title=new_title))
+        if affected.start > affected.end:
+            row = min(affected.start, len(updated.lines))
+            affected = Span(row, row)
         progress = page != updated
         data: JsonObject = {"page_id": page_id, "start": affected.start, "end": affected.end}
         if progress:
@@ -1561,8 +1794,8 @@ class FileTools:
         info = replace(page.info, aliases=aliases)
         if self._shared is not None:
             # 读回的页首要与合并后的目录、最终导出的别名一致。
-            from .knowledge_editor import HEADER_LINES, header
-            lines = (*header(info), *page.lines[HEADER_LINES:])
+            from .knowledge_editor import header
+            lines = (*header(info), *page.lines[len(header(page.info)):])
             page, target = replace(page, lines=lines), replace(target, lines=lines)
         changes[args.survivor] = (replace(page, info=info), span, target)
         checkpoint()
@@ -1621,24 +1854,43 @@ class FileTools:
         return ToolOutcome({"issues": items, "cursor": cursor}, self._directory_progress("issues", args.cursor, bool(items)))
 
     def _register(self, args: schema.RegisterIssue, checkpoint: Callable[[], None]) -> ToolOutcome:
-        _checked_id(args.fragment_id)
-        self._known_evidence(args.citations)
-        if not args.question.strip() or not args.needed.strip():
-            raise RuntimeFailure("INVALID_ARGUMENT")
-        for document in self._documents.values():
-            for part in self._fragments(document):
-                if part.id == args.fragment_id:
-                    return self._record_issue(args, document, part, checkpoint)
-        raise LookupDenied("fragment")
+        return self._register_batch((args,), checkpoint)[0]
 
-    def _record_issue(
-        self, args: schema.RegisterIssue, doc: Document, part: Fragment, checkpoint: Callable[[], None],
-    ) -> ToolOutcome:
+    def _register_batch(
+        self, commands: Sequence[schema.RegisterIssue], checkpoint: Callable[[], None],
+    ) -> list[ToolOutcome]:
         role = self.context.role
         if role not in ("extractor", "analyzer"):
             raise RuntimeFailure("FORBIDDEN")
-        question = " ".join(args.question.split())
+        fragments = {part.id: (doc, part) for doc in self._documents.values() for part in self._fragments(doc)}
         all_issues = self._all_issues()
+        updates: dict[str, Issue] = {}
+        outcomes = []
+        for args in commands:
+            _checked_id(args.fragment_id)
+            self._known_evidence(args.citations)
+            if not args.question.strip():
+                raise RuntimeFailure("INVALID_ARGUMENT")
+            if args.fragment_id not in fragments:
+                raise LookupDenied("fragment")
+            doc, part = fragments[args.fragment_id]
+            issue, outcome = self._issue_registration(args, doc, part, role, all_issues)
+            if outcome.progress:
+                all_issues[issue.id] = updates[issue.id] = issue
+            outcomes.append(outcome)
+        if updates:
+            checkpoint()
+            if self._shared is not None:
+                self._shared.commit((), (), tuple(updates.values()), "登记疑问", self._call_id)
+            self._changed_issues.update(updates)
+        self._registered.update(str(item.data["issue_id"]) for item in outcomes)
+        return outcomes
+
+    def _issue_registration(
+        self, args: schema.RegisterIssue, doc: Document, part: Fragment, role: Literal["extractor", "analyzer"],
+        all_issues: dict[str, Issue],
+    ) -> tuple[Issue, ToolOutcome]:
+        question = " ".join(args.question.split())
         related = args.related_issue
         if related is not None:
             prior = all_issues.get(related)
@@ -1651,22 +1903,18 @@ class FileTools:
             local_evidence = {item.id for item in doc.evidence if part.span.covers(item.span)}
             if not local_evidence.intersection(args.citations):
                 raise RuntimeFailure("INVALID_ARGUMENT")
-        for issue in all_issues.values():
-            if (issue.fragment_id == part.id and " ".join(issue.question.split()) == question
-                    and issue.related_issue == related and (related is None or set(issue.citations) == set(args.citations))):
-                self._registered.add(issue.id)
-                return ToolOutcome({"issue_id": issue.id, "registered": False})
-        issue = Issue(uuid4().hex, self.context.version_id, part.id, doc.id, part.batch_id, role,
-                      question, tuple(args.citations), args.needed, related_issue=related)
+        prior = next((issue for issue in all_issues.values() if issue.fragment_id == part.id
+                      and " ".join(issue.question.split()) == question and issue.related_issue == related), None)
+        if prior is None:
+            issue = Issue(uuid4().hex, self.context.version_id, part.id, doc.id, part.batch_id, role,
+                          question, tuple(args.citations), args.needed.strip(), related_issue=related)
+        else:
+            issue = merge_issue_discovery(prior, args)
         # 只有可以完整进入后续疑问清单的条目才能登记，避免下一阶段在首轮之前才发现超限。
         if _serialized_item_bytes(issue.payload()) > _CATALOG_ITEMS_BYTES:
             raise RuntimeFailure("INVALID_ARGUMENT")
-        checkpoint()
-        if self._shared is not None:
-            self._shared.commit((), (), (issue,), "登记疑问", self._call_id)
-        self._changed_issues[issue.id] = issue
-        self._registered.add(issue.id)
-        return ToolOutcome({"issue_id": issue.id, "registered": True}, True)
+        return issue, ToolOutcome({"issue_id": issue.id, "registered": prior is None,
+                                   "updated": prior is not None and issue != prior}, issue != prior)
 
     def _relink(self, args: schema.RelinkIssue, checkpoint: Callable[[], None]) -> ToolOutcome:
         """模型重选原结论的当前依据。不能重开已受质疑项或替换原处置。"""
@@ -1700,14 +1948,18 @@ class FileTools:
         prior = self._all_issues().get(args.issue_id)
         if args.issue_id not in self._selected_issues or prior is None:
             raise LookupDenied("issue")
+        if self.public_build and prior.outcome != "still_open" and args.outcome == "still_open":
+            raise ResolutionFailure("prior_verdict")
         if not args.reason.strip() or (args.outcome == "resolved") != (args.target is not None):
             raise RuntimeFailure("INVALID_ARGUMENT")
         facts: tuple[str, ...] = ()
         positions: str | None = None
         if self._shared is not None:
-            if (not self._issues_seen or self._acknowledged_issues != self._selected_issues
-                    or (self._sent_issues is not None and self._sent_issues != self._selected_issues)
-                    or (args.issue_id not in self._selected_now and len(self._selected_now) >= 10)):
+            read_scope_ok = (args.issue_id in self._acknowledged_issues
+                             and (self._sent_issues is None or args.issue_id in self._sent_issues)
+                             if self.public_build else self._issues_seen and self._acknowledged_issues == self._selected_issues
+                             and (self._sent_issues is None or self._sent_issues == self._selected_issues))
+            if not read_scope_ok:
                 raise RuntimeFailure("INVALID_ARGUMENT")
             positions, facts = self._resolution_locations(args)
         elif args.target is not None:
@@ -1715,7 +1967,8 @@ class FileTools:
             if fact is None or not _covered(self._read_ranges.get(("wiki", fact[0]), []), fact[1]):
                 raise RuntimeFailure("INVALID_RESULT")
         update = replace(prior, outcome=args.outcome, target=args.target, reason=args.reason, resolution_trace=positions,
-                         resolution_citations=tuple(args.citations), resolution_needed=args.needed, resolution_facts=facts)
+                         resolution_citations=tuple(args.citations), resolution_needed=args.needed, resolution_facts=facts,
+                         resolution_calls=tuple(args.calls) if self.public_build else ())
         if _serialized_item_bytes(update.payload()) > _CATALOG_ITEMS_BYTES:
             raise RuntimeFailure("INVALID_ARGUMENT")
         if update != prior:
@@ -1761,6 +2014,9 @@ class FileTools:
             facts = tuple(page.lines[i - 1] for i in rows)
         elif args.rows:
             raise ResolutionFailure("open_fields")
+        if args.outcome == "unresolvable" and self.public_build and not any(
+                receipt.span is not None or receipt.scope == "raw" for receipt in receipts):
+            raise ResolutionFailure("empty_lookup")
         if args.outcome == "unresolvable" and not (args.needed or "").strip():
             raise ResolutionFailure("missing_needed")
         if args.outcome == "still_open" and (args.calls or args.citations):
@@ -1782,7 +2038,7 @@ class FileTools:
         self._refresh()
         if isinstance(args, (schema.Search, schema.ReadLines)):
             if isinstance(args, schema.Search):
-                outcome = self._search(args)
+                outcome = self._search(args, checkpoint)
             else:
                 outcome = self._read_lines(args)
                 if args.scope == "wiki":
@@ -1797,8 +2053,12 @@ class FileTools:
                         ))
                         if len(keys) == 1:
                             outcome.data["source_key"] = keys[0]
+                            metric = f"metrics-{keys[0]}"
+                            relation = f"relations-{keys[0]}"
+                            if self.public_build:
+                                metric, relation = f"wiki/metrics/{metric}.md", f"wiki/relations/{relation}.md"
                             outcome.data["source_rule"] = (
-                                f"本段的指标页和关系页分别用 metrics-{keys[0]}、relations-{keys[0]}。"
+                                f"本段的指标页和关系页分别用 {metric}、{relation}。"
                                 "按来源组织知识页。每条事实引用本次已读的实际依据。"
                             )
             if (self.context.role == "resolver" and self._call_id is not None
@@ -1825,7 +2085,7 @@ class FileTools:
         if isinstance(args, schema.ResolveIssue):
             return self._resolve(args, checkpoint)
         if isinstance(args, schema.ListDocs):
-            return self._list_documents(args.cursor)
+            return self._list_documents(args.cursor, args.pattern)
         raise RuntimeFailure("FORBIDDEN")
 
     def validate_question_citations(self, result: schema.QueryResult) -> None:
@@ -1895,22 +2155,22 @@ class FileTools:
                         continue
                     spans = {item.span for item in evidence if item.id in batch_citations}
                     needed("wiki", key, spans)
-        if role == "organizer":
+        if role == "organizer" and not self.public_build:
             for info in self._page_infos():
                 if info.id not in self._pending:
                     needed("wiki", info.id, {Span(1, len(self._page(info.id).lines))})
         gaps: JsonObject = {}
         if pending:
             gaps["待补读区间"] = pending
-        if not pending and (lost := self._lost_resolutions()):
+        if not self.public_build and not pending and (lost := self._lost_resolutions()):
             gaps["需复核的解疑回链"] = lost
             gaps["处理"] = (
                 "请读疑问及目标页。原结论仍成立时用 relink_issue（更新疑问回链）指定已回读的新行和引证。"
                 + ("有反证时登记关联疑问，必要时改正文并回读。" if role == "analyzer" else "请保留原处置及其依据。")
             )
-        if role == "organizer" and not self._catalog_seen:
+        if role == "organizer" and not self.public_build and not self._catalog_seen:
             gaps["候选目录"] = "尚未读至末页"
-        if role in ("organizer", "resolver") and not self._issues_seen:
+        if role in ("organizer", "resolver") and not self.public_build and not self._issues_seen:
             gaps["疑问清单"] = "尚未读至末页"
         return gaps
 
@@ -2006,7 +2266,7 @@ class FileTools:
             has_fact = any(item.id in verified_evidence and part.span.covers(item.span) for item in doc.evidence)
             if has_fact and part.id in no_facts:
                 conflicting.append(part.id)
-            elif not has_fact and part.id not in no_facts:
+            elif not self.public_build and not has_fact and part.id not in no_facts:
                 facts_missing.append(part.id)
         incomplete: JsonObject = {}
         if facts_missing:
@@ -2018,6 +2278,16 @@ class FileTools:
                 "请按列出的片段核对事实和无事实说明。先补读或补写并回读有据事实，确无可用事实时提交中文理由；已有事实的片段应移除无事实说明。",
                 incomplete,
             )
+
+    def observed_fact_gaps(self) -> tuple[schema.NoFact, ...]:
+        """记录已完整读取但当前候选没有对应有据事实的片段，保留核查线索。"""
+        indexed = self._page_evidence()
+        evidence = {item.id for items in indexed.values() for item in items}
+        return tuple(
+            schema.NoFact(fragment_id=part.id, reason=f"已完整读取原文第 {part.span.start} 至 {part.span.end} 行，未匹配现有引证。")
+            for doc in self._documents.values() for part in self._fragments(doc)
+            if not any(item.id in evidence and part.span.covers(item.span) for item in doc.evidence)
+        )
 
     def changes(self) -> ChangeSet:
         if self._pending or not self._finished:

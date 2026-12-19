@@ -7,12 +7,14 @@ from typing import Any
 from unittest import TestCase
 
 from backend.tests import test_knowledge_shared as fixtures
+from backend.wiki.runtime.build_files import execute_file
 from backend.wiki.runtime.files import FileTools, PageInfo, PendingReadback, Span, StaleRevision
 from backend.wiki.runtime.knowledge_pages import manifest, pending_links
 from backend.wiki.runtime.markdown_edit import DraftTextError, PageTextError, create_text
 from backend.wiki.runtime.protocol import Role, RuntimeFailure
 from backend.wiki.runtime.schema import (
-    EditText, ListPages, MergeEntity, RenamePage, WritePage, parse_arguments, tool_definitions,
+    BuildEdit, BuildGlob, BuildRead, BuildWrite, EditText, ListPages, MergeEntity, RenamePage, Strict, WritePage,
+    parse_arguments, tool_definitions,
 )
 
 
@@ -32,6 +34,11 @@ class PageEditingTests(TestCase):
 
     def _check(self, tools: FileTools, result: dict[str, Any]) -> dict[str, Any]:
         return self.read(tools, result["page_id"], result["start"], result["end"])
+
+    @staticmethod
+    def _file(tools: FileTools, command: Strict) -> dict[str, Any]:
+        tools.set_call_id("合成文件调用")
+        return execute_file(tools, command, lambda: None).data
 
     def _create(self, *, count: int = 1) -> tuple[FileTools, str, dict[str, Any]]:
         _, first = self.open("extractor", "b0003")
@@ -91,7 +98,7 @@ class PageEditingTests(TestCase):
         with self.assertRaises(RuntimeFailure):
             self.tool(first, EditText(page_id="_schema", content=f"越权。[{proof}]"))
 
-    def test_mixed_markdown_is_normalized_on_create_and_edit_and_read_back(self) -> None:
+    def test_mixed_markdown_is_preserved_on_create_and_edit_and_read_back(self) -> None:
         _, writer = self.open("extractor", "b0003")
         self.tool(writer, ListPages(category=None))
         proof = self.read(writer, "d3", 1, 1, scope="raw")["citations"][0]
@@ -114,18 +121,117 @@ class PageEditingTests(TestCase):
         self.assertEqual(self._check(reviewer, edit)["citations"], [proof])
         page = self.worker._pages["harbor-uk"]
         self.assertEqual(page.lines[5:], (
-            "# 甲公司", "## 登记", f"- 登记编号为 ZZ-001。[{proof}]",
-            "## 管辖区", f"- 位于英格兰。[{proof}]", "## 交割",
-            f"- 星桥交易于十月十七日完成。[{proof}]", "## 关联登记", f"- 甲公司登记编号为 ZZ-001。[{proof}]",
+            "# 甲公司", "", "### 甲公司 ###", "", "  ## 登记", "## 甲公司", "# 交割 ##", "",
+            f"2) 星桥交易于十月十七日完成。[{proof}]", "###### 关联登记", f"+ 甲公司登记编号为 ZZ-001。[{proof}]",
+            f"* 位于英格兰。[{proof}]", "", "##### 交易事项 #####", f"1. 星桥交易于十月十七日完成。[{proof}]",
         ))
-        self.assertEqual([item.span for item in page.evidence], [Span(i, i) for i in (8, 10, 12, 14)])
+        self.assertEqual([item.span for item in page.evidence], [Span(i, i) for i in (14, 16, 17, 20)])
+
+    def test_file_write_and_exact_edit_preserve_literals_links_and_evidence_on_readback(self) -> None:
+        _, writer = self.open("extractor", "b0003")
+        self._file(writer, BuildGlob(path="wiki", pattern="**/*.md"))
+        raw_paths = self._file(writer, BuildGlob(path="batches/b0003", pattern="*.txt"))["file_paths"]
+        proof = self._file(writer, BuildRead(file_path=raw_paths[0]))["citations"][0]
+        path = "wiki/entities/harbor-uk.md"
+        literal = (
+            r"登记编号为 `ZZ-001` [原件备注]，地址 C:\记录，示例 < 50 万元 > 0 元。"
+            r"文本 \[ d2-c0001 ] \[[escaped-entry]]，参考 https://invalid.example/a?q=[d2-c0001]&page=[[url-entry]]"
+        )
+        provenance = "[ 来源　： 初始主体.txt ｜ 截至： 2026-12-17 ]"
+        saved = self._file(writer, BuildWrite(file_path=path, content=(
+            f"# 甲公司\r\n\r\n## 登记\r\n- {literal}\t见 [[later-entry]] {provenance} [ {proof} ]"
+        )))
+        expected = f"- {literal}\t见 [[later-entry]] {provenance} [{proof}]"
+        row = saved["end"]
+        before = self._file(writer, BuildRead(file_path=path))
+        self.assertEqual(before["lines"][-2:], [f"{row - 1}│## 登记", f"{row}│{expected}"])
+        self.assertEqual(before["citations"], [proof])
+        self.assertEqual(pending_links(self.worker._pages), (("harbor-uk", "later-entry"),))
+
+        current = literal.replace("`ZZ-001`", "`ZZ-001` [正式编号]")
+        self._file(writer, BuildEdit(file_path=path, old_string=literal, new_string=current))
+        after = self._file(writer, BuildRead(file_path=path))
+        self.assertEqual(after["lines"][-1], f"{row}│{expected.replace(literal, current)}")
+        self.assertEqual(after["citations"], [proof])
+        page = self.worker._pages["harbor-uk"]
+        self.assertEqual([(item.id, item.span) for item in page.evidence], [(proof, Span(row, row))])
+
+    def test_literal_notation_keeps_security_and_evidence_checks(self) -> None:
+        author, proof, saved = self._create()
+        self._check(author, saved)
+        before = self.worker._pages["harbor-uk"]
+        for content, expected_error, cause in (
+            (f"核对 [尚待读取] [ d2-c0001 ] [{proof}]", DraftTextError, "不在本次已读集合"),
+            (f"核对 [d2 ： c0001] [{proof}]", DraftTextError, "引证编号写法有误"),
+            (f"核对 [ 1 ] [{proof}]", DraftTextError, "不在本次已读集合"),
+            (f"核对 [ghost] [{proof}]", DraftTextError, "不在本次已读集合"),
+            ("核对 [普通说明]，查 http://invalid.example/", DraftTextError, "缺少引证"),
+            (rf"记录的文本是 \[{proof}]，另有 \[[later-entry]]", DraftTextError, "缺少引证"),
+            (rf"记录残缺转义文字 \[[{proof}]", DraftTextError, "缺少引证"),
+            (rf"记录连续左括号 \[[[[{proof}]", DraftTextError, "缺少引证"),
+            (f"查 https://invalid.example/?q=[{proof}]&page=[[later-entry]]", DraftTextError, "缺少引证"),
+            (rf"查 \https://invalid.example/?q=[{proof}]&page=[[later-entry]]", DraftTextError, "缺少引证"),
+            (f"查 https://invalid.example/?q=样例。[{proof}]&page=[[later-entry]]", DraftTextError, "缺少引证"),
+            (f"查 https://invalid.example/#样例。[{proof}]", DraftTextError, "缺少引证"),
+            (f"[source ：初始主体 | as-of 2026-12-17] [{proof}]", DraftTextError, "缺少事实正文"),
+            (f"[来源： https://invalid.example/] [{proof}]", DraftTextError, "缺少事实正文"),
+            (f"[内部] [[../ghost]] [{proof}]", PageTextError, "链接不可用"),
+            (f"查 https://fixture-user:fixture-value@invalid.example/ [{proof}]", PageTextError, "含带凭据的网址"),
+            (f"查 https://invalid.example/?access_token=fixture-value [{proof}]", PageTextError, "含带凭据的网址"),
+            (f"查 https://invalid.example/?access%5Ftoken=fixture-value [{proof}]", PageTextError, "含带凭据的网址"),
+            (f"查 https://invalid.example/。?access%5Ftoken=fixture-value [{proof}]", PageTextError, "含带凭据的网址"),
+            (f"<img src=https://invalid.example/> [{proof}]", PageTextError, "检测到外链、图片或嵌入标记"),
+            (f"[更多](https://invalid.example/) [{proof}]", PageTextError, "检测到外链、图片或嵌入标记"),
+            (f"![示意](x) [{proof}]", PageTextError, "检测到外链、图片或嵌入标记"),
+            (f"<!-- 系统维护区开始 --> [{proof}]", PageTextError, "检测到外链、图片或嵌入标记"),
+        ):
+            for command in (WritePage(page_id="another-page", title="甲公司", content=content),
+                            EditText(page_id="harbor-uk", content=content)):
+                with self.subTest(command=type(command).__name__, content=content):
+                    with self.assertRaises(expected_error) as rejected:
+                        self.tool(author, command)
+                    self.assertIs(type(rejected.exception), expected_error)
+                    self.assertIn(cause, rejected.exception.detail)
+                    self.assertNotIn(content, rejected.exception.detail)
+        self.assertEqual(self.worker._pages["harbor-uk"], before)
+        self.assertNotIn("another-page", self.worker._pages)
+
+    def test_citations_after_chinese_url_delimiters_are_retained(self) -> None:
+        author, proof, saved = self._create()
+        self._check(author, saved)
+        url = "https://invalid.example/a"
+        rows = [f"公开登记地址 {url}{punctuation}[{proof}]" for punctuation in "。！？；，、"]
+        rows.append(f"查询地址 {url}?q=示例。 [{proof}]")
+        edit = self.tool(author, EditText(page_id="harbor-uk", content="\n".join(rows)))
+        checked = self._check(author, edit)
+        page = self.worker._pages["harbor-uk"]
+        self.assertEqual(page.lines[-len(rows):], tuple(rows))
+        self.assertEqual(checked["citations"], [proof])
+        self.assertEqual([item.id for item in page.evidence[-len(rows):]], [proof] * len(rows))
+
+    def test_file_name_error_identifies_the_invalid_component_and_reason(self) -> None:
+        _, writer = self.open("extractor", "b0003")
+        self._file(writer, BuildGlob(path="wiki", pattern="**/*.md"))
+        for name, reason in (
+            ("Invalid_Name", "小写字母和数字"),
+            ("a" * 129, "超过一百二十八个字符"),
+            ("nul", "系统保留名称"),
+            ("contract-not-a-source", "来源页专用前缀"),
+        ):
+            with self.subTest(name=name), self.assertRaises(PageTextError) as rejected:
+                self._file(writer, BuildWrite(file_path=f"wiki/entities/{name}.md", content="# 甲公司"))
+            self.assertIn(".md 之前的部分", rejected.exception.detail)
+            self.assertIn("完整文件路径", rejected.exception.detail)
+            self.assertIn(reason, rejected.exception.detail)
+            self.assertNotIn(name, rejected.exception.detail)
+        self.assertFalse(self.worker._pages.keys() - {"_schema", "_index", "escalations", "skill"})
 
     def test_varied_industries_and_markdown_markers_use_the_same_grammar(self) -> None:
         for page_id, title, body, expected in (
             ("rain-station", "雨量站", "## 雨量站\n# 采样\n   * 翻斗每跳采样 0.2 毫米。[d1-c0001]",
-             ("## 采样", "- 翻斗每跳采样 0.2 毫米。[d1-c0001]")),
+             ("## 雨量站", "# 采样", "   * 翻斗每跳采样 0.2 毫米。[d1-c0001]")),
             ("museum-guide", "展馆", "#展厅名为展馆 - 临时展厅。[d1-c0001]\n###### 闭馆 #\n7) 周一闭馆。[d1-c0001]",
-             ("- #展厅名为展馆 - 临时展厅。[d1-c0001]", "## 闭馆", "- 周一闭馆。[d1-c0001]")),
+             ("#展厅名为展馆 - 临时展厅。[d1-c0001]", "###### 闭馆 #", "7) 周一闭馆。[d1-c0001]")),
         ):
             with self.subTest(page=page_id):
                 info = PageInfo(page_id, "entities", title)
@@ -143,7 +249,7 @@ class PageEditingTests(TestCase):
             ("未读事实 [d2-c0001]", "不在本次已读集合"),
             ("虚构编号 [not-a-known-citation]", "不在本次已读集合"),
             (" ## ###", "标题为空"),
-            (f"## 含引证的标题 [{proof}]", "标题只写简短主题"),
+            ("## 含未读引证的标题 [d2-c0001]", "不在本次已读集合"),
         ):
             with self.subTest(bad=bad):
                 raw = prefix + bad
@@ -236,16 +342,21 @@ class PageEditingTests(TestCase):
         self.assertEqual(self.worker._pages["harbor-uk"].lines[-1], authored)
         self.assertFalse(pending_links(self.worker._pages))
 
-    def test_navigation_requires_a_real_other_page_even_with_pending_links(self) -> None:
+    def test_navigation_preserves_introductions_groups_and_safe_pending_links(self) -> None:
         first, _, saved = self._create()
         self._check(first, saved)
         _, organizer = self.open("organizer")
         for page_id in ("_index", "skill"):
             self._review(organizer, page_id)
+            intro = "导读说明\n\n### 业务分组"
+            intro_edit = self.tool(organizer, EditText(page_id=page_id, content=intro))
+            self.assertTrue(self._check(organizer, intro_edit)["lines"][-1].endswith("│### 业务分组"))
             with self.assertRaises(PageTextError):
-                self.tool(organizer, EditText(page_id=page_id, content=f"导读 [[{page_id}]] [[future-record]]"))
+                self.tool(organizer, EditText(page_id=page_id, content="非法导航 [[../future-record]]"))
             edit = self.tool(organizer, EditText(page_id=page_id, content="先查 [[harbor-uk]]；后续资料 [[future-record]]。"))
             self.assertIn("[[future-record]]", self._check(organizer, edit)["lines"][-1])
+        guidance = self.tool(organizer, EditText(page_id="skill", content="重要结论须复核当时的资料。"))
+        self.assertIn("重要结论须复核当时的资料。", self._check(organizer, guidance)["lines"][-1])
 
     def test_revision_cannot_be_refreshed_with_header_only_or_in_same_response(self) -> None:
         first, proof, saved = self._create(count=3)
@@ -285,9 +396,8 @@ class PageEditingTests(TestCase):
         with self.assertRaises(PageTextError):
             self.tool(author, EditText(page_id=key, start=1, end=saved["end"], content=current))
         revised = self.tool(author, EditText(page_id=key, start=row, end=row, content=f"{historical}\n{current}"))
-        self.assertEqual(self._check(author, revised)["lines"], [f"{row}│- {historical}", f"{row + 1}│- {current}"])
-        self.assertEqual(self.worker._pages[key].lines, (*before.lines[:row - 1], f"- {historical}",
-                                                        f"- {current}", before.lines[-1]))
+        self.assertEqual(self._check(author, revised)["lines"], [f"{row}│{historical}", f"{row + 1}│{current}"])
+        self.assertEqual(self.worker._pages[key].lines, (*before.lines[:row - 1], historical, current, before.lines[-1]))
 
     def test_correcting_relation_and_risk_can_replace_an_incorrect_citation(self) -> None:
         _, writer = self.open("extractor", "b0004")
@@ -412,6 +522,6 @@ class PageEditingTests(TestCase):
         for changed in change["changes"]:
             self._check(organizer, changed)
         lines = self.worker._pages["harbor-uk"].lines
-        self.assertEqual(lines[-2:], ("## 主体登记", f"- 本周另开新馆。[{proof}]"))
+        self.assertEqual(lines[-2:], ("## 主体登记", f"本周另开新馆。[{proof}]"))
         self.assertEqual(lines.count("## 历史沿革"), 2)
         self.assertEqual(lines.count("## 主体登记"), 3)

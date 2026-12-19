@@ -19,7 +19,7 @@ from backend.wiki.domain.preparation import prepare_batches, prepare_document
 from backend.wiki.runtime.batch_draft import Draft, ExistingFactError, Fact, Metric, Relation, record_batch_definition, translate_draft
 from backend.wiki.runtime.build_graph import BuildGraph
 from backend.wiki.runtime.files import Document, Evidence, FileTools, Fragment, Page, PageInfo, RuntimeContext, Span
-from backend.wiki.runtime.knowledge import KnowledgeWorker
+from backend.tests.test_knowledge import LegacyKnowledgeWorker
 from backend.wiki.runtime.knowledge_editor import KnowledgeEditor
 from backend.wiki.runtime.limits import BuildLimitReached
 from backend.wiki.runtime.loop import ToolLoop
@@ -189,8 +189,8 @@ class BatchDraftTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(model.requests), 1)
         self.assertEqual(model.requests[0].tools, (record_batch_definition(),))
         prompt = str(model.requests[0].messages[0]["content"])
-        self.assertIn("按各片段的信息密度覆盖重要有据事实", prompt)
-        self.assertIn("直接持股、经济权益、表决或其他控制", prompt)
+        self.assertIn("逐片提取有据的重要并购尽调事实", prompt)
+        self.assertNotIn("确实没有重要事实的片段必须逐一给出无事实理由", prompt)
         self.assertNotIn("一至两条", prompt)
         self.assertNotIn("一千词元", prompt)
         self.assertEqual(result.result["fragments"], ["fca"])
@@ -227,7 +227,7 @@ class BatchDraftTests(IsolatedAsyncioTestCase):
         self.assertEqual(model.requests[0].tools, (record_batch_definition(),))
         prompt = str(model.requests[0].messages[0]["content"])
         self.assertIn("重点核对重要关系有无漏记层级、方向或时点", prompt)
-        self.assertIn("直接持股、经济权益、表决或其他控制", prompt)
+        self.assertIn("指标有无漏记性质或口径", prompt)
         self.assertNotIn("一千词元", prompt)
         self.assertIn("试测重量为19千克", tool_content(list(model.requests[0].messages)))
         self._expect_error("FORBIDDEN", tools.batch_directory)
@@ -235,28 +235,18 @@ class BatchDraftTests(IsolatedAsyncioTestCase):
         self.assertEqual(path.read_bytes(), before)
 
     def test_build_prompts_follow_authorized_read_and_merge_boundaries(self) -> None:
-        for role in ("extractor", "analyzer"):
+        for role, prompt in SYSTEM.items():
             with self.subTest(role=role):
-                prompt = SYSTEM[role]
-                self.assertIn("同页多条事实一次写入", prompt)
-                self.assertIn("每条事实独立一行", prompt)
-                self.assertIn("读回整块改动", prompt)
-                self.assertIn("自行判断", prompt)
-                self.assertNotIn("仅本批含合同条款", prompt)
-                self.assertNotIn("不同页面各取一条", prompt)
-                self.assertNotIn("每次编辑一条事实", prompt)
-                self.assertIn("逐个对象核对关系的限定词", prompt)
-
-        resolver = SYSTEM["resolver"]
-        self.assertIn("先搜索和查读候选知识，证据不够才查相关授权原文", resolver)
-        self.assertIn("已有答案的知识页必须实际读到", resolver)
-        self.assertIn("本项查读工具调用编号", resolver)
-        self.assertIn("unresolvable（材料不足编号）", resolver)
-
-        organizer = SYSTEM["organizer"]
-        self.assertIn("禁止查原文", organizer)
-        self.assertIn("读取完整目录和疑问清单，再阅读实际页面", organizer)
-        self.assertIn("缺证保留分开", organizer)
+                self.assertIn("wiki/", prompt)
+                self.assertIn("证据编号", prompt)
+                self.assertIn("finish", prompt)
+                self.assertNotIn("no_facts", prompt)
+                self.assertNotIn("/mnt/memory", prompt)
+        self.assertIn("documents_filed", SYSTEM["extractor"])
+        self.assertIn("resolve_issue", SYSTEM["resolver"])
+        self.assertIn("三轮冲突", SYSTEM["analyzer"])
+        self.assertIn("MOVED TO", SYSTEM["organizer"])
+        self.assertIn("index_entries", SYSTEM["organizer"])
 
     def test_real_tools_append_facts_and_keep_sources_separate(self) -> None:
         tools = self._tools()
@@ -597,7 +587,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
                 yield from model.matching_page(_PARTNER)
                 reused, = yield (registration,)
                 self.assertTrue(reused["ok"])
-                self.assertEqual(reused["data"], {"issue_id": registered_issues[0], "registered": False})
+                self.assertEqual(reused["data"], {"issue_id": registered_issues[0], "registered": False, "updated": False})
                 return
 
             page = yield from model.matching_page(_SUBJECT)
@@ -608,21 +598,23 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
             self.assertTrue(saved["data"]["registered"])
             registered_issues.append(saved["data"]["issue_id"])
             intermediate.append(self._snapshot())
-            invalid = model._write("other-subject", "另一主体", model._fact(f"[{_PRIVATE_ID}!{_PRIVATE}]", evidence))
+            invalid = model._write("other-subject", "另一主体",
+                                   model._fact(f"![{_PRIVATE_ID}!{_PRIVATE}](https://invalid.example/)", evidence))
             for _ in range(3):
                 rejected, = yield (invalid,)
                 rejected_edits.append(rejected)
             raise ConnectionError("合成传输中断")
 
         model = _RecoveryFixture(extract=extract)
-        worker = KnowledgeWorker(ToolLoop(model), prepared, self.raw, self.wiki, self._emit)
+        worker = LegacyKnowledgeWorker(ToolLoop(model), prepared, self.raw, self.wiki, self._emit)
         await worker.execute(StageTask("extractor", "合成提取", "b0001", 1), Event())
         with self.assertRaisesRegex(RuntimeFailure, "模型响应异常或连接中断") as failure:
             await worker.execute(StageTask("extractor", "合成提取", "b0002", 1), Event())
         self.assertEqual([item["code"] for item in rejected_edits], ["INVALID_ARGUMENT"] * 3)
         for item in rejected_edits:
             self.assertFalse(item["ok"])
-            self.assertIn("方括号仅用于本版知识链接或逐条证据", item["message"])
+            self.assertIn("检测到外链、图片或嵌入标记", item["message"])
+            self.assertNotIn(_PRIVATE, item["message"])
         self.assertIn(retained_fact.encode(), b"\n".join(intermediate[0].values()))
         self.assertIn("复核货件重量".encode(), b"\n".join(intermediate[0].values()))
         self.assertEqual(self._snapshot(), intermediate[0])
@@ -667,7 +659,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
                 yield from model.write_and_read(model._edit(page["page_id"], model._fact("复核货件重量。", evidence)))
 
         model = _RecoveryFixture(extract=extract)
-        worker = KnowledgeWorker(ToolLoop(model), prepared, self.raw, self.wiki, self._emit)
+        worker = LegacyKnowledgeWorker(ToolLoop(model), prepared, self.raw, self.wiki, self._emit)
         await worker.execute(StageTask("extractor", "合成提取", "b0001", 1), Event())
         before = self._snapshot()
         original_page, = (page.info.id for page in worker._pages.values() if page.info.title == canonical)
@@ -682,7 +674,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
         self.assertEqual([page.info.title for page in worker._pages.values() if page.info.category == "entities"], [canonical])
         self.assertIn("复核货件重量".encode(), b"\n".join(self._snapshot().values()))
 
-    async def test_graph_stops_immediately_when_native_review_confirms_existing_fact_is_invalid(self) -> None:
+    async def test_legacy_review_signal_retries_and_fails_without_successful_batch(self) -> None:
         prepared = self._prepare("远川制造披露试运行记录。")
 
         def analyze(part: dict[str, Any]) -> Script:
@@ -691,17 +683,18 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
 
         model = _RecoveryFixture(analyze=analyze)
         loop = ToolLoop(model)
-        worker = KnowledgeWorker(loop, prepared, self.raw, self.wiki, self._emit)
+        worker = LegacyKnowledgeWorker(loop, prepared, self.raw, self.wiki, self._emit)
         result = await BuildGraph(loop).run(prepared, worker, self._emit, Event())
 
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.analyzed, ())
-        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer"])
+        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer", "analyzer"])
         self.assertNotEqual(model.requests[-1].tools, (record_batch_definition(),))
         self.assertFalse(any(event.agent == "organizer" for event in self.events))
-        failure, = result.failures
+        self.assertGreaterEqual(len(result.failures), 1)
+        failure = result.failures[0]
         self.assertIn("已有事实与依据不符，停止发布", failure)
-        rejected, = (event.message for event in self.events if event.tool == "finish" and event.agent == "analyzer")
+        rejected = next(event.message for event in self.events if event.tool == "finish" and event.agent == "analyzer")
         self.assertRegex(rejected, r"拒绝 · 模型第 \d+ 轮")
         self.assertNotIn(_PRIVATE, repr(self.events) + repr(result.failures))
 
@@ -721,12 +714,12 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
 
         model = _RecoveryFixture(analyze=analyze)
         loop = ToolLoop(model)
-        worker = KnowledgeWorker(loop, prepared, self.raw, self.wiki, emit)
+        worker = LegacyKnowledgeWorker(loop, prepared, self.raw, self.wiki, emit)
         result = await BuildGraph(loop).run(prepared, worker, emit, Event())
 
         failed_callback, = callback_failures
         self.assertIn("已有事实与依据不符", failed_callback.message)
-        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer"])
+        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer", "analyzer"])
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.analyzed, ())
         self.assertFalse(any(event.agent == "organizer" for event in self.events))
@@ -749,13 +742,13 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
 
         model = _RecoveryFixture(analyze=analyze, titles=titles)
         loop = ToolLoop(model)
-        worker = KnowledgeWorker(loop, prepared, self.raw, self.wiki, self._emit)
+        worker = LegacyKnowledgeWorker(loop, prepared, self.raw, self.wiki, self._emit)
         with self.assertLogs("backend.wiki.runtime.loop", level="INFO") as logs:
             result = await BuildGraph(loop).run(prepared, worker, self._emit, Event())
 
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.analyzed, ())
-        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer"])
+        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer", "analyzer"])
         catalog = [event for event in self.events if event.agent == "analyzer" and event.tool == "list_pages"]
         self.assertGreater(len(catalog), 1)
         self.assertTrue(any(event.tool == "edit_page" and event.agent == "analyzer" and "成功" in event.message
@@ -764,9 +757,10 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
         self.assertTrue(any(event.tool == "read_lines" and "拒绝" in event.message for event in self.events))
         self.assertTrue(any(event.tool == "finish" and "已有事实与依据不符" in event.message for event in self.events))
         self.assertFalse(any(event.agent == "organizer" for event in self.events))
-        failure, = result.failures
+        self.assertGreaterEqual(len(result.failures), 1)
+        failure = result.failures[0]
         self.assertIn("已有事实与依据不符，停止发布", failure)
-        self.assertEqual([self._snapshot()], snapshots)
+        self.assertEqual(self._snapshot(), snapshots[-1])
         self.assertIn(_PRIVATE, str(worker.audit().issues))
         for private in (_PRIVATE, _PRIVATE_ID):
             self.assertNotIn(private, repr(self.events) + repr(result.failures) + "\n".join(logs.output))
@@ -784,7 +778,8 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
                 yield model.interrupted_finish()
             else:
                 yield from model.create("yuanchuan", _SUBJECT, "披露试运行记录。", evidence)
-                invalid = model._write("linyuan", _PARTNER, model._fact(f"[{_PRIVATE}]", evidence))
+                invalid = model._write("linyuan", _PARTNER,
+                                       model._fact(f"![{_PRIVATE}](https://invalid.example/)", evidence))
                 for _ in range(3):
                     rejected, = yield (invalid,)
                     rejected_edits.append(rejected)
@@ -792,7 +787,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
 
         model = _RecoveryFixture(extract=extract)
         loop = ToolLoop(model)
-        worker = KnowledgeWorker(loop, prepared, self.raw, self.wiki, self._emit)
+        worker = LegacyKnowledgeWorker(loop, prepared, self.raw, self.wiki, self._emit)
         result = await BuildGraph(loop).run(prepared, worker, self._emit, Event())
         self.assertEqual(result.status, "failed")
         self.assertEqual([role for role, _ in model.starts], ["extractor", "extractor"])
@@ -805,7 +800,8 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
         self.assertEqual([item["code"] for item in rejected_edits], ["INVALID_ARGUMENT"] * 3)
         for item in rejected_edits:
             self.assertFalse(item["ok"])
-            self.assertIn("方括号仅用于本版知识链接或逐条证据", item["message"])
+            self.assertIn("检测到外链、图片或嵌入标记", item["message"])
+            self.assertNotIn(_PRIVATE, item["message"])
         self.assertEqual(result.failures, (final,))
         retry = model.starts[-1][1]
         self.assertIn(retry["上次中止原因"], first)

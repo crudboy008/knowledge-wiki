@@ -1,0 +1,37 @@
+[data-pager]{display:flex;align-items:center;flex-wrap:wrap;gap:9px 13px;padding:13px 0;font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;color:#706d66;font-variant-numeric:tabular-nums;scroll-margin-top:16px;container-type:inline-size}
+[data-pager][hidden]{display:none}
+[data-pager]:focus{outline:none}
+[data-pager] .pg-stat{margin-right:auto}
+[data-pager] :is(.pg-actions,.pg-numbers,.pg-jump){display:flex;gap:3px;align-items:center}
+[data-pager] .pg-jump{gap:6px}
+[data-pager] :is(button,select,input),#app [data-pager] :is(button,select,input){box-sizing:border-box;background:transparent;color:#544f46;font:inherit;padding:3px 7px;min-width:29px;height:31px;text-align:center;border:1px solid transparent;border-radius:7px;cursor:pointer;margin:0}
+[data-pager] :is(select,input),[data-pager] [data-jump],#app [data-pager] :is(select,input,[data-jump]){border-color:#dfdcd2;background:#fffefa}
+[data-pager] input,#app [data-pager] input{width:46px;appearance:textfield;cursor:text}
+[data-pager] input::-webkit-inner-spin-button{appearance:none}
+[data-pager] button:not(:disabled, [aria-current]):hover,#app [data-pager] button:not(:disabled, [aria-current]):hover{background:var(--accent-soft);color:var(--accent-hover)}
+[data-pager] button[aria-current],#app [data-pager] button[aria-current]{background:var(--accent-tint);color:var(--accent-hover);font-weight:600}
+[data-pager] button:disabled,#app [data-pager] button:disabled{cursor:default;opacity:.32}
+[data-pager] .pg-short{display:none}
+[data-pager] .pg-actions>button,#app [data-pager] .pg-actions>button{font:20px/1 Georgia,serif;border:1px solid #e5e2da;padding:0 7px 2px}
+[data-pager] .dots-gap{padding:0 4px}
+@container(max-width:670px){
+ [data-pager] .pg-numbers{display:none}
+ [data-pager] .pg-short{display:inline-block;min-width:66px;text-align:center}
+ [data-pager] .pg-actions{margin-left:auto}
+}
+@container(max-width:530px){
+ [data-pager] .pg-stat{flex:1 0 52%}
+ [data-pager] .pg-actions{margin-left:0}
+ [data-pager] .pg-jump{margin-left:auto}
+}
+@container(max-width:318px){
+ [data-pager] .pg-short{min-width:52px;font-size:12px}
+ [data-pager] .pg-jump{gap:3px;font-size:12px}
+ [data-pager] input,#app [data-pager] input{width:35px}
+}
+@media print{[data-pager]{display:none}}
+
+#app .wrap [data-pager] select,#app .wrap [data-pager] input{font:13px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;padding:3px 6px;min-width:0;height:32px;border-radius:7px}
+#app .wrap [data-pager] select{width:auto}
+#app .wrap [data-pager] input{width:44px}
+#app .wrap [data-pager] button[aria-current]{font-weight:600}

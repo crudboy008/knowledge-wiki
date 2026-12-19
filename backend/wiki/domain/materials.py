@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 LineRange = tuple[int, int]  # 物理行的闭区间，从一开始。
+DEFAULT_LIBRARY_ID = "default"  # 既有构建登记和缺省目标共用的知识库编号。
 
 
 class BuildError(Exception):
@@ -80,6 +81,7 @@ class BuildSelection:
     keep_ids: tuple[str, ...] | None = None  # 保留旧资料的有序编号，非重建为空值。
     files: tuple[SourceInput, ...] = ()  # 新增上传的中文资料，可为空。
     version_name: str | None = None  # 发布显示名，缺省为空。
+    library_id: str = DEFAULT_LIBRARY_ID  # 新构建目标库编号，旧客户端默认使用原登记库。
 
 
 @dataclass(frozen=True)

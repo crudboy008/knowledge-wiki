@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from time import monotonic
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from ..domain.materials import BuildError
@@ -16,17 +16,20 @@ from ..infrastructure.chat_repository import (
 )
 from ..infrastructure.knowledge_store import KnowledgeStore
 from ..runtime.protocol import RuntimeFailure
-from .inquiry_port import InquiryIdentity, InquiryPort, InquiryProgress, InquiryRequest, InquiryResult, Mode, ObserverFactory
+from .inquiry_observation import InquiryCapture, observe_inquiry
+from .inquiry_port import (
+    InquiryIdentity, InquiryObserver, InquiryPort, InquiryProgress, InquiryRequest, InquiryResult, Mode, ObserverFactory,
+    RetrievalEvent,
+)
 from .reader import Evidence
 
 _LOG = logging.getLogger(__name__)
-_HISTORY_TURNS = 6  # 同一会话供补全指代的最近轮次上限。
-_HISTORY_CHARS = 1600  # 补全所用的历史用户提问字符预算，不含当前问题。
 _HEARTBEAT_SECONDS = 15  # 空闲 SSE 的注释心跳，不增加事件序号。
 _REFERENCE_MARK = re.compile(r"\[([1-9][0-9]*)\]")
 
 
-AnswerEventKind = Literal["preview", "delta", "done", "failed", "stopped"]
+AnswerProgressKind = Literal["preview", "retrieval", "retrieval_done", "delta"]
+AnswerEventKind = Literal[AnswerProgressKind, "done", "failed", "stopped"]
 
 
 class AnswerEvent(TypedDict):
@@ -35,9 +38,10 @@ class AnswerEvent(TypedDict):
     mode: Mode  # 本次只读执行所属查询侧。
     stream_id: str  # 本次执行流编号。
     seq: int  # 流内事件序号，从一开始。
-    kind: AnswerEventKind  # 临时预览、已核验正文增量或最终业务状态。
+    kind: AnswerEventKind  # 临时预览、查读进度、已核验正文增量或最终业务状态。
     delta: str | None  # 保留空格和换行，临时预览中的空值表示清除。
     result: Answer | None  # 权威终态快照，仅终态事件携带。
+    retrieval: NotRequired[RetrievalEvent]  # 单项已脱敏的纯文本记录，仅实时查读事件携带。
 
 
 @dataclass
@@ -48,31 +52,52 @@ class _Flow:
     stream_id: str  # 本次唯一执行流编号。
     stop: asyncio.Event = field(default_factory=asyncio.Event)  # 通知执行引擎结束在途调用。
     changed: asyncio.Event = field(default_factory=asyncio.Event)  # 唤醒订阅者读取新事件。
-    events: list[AnswerEvent] = field(default_factory=list)  # 终态提交前保留预览与已核验正文事件，支持重连。
+    events: list[AnswerEvent] = field(default_factory=list)  # 终态提交前保留过程事件，支持同流重连。
     final: AnswerEvent | None = None  # 当前订阅者使用的唯一终态。
     started: float | None = None  # 单调时钟的启动点，尚在排队时为空。
     progress: InquiryProgress = field(default_factory=InquiryProgress)  # 仅本流的追踪号和首读补全问题。
+    capture: InquiryCapture = field(default_factory=InquiryCapture)  # 全部已脱敏查读事件随本流提交。
+    archive_observer: InquiryObserver | None = None  # 独立评测可选归档出口。
+    live_retrieval: bool = False  # 仅普通应用在活动流中发布已脱敏查读记录。
     interrupted: bool = False  # 当前无法确认提交状态时关闭订阅，客户端读取快照。
 
     def event(
         self, seq: int, *, kind: AnswerEventKind = "delta", delta: str | None = None, result: Answer | None = None,
+        retrieval: RetrievalEvent | None = None,
     ) -> AnswerEvent:
         if result is not None:
             status = result["status"]
             if status not in ("done", "failed", "stopped"):
                 raise ValueError("只能发送已提交的执行终态。")
             kind = status
-        return {"chat_id": self.chat_id, "turn_no": self.turn_no, "mode": self.mode,
-                "stream_id": self.stream_id, "seq": seq, "kind": kind, "delta": delta, "result": result}
+        event: AnswerEvent = {"chat_id": self.chat_id, "turn_no": self.turn_no, "mode": self.mode,
+                             "stream_id": self.stream_id, "seq": seq, "kind": kind, "delta": delta, "result": result}
+        if retrieval is not None:
+            event["retrieval"] = retrieval
+        return event
 
-    def append(self, kind: Literal["preview", "delta"], delta: str | None) -> None:
+    def append(
+        self, kind: AnswerProgressKind, delta: str | None = None, *, retrieval: RetrievalEvent | None = None,
+    ) -> None:
         if self.stop.is_set() or self.final is not None:
             return
-        self.events.append(self.event(len(self.events) + 1, kind=kind, delta=delta))
+        self.events.append(self.event(len(self.events) + 1, kind=kind, delta=delta, retrieval=retrieval))
         self.changed.set()
 
     def elapsed(self) -> int | None:
         return None if self.started is None else int((monotonic() - self.started) * 1000)
+
+    def observe(self, kind: str, data: dict[str, object]) -> None:
+        if self.stop.is_set() or self.final is not None:
+            return
+        # 每个观察方独立，即使一个处理异常或修改副本，也不影响另一个和答题。
+        previous_count = len(self.capture.events)
+        if not observe_inquiry(self.capture.record, kind, data):
+            self.capture.incomplete = True
+        elif self.live_retrieval and len(self.capture.events) > previous_count:
+            self.append("retrieval", retrieval=self.capture.events[-1])
+        if self.archive_observer is not None:
+            observe_inquiry(self.archive_observer, kind, data)
 
 
 @dataclass(frozen=True)
@@ -136,10 +161,9 @@ def _problem(error: Exception, request_id: str) -> Problem:
 
 
 def _validate_result(
-    database: ChatTransaction, request: InquiryRequest, result: InquiryResult, events: list[AnswerEvent],
+    database: ChatTransaction, request: InquiryRequest, result: InquiryResult, checked_text: str,
 ) -> tuple[InquiryResult, list[Evidence]]:
-    delivered = "".join(event["delta"] or "" for event in events if event["kind"] == "delta")
-    if (not result.answer.strip() or result.answer != delivered
+    if (not result.answer.strip() or result.answer != checked_text
             or any(not step.strip() for step in result.trace)
             or (result.tokens is not None and (type(result.tokens) is not int or result.tokens < 0))):
         raise _invalid_result()
@@ -168,10 +192,14 @@ def _validate_result(
 
 
 class ChatService:
-    def __init__(self, store: KnowledgeStore, engine: InquiryPort, *, observer_factory: ObserverFactory | None = None) -> None:
+    def __init__(
+        self, store: KnowledgeStore, engine: InquiryPort, *, observer_factory: ObserverFactory | None = None,
+        live_retrieval: bool = False,
+    ) -> None:
         self._database = ChatRepository(store)  # 会话事务和已发布版本共用业务连接。
         self._engine = engine  # 仅接收当前侧授权输入的问答执行端口。
         self._observer_factory = observer_factory  # 普通聊天不绑定持久化诊断。
+        self._live_retrieval = live_retrieval  # 独立评测的回答流沿用原有事件序列。
         self._receipts: dict[tuple[str, str, int, str], _Receipt] = {}  # 进程内按动作、资源和去重键保存受理回执。
         self._active: dict[str, _Flow] = {}  # 执行流编号到未结束的事件缓存。
         self._terminal_sequences: dict[tuple[str, str], int] = {}  # 已提交终态的序号，正文读权威快照。
@@ -201,6 +229,7 @@ class ChatService:
     def create(self, run_id: str, key: str) -> Chat:
         scope, fingerprint, previous = self._receipt("create", "", 0, key, run_id)
         if previous is not None and "run_id" in previous:
+            self._require_access(previous["chat_id"])
             return cast(Chat, previous)
         with self._database.transaction() as database:
             chat = database.create(uuid4().hex, run_id)
@@ -210,6 +239,10 @@ class ChatService:
     def chat(self, chat_id: str) -> Chat:
         with self._database.transaction() as database:
             return database.chat(chat_id)
+
+    def _require_access(self, chat_id: str) -> None:
+        with self._database.transaction() as database:
+            database.require_access(chat_id)
 
     def rename(self, chat_id: str, title: str) -> Chat:
         with self._database.transaction() as database:
@@ -240,12 +273,13 @@ class ChatService:
     def ask(self, chat_id: str, question: str, key: str) -> Turn:
         scope, fingerprint, previous = self._receipt("ask", chat_id, 0, key, question)
         if previous is not None and "turn_no" in previous:
+            self._require_access(chat_id)
             return cast(Turn, previous)
         self._require_open()
         with self._database.transaction() as database:
             chat = database.chat(chat_id)
             database.require_idle(chat_id)
-            history = database.history(chat_id, _HISTORY_TURNS, _HISTORY_CHARS)
+            history = database.history(chat_id)
             turn_no = database.add_question(chat_id, question)
             flow = _Flow(chat_id, turn_no, "wiki", uuid4().hex)
             database.queue(chat_id, turn_no, flow.mode, flow.stream_id)
@@ -257,6 +291,7 @@ class ChatService:
     def compare(self, chat_id: str, turn_no: int, key: str) -> Turn:
         scope, fingerprint, previous = self._receipt("compare", chat_id, turn_no, key, "")
         if previous is not None and "turn_no" in previous:
+            self._require_access(chat_id)
             return cast(Turn, previous)
         self._require_open()
         with self._database.transaction() as database:
@@ -281,12 +316,18 @@ class ChatService:
     def stop(self, chat_id: str, turn_no: int, stream_id: str, key: str) -> Turn:
         scope, fingerprint, previous = self._receipt("stop", chat_id, turn_no, key, stream_id)
         if previous is not None and "turn_no" in previous:
+            self._require_access(chat_id)
             return cast(Turn, previous)
         flow = self._active.get(stream_id)
         with self._database.transaction() as database:
+            database.require_access(chat_id)
             row = database.stream(chat_id, turn_no, stream_id)
-            if not database.terminate(chat_id, stream_id, "stopped", flow.elapsed() if flow else None,
-                                      resolved=flow.progress.resolved_question if flow else None):
+            if not database.terminate(
+                chat_id, stream_id, "stopped", flow.elapsed() if flow else None,
+                resolved=flow.progress.resolved_question if flow else None,
+                retrieval_events=flow.capture.terminal("stopped", None) if flow else None,
+                tokens=flow.capture.tokens if flow else None,
+            ):
                 raise BuildError(409, "STATE_CHANGED", "目标流已结束，请读取当前轮次。")
             snapshot = database.turn(chat_id, turn_no, verify=False)
         self._receipts[scope] = _Receipt(fingerprint, chat_id, snapshot)
@@ -302,12 +343,14 @@ class ChatService:
 
     def _launch(self, flow: _Flow, request: InquiryRequest) -> None:
         flow.progress = request.progress
-        if self._observer_factory is not None and flow.mode == "wiki":
+        flow.live_retrieval = self._live_retrieval
+        flow.progress.observer = flow.observe
+        if self._observer_factory is not None:
             try:
-                flow.progress.observer = self._observer_factory(InquiryIdentity(
+                flow.archive_observer = self._observer_factory(InquiryIdentity(
                     request.run_id, flow.chat_id, flow.turn_no, flow.mode, flow.stream_id, flow.progress.request_id,
                 ))
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 _LOG.warning("问答诊断初始化失败，记录缺失 追踪号=%s", flow.progress.request_id)
         self._active[flow.stream_id] = flow
         task = asyncio.create_task(self._execute(flow, request))
@@ -315,8 +358,14 @@ class ChatService:
         task.add_done_callback(self._workers.discard)
 
     async def _execute(self, flow: _Flow, request: InquiryRequest) -> None:
+        verified_chunks: list[str] = []  # 实时查读模式等终态提交后按原分段顺序发布。
+
         async def emit(text: str) -> None:
-            if text:
+            if not text:
+                return
+            if flow.live_retrieval:
+                verified_chunks.append(text)
+            else:
                 flow.append("delta", text)
 
         async def preview(text: str | None) -> None:
@@ -332,12 +381,21 @@ class ChatService:
             result = await self._engine.answer(request, emit, flow.stop)
             if flow.stop.is_set():
                 return
+            checked_text = "".join(verified_chunks) if flow.live_retrieval else "".join(
+                event["delta"] or "" for event in flow.events if event["kind"] == "delta"
+            )
             with self._database.transaction() as database:
-                validated, citations = _validate_result(database, request, result, flow.events)
+                validated, citations = _validate_result(database, request, result, checked_text)
                 if not database.complete(flow.chat_id, flow.turn_no, flow.mode, flow.stream_id, request.run_id,
-                                         validated, citations, flow.elapsed() or 0):
+                                         validated, citations, flow.elapsed() or 0,
+                                         retrieval_events=flow.capture.terminal("done", None, len(citations))):
                     return
                 answer = database.answer(database.stream(flow.chat_id, flow.turn_no, flow.stream_id), request.run_id)
+            if flow.live_retrieval:
+                # 整轮已经停止调用工具且提交成功。成功信号与原分段一起交付，避免校验或落库失败后误闪。
+                flow.append("retrieval_done")
+                for chunk in verified_chunks:
+                    flow.append("delta", chunk)
             self._publish_terminal(flow, answer)
         except asyncio.CancelledError:
             if not flow.stop.is_set():
@@ -348,14 +406,19 @@ class ChatService:
                 self._fail(flow, request.run_id, error)
         finally:
             flow.progress.preview = None
+            flow.progress.observer = None
 
     def _fail(self, flow: _Flow, run_id: str, error: Exception) -> None:
         problem = _problem(error, flow.progress.request_id)
         _record_failure(flow, error, problem)
         try:
             with self._database.transaction() as database:
-                if not database.terminate(flow.chat_id, flow.stream_id, "failed", flow.elapsed(), problem,
-                                          resolved=flow.progress.resolved_question):
+                if not database.terminate(
+                    flow.chat_id, flow.stream_id, "failed", flow.elapsed(), problem,
+                    resolved=flow.progress.resolved_question,
+                    retrieval_events=flow.capture.terminal("failed", problem["message"]),
+                    tokens=flow.capture.tokens,
+                ):
                     return
                 answer = database.answer(database.stream(flow.chat_id, flow.turn_no, flow.stream_id), run_id)
         except BuildError:
@@ -366,15 +429,15 @@ class ChatService:
 
     def _publish_terminal(self, flow: _Flow, answer: Answer) -> None:
         # 只写已提交的实际终态。终止、引用校验失败时不能把模型草稿当成已交付引文。
-        if flow.progress.observer is not None:
-            try:
-                flow.progress.observer("终态", {
-                    "状态": answer["status"],
-                    "错误码": answer["error"]["code"] if answer["error"] else None,
-                    "最终引用编号": [entry["cid"] for entry in answer["citations"]],
-                })
-            except Exception:
-                _LOG.warning("问答诊断收尾失败，记录不完整 追踪号=%s", flow.progress.request_id)
+        if flow.archive_observer is not None:
+            observe_inquiry(flow.archive_observer, "终态", {
+                "状态": answer["status"],
+                "错误码": answer["error"]["code"] if answer["error"] else None,
+                "错误说明": answer["error"]["message"] if answer["error"] else None,
+                "最终引用编号": [entry["cid"] for entry in answer["citations"]],
+                "回答": answer["answer"], "引文": answer["citations"],
+                "耗时毫秒": answer["elapsed_ms"], "词元": answer["tokens"],
+            })
         sequence = len(flow.events) + 1
         flow.final = flow.event(sequence, result=answer)
         self._terminal_sequences[flow.chat_id, flow.stream_id] = sequence
@@ -384,6 +447,7 @@ class ChatService:
 
     def events(self, chat_id: str, turn_no: int, stream_id: str, after: int) -> AsyncGenerator[AnswerEvent | None, None]:
         with self._database.transaction() as database:
+            database.require_access(chat_id)
             row = database.stream(chat_id, turn_no, stream_id)
             flow = self._active.get(stream_id)
             if row["status"] in ("done", "failed", "stopped"):
@@ -399,9 +463,12 @@ class ChatService:
                 raise BuildError(409, "STATE_CHANGED", "目标流或事件游标不可用，请读取当前轮次。")
             return self._follow(flow, flow.events, after)
 
-    @staticmethod
-    async def _follow(flow: _Flow, events: list[AnswerEvent], after: int) -> AsyncGenerator[AnswerEvent | None, None]:
+    async def _follow(self, flow: _Flow, events: list[AnswerEvent], after: int) -> AsyncGenerator[AnswerEvent | None, None]:
         while True:
+            try:
+                self._require_access(flow.chat_id)
+            except BuildError:
+                return  # 下架后停止向已订阅的连接交付，保留服务内的会话记录。
             final = flow.final
             # 停止或失败后，较慢的订阅也直接收到终态，跳过剩余的未完成正文。
             if final is not None and (final["kind"] in ("failed", "stopped") or after >= len(events)):

@@ -8,18 +8,22 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from backend.tests.release_fixture import prepare_release
-from backend.wiki.application.inquiry_port import HistoryTurn, InquiryProgress, InquiryRequest
+from backend.wiki.application.chat_service import ChatService
+from backend.wiki.application.inquiry_port import HistoryTurn, InquiryIdentity, InquiryProgress, InquiryRequest
 from backend.wiki.application.material_intake import MaterialIntake
+from backend.wiki.application.reader import PublishedPage
 from backend.wiki.domain.materials import BuildSelection, BuiltinSample, SourceInput
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
-from backend.wiki.infrastructure.version_reader import VersionReader
-from backend.wiki.runtime.inquiry import InquiryEngine
+from backend.wiki.infrastructure.version_reader import InquiryPage, VersionReader
+from backend.wiki.runtime.files import LookupDenied, RuntimeContext
+from backend.wiki.runtime.inquiry import InquiryEngine, _InquiryTools
 from backend.wiki.runtime.loop import Budget, ToolLoop
-from backend.wiki.runtime.protocol import Json, ModelReply, ModelRequest, RuntimeFailure, TextDelta, ToolCall, parse_object, tool_content
+from backend.wiki.runtime.protocol import Json, ModelReply, ModelRequest, Role, RuntimeFailure, TextDelta, ToolCall, Usage, parse_object, tool_content
+from backend.wiki.runtime.schema import Search, tool_definitions
 
 
 def _call(number: int, name: str, **args: Json) -> ToolCall:
-    return ToolCall(f"t{number}", name, tool_content(args))
+    return ToolCall(f"call_{number}", name, tool_content(args))
 
 
 def _tools(*calls: ToolCall) -> tuple[ModelReply | TextDelta, ...]:
@@ -53,6 +57,7 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(directory.cleanup)
         store = KnowledgeStore(Path(directory.name))
         self.addCleanup(store.close)
+        self.store = store
         materials = (SourceInput("合成公告.txt", "合成主体授权正文\nAuthorization: Bearer private-value\n".encode()),)
         intake = MaterialIntake(store, {"sample": BuiltinSample("合成演示", materials)})
         accepted = intake.accept(BuildSelection(True, sample_id="sample"), "合成演示版")
@@ -87,17 +92,21 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
             "准备发送", "模型回执", "工具", "工具", "工具", "准备发送", "模型回执", "工具", "准备发送", "模型回执",
         ])
         events = self.events
-        self.assertEqual([item[1] for item in (events[0], events[1], events[5], events[6], events[8], events[9])],
-                         [{"模型轮次": number} for number in (1, 1, 2, 2, 3, 3)])
+        self.assertEqual([item[1]["模型轮次"] for item in (events[0], events[1], events[5], events[6], events[8], events[9])],
+                         [1, 1, 2, 2, 3, 3])
+        self.assertEqual(events[5][1]["工具关联"], events[6][1]["工具关联"])
+        self.assertEqual(events[5][1]["工具关联"], [
+            {"模型轮次": 1, "序号": index, "调用编号": f"call_{index}"} for index in (1, 2, 3)
+        ])
+        self.assertEqual(events[9][1]["工具关联"], [{"模型轮次": 2, "序号": 1, "调用编号": "call_3"}])
         first_tools = [event[1] for event in events[2:5]]
         self.assertEqual([tool["工具"] for tool in first_tools], ["search", "search", "read_lines"])
         self.assertEqual([tool["序号"] for tool in first_tools], [1, 2, 3])
-        self.assertEqual([tool["调用编号"] for tool in first_tools], ["调用-1-1", "调用-1-2", "调用-1-3"])
+        self.assertEqual([tool["调用编号"] for tool in first_tools], ["call_1", "call_2", "call_3"])
         self.assertEqual([tool["有进展"] for tool in first_tools], [True, False, True])
         self.assertEqual(first_tools[1]["回执"], {"ok": True, "data": {"hits": [], "cursor": None}})
         self.assertEqual(first_tools[2]["参数"], {"scope": "wiki", "target": "example", "start": 2, "end": 2})
         for event, message in zip(first_tools, model.requests[1].messages[-3:], strict=True):
-            self.assertEqual(set(event), {"模型轮次", "序号", "工具", "调用编号", "参数", "回执", "重放", "有进展", "耗时毫秒"})
             elapsed = event["耗时毫秒"]
             self.assertIs(type(elapsed), int)
             assert isinstance(elapsed, int)
@@ -105,6 +114,13 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
             content = message["content"]
             assert isinstance(content, str)
             self.assertEqual(event["回执"], parse_object(content))
+        hit_mapping = first_tools[0]["命中证据"]
+        assert isinstance(hit_mapping, list)
+        self.assertEqual([entry["证据"] != [] for entry in hit_mapping], [False, True])
+        self.assertEqual(first_tools[2]["原文定位"], [
+            {"编号": self.citation, "资料编号": "d0001", "中文起行": 1, "中文末行": 2,
+             "原文起行": None, "原文末行": None},
+        ])
         replay = events[7][1]
         self.assertEqual(replay["调用编号"], first_tools[2]["调用编号"])
         self.assertEqual((replay["序号"], replay["重放"], replay["有进展"], replay["回执"]),
@@ -187,17 +203,32 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
         for hidden in ("根本没有执行", "模型虚构工具", "模型原始失败参数"):
             self.assertNotIn(hidden, repr(self.events))
 
+    async def test_cursor_correction_is_recorded_without_revealing_invalid_cursor(self) -> None:
+        bad = _call(1, "search", scope="wiki", target="example", query="合成主体", cursor="其他会话的游标")
+        fixed = _call(2, "search", scope="wiki", target="example", query="合成主体")
+        model = _Transport(_tools(bad), _tools(fixed), (ModelReply("查询完成。"),))
+        await InquiryEngine(ToolLoop(model), self.reader).answer(
+            InquiryRequest(self.run_id, "wiki", "合成问题", progress=InquiryProgress(observer=self.observe)),
+            self.emit, asyncio.Event(),
+        )
+        first, second = [data for event, data in self.events if event == "工具"]
+        self.assertEqual(first["参数"], {"scope": "wiki", "target": "example", "query": "合成主体", "cursor": True})
+        self.assertIn("请清空分页游标", repr(first["回执"]))
+        self.assertNotIn("其他会话的游标", repr(self.events))
+        self.assertIn("命中证据", second)
+
     async def test_last_empty_result_stops_without_marking_another_model_send(self) -> None:
-        model = _Transport(_tools(_call(1, "search", scope="wiki", query="没有此条目")))
+        model = _Transport(_tools(_call(1, "search", scope="wiki", query="没有此条目")),
+                           _tools(_call(2, "search", scope="wiki", query="没有此条目")))
         with self.assertRaises(RuntimeFailure) as failed:
             await InquiryEngine(ToolLoop(model, budget=Budget(no_progress_rounds=1)), self.reader).answer(
                 InquiryRequest(self.run_id, "wiki", "本轮用户问题", progress=InquiryProgress(observer=self.observe)),
                 self.emit, asyncio.Event(),
             )
         self.assertEqual(failed.exception.code, "NO_PROGRESS")
-        self.assertEqual([item[0] for item in self.events], ["准备发送", "模型回执", "工具"])
+        self.assertEqual([item[0] for item in self.events], ["准备发送", "模型回执", "工具"] * 2)
         self.assertFalse(self.events[-1][1]["有进展"])
-        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(len(model.requests), 2)
 
     async def test_receive_failure_before_or_after_send_has_no_model_receipt(self) -> None:
         for before_send in (True, False):
@@ -210,7 +241,11 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
                         self.emit, asyncio.Event(),
                     )
                 self.assertEqual(failed.exception.code, "UPSTREAM_ERROR")
-                self.assertEqual(self.events, [] if before_send else [("准备发送", {"模型轮次": 1})])
+                if before_send:
+                    self.assertEqual(self.events, [])
+                else:
+                    self.assertEqual([kind for kind, _ in self.events], ["准备发送", "模型请求未完成"])
+                    self.assertEqual(self.events[0][1], {"模型轮次": 1, "工具关联": []})
 
     async def test_missing_observer_skips_diagnostic_payload_processing(self) -> None:
         model = _Transport(_tools(_call(1, "read_lines", scope="wiki", target="example", start=2, end=2)),
@@ -221,3 +256,133 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
             )
         sanitizer.assert_not_called()
         self.assertEqual(result.answer, "合成终答")
+
+    def test_selected_wiki_file_search_binds_pagination_and_rejects_other_roles(self) -> None:
+        pages = [
+            InquiryPage(PublishedPage(name, name, "主体", (), "\n".join(["已知条件"] * 25), (), ()), (), False)
+            for name in ("first", "second")
+        ]
+        tools = _InquiryTools(RuntimeContext("analyst", self.run_id, True), pages=pages)
+
+        def read(target: str | None, cursor: str | None = None) -> dict[str, Json]:
+            return tools.execute(Search(scope="wiki", query="已知条件", target=target, cursor=cursor), lambda: None).data
+
+        initial = read("first")
+        cursor = initial["cursor"]
+        assert isinstance(cursor, str)
+        continuation = read("first", cursor)
+        hits = continuation["hits"]
+        assert isinstance(hits, list)
+        self.assertEqual([item["start"] for item in hits if isinstance(item, dict)], list(range(21, 26)))
+        self.assertTrue(all(isinstance(item, dict) and item["target"] == "first" for item in hits))
+        for target in (None, "second", "../hidden"):
+            with self.assertRaises(LookupDenied):
+                read(target, cursor)
+        full_cursor = read(None)["cursor"]
+        assert isinstance(full_cursor, str)
+        with self.assertRaises(LookupDenied):
+            read("first", full_cursor)
+        raw = _InquiryTools(RuntimeContext("baseline", self.run_id, True))
+        with self.assertRaises(RuntimeFailure) as error:
+            raw.execute(Search(scope="raw", query="已知条件", target="first"), lambda: None)
+        self.assertEqual(error.exception.code, "FORBIDDEN")
+        expectations: tuple[tuple[Role, bool], ...] = (("analyst", True), ("baseline", True), ("extractor", False))
+        for role, offered in expectations:
+            search_def = next(function for tool in tool_definitions(role)
+                              if isinstance(function := tool["function"], dict) and function["name"] == "search")
+            params = search_def["parameters"]
+            assert isinstance(params, dict) and isinstance(params["properties"], dict)
+            self.assertEqual("target" in params["properties"], offered)
+
+    async def test_committed_detail_survives_refresh_failure_stop_and_isolates_comparison_retry(self) -> None:
+        second_request = asyncio.Event()
+        hold = asyncio.Event()
+        read = _call(1, "read_lines", scope="wiki", target="example", start=2, end=2)
+        auth = "https://someone:protected@private.invalid/file?access_token=secret-value"
+        raw_query = ToolCall("call_sk-should-not-be-visible", "search", tool_content({"scope": "raw", "query": auth}))
+        raw_read = _call(2, "read_lines", scope="raw", target="d0001", start=1, end=2)
+
+        class BlockingTransport(_Transport):
+            async def receive_with_send(self, request: ModelRequest, on_send: Callable[[], None]) -> AsyncIterator[ModelReply | TextDelta]:
+                if len(self.requests) == 4:
+                    self.requests.append(request)
+                    on_send()
+                    second_request.set()
+                    await hold.wait()
+                    return
+                async for frame in super().receive_with_send(request, on_send):
+                    yield frame
+
+        model = BlockingTransport(
+            (ModelReply(calls=(read,), usage=Usage(4, 2)),), (),
+            (ModelReply(calls=(raw_query,), usage=Usage(3, 1)),),
+            (ModelReply(calls=(raw_read,), usage=Usage(4, 2)),), (),
+            (ModelReply("原文重试通过。", usage=Usage(5, 2)),),
+        )
+        identities: list[InquiryIdentity] = []
+        terminal_payloads: list[dict[str, object]] = []
+
+        def bind(identity: InquiryIdentity) -> Callable[[str, dict[str, object]], None]:
+            identities.append(identity)
+
+            def archive(kind: str, data: dict[str, object]) -> None:
+                if kind == "终态":
+                    terminal_payloads.append(data)
+                elif kind == "工具":
+                    data.clear()
+                    raise OSError("模拟评测归档失败")
+
+            return archive
+
+        service = ChatService(self.store, InquiryEngine(ToolLoop(model), self.reader), observer_factory=bind)
+        self.addAsyncCleanup(service.close)
+        chat = service.create(self.run_id, "create")["chat_id"]
+
+        async def terminal(stream: str) -> dict[str, object]:
+            async for event in service.events(chat, 1, stream, 0):
+                if event is not None and event["result"] is not None:
+                    return dict(event["result"])
+            raise AssertionError("缺少终态")
+
+        wiki_stream = service.ask(chat, "合成问题", "ask")["wiki"]["stream_id"]
+        wiki = await terminal(wiki_stream)
+        self.assertEqual(wiki["status"], "failed")
+        self.assertIn("call_1", repr(wiki["retrieval_events"]))
+        self.assertIn("模型请求未完成", repr(wiki["retrieval_events"]))
+        self.assertEqual(wiki, await terminal(wiki_stream))
+        first_compare = service.compare(chat, 1, "raw1")["raw"]
+        assert first_compare is not None
+        raw_stream = first_compare["stream_id"]
+        await asyncio.wait_for(second_request.wait(), 10)
+        stopped = service.stop(chat, 1, raw_stream, "stop")["raw"]
+        assert stopped is not None
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertEqual(stopped, await terminal(raw_stream))
+        raw_details = repr(stopped["retrieval_events"])
+        for value in ("protected", "private.invalid", "secret-value", "sk-should-not-be-visible", "private-value"):
+            self.assertNotIn(value, raw_details)
+        self.assertIn("合成主体授权正文", raw_details)
+        self.assertIn("call_2", raw_details)
+        self.assertIn("已排除认证地址", raw_details)
+        self.assertEqual(service.turn(chat, 1)["wiki"], wiki)
+        with patch("backend.wiki.application.inquiry_observation.InquiryCapture.record",
+                   side_effect=OSError("模拟临时投影失败")):
+            retry = service.compare(chat, 1, "raw2")["raw"]
+            assert retry is not None
+            self.assertNotEqual(retry["stream_id"], raw_stream)
+            retried = await terminal(retry["stream_id"])
+        self.assertEqual(retried["status"], "done")
+        self.assertNotIn("call_2", repr(retried["retrieval_events"]))
+        self.assertEqual(retried["previous_retrievals"], [{
+            "elapsed_ms": stopped["elapsed_ms"],
+            "stream_id": raw_stream, "status": "stopped", "retrieval_events": stopped["retrieval_events"],
+        }])
+        self.assertNotIn("previous_retrievals", wiki)
+        self.assertIn("检索过程记录不完整", repr(retried["retrieval_events"]))
+        self.assertEqual([(item.mode, item.stream_id) for item in identities],
+                         [("wiki", wiki_stream), ("raw", raw_stream), ("raw", retry["stream_id"])])
+        self.assertEqual([item["状态"] for item in terminal_payloads], ["failed", "stopped", "done"])
+        self.assertEqual(terminal_payloads[-1]["回答"], "原文重试通过。")
+        service.delete(chat)
+        with self.store.transaction() as database:
+            self.assertEqual(database.execute("SELECT count(*) FROM temp.answers").fetchone()[0], 0)

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'sha256-__SCRIPT_HASH__'; style-src 'sha256-__STYLE_HASH__'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'">
+<title>知识库 · 评测报告</title>
+<style>__STYLES__</style></head>
+<body class="preview" id="top">
+<section id="notice" class="panel"><h1>评测报告</h1><p>正在检查报告数据。若页面没有继续加载，请使用支持本地脚本的浏览器打开完整文件。</p></section>
+<div id="reader" hidden>
+<aside>
+<a class="brand" href="#report"><span aria-hidden="true"></span>知识库</a>
+<nav aria-label="报告视图"><small>本批评测</small>
+<a href="#report" id="summaryTab" aria-current="page"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z M8 16v-3m4 3V8m4 8v-5"/></svg>评测报告</a>
+<a href="#retest" id="retestTab"><svg viewBox="0 0 24 24"><path d="M9 5H5v16h14V5h-4M9 3h6v4H9z M8 14l3 3 5-6"/></svg>复测清单</a></nav>
+<nav class="toc" aria-label="本页目录"><small>本页目录</small>
+<div class="report-only"><a href="#top">评测概览</a><a href="#methods">指标说明</a><a href="#process">构建过程</a><a href="#performance">题型表现</a><a href="#cost">词元与耗时</a></div>
+<a href="#questions" id="tocQuestions">逐题核对</a><a href="#batch">批次信息</a></nav>
+<div class="sidefoot"><small>离线报告</small><span id="batchNo"></span></div>
+</aside>
+<div class="bar"><a id="evaluationBack" href="#report">评测</a><span>/</span><span id="crumb">评测报告</span><span class="tag" id="mark"></span></div>
+<main>
+<header class="preview-title">
+<div><h1 id="title"></h1><p id="scope"></p></div>
+<select id="type" aria-label="筛选题型"><option value="">全部题型</option></select>
+</header>
+<div id="reviewIntro" hidden>本清单只展示本批记录。可以复制题干，展开参考答案，对照原回答。</div>
+<div class="report-only">
+<section class="panel score-summary" aria-label="八项指标均值" aria-live="polite"></section>
+<section class="calc" id="methods" aria-labelledby="methodTitle">
+<h2 id="methodTitle">评测指标是如何计算的？</h2>
+<p>上方八项指标分别反映知识库构建、知识检索和回答质量的整体表现。</p>
+<p>每项指标先对每道题单独评分，再将这些题目的得分相加，除以参与该项评分的题目数量，得到最终显示的百分比。</p>
+<p>部分题目因系统执行失败、评测记录缺失或题型本身不涉及该指标，不参与对应指标的统计。</p>
+<details id="excluded">
+<summary>查看未参与评分的题目及原因<span id="excludedCount"></span></summary>
+<div id="reasons"></div>
+</details>
+<p id="allScored" hidden>当前范围内的每道题都参与了全部指标的评分。</p>
+<details id="formulas"><summary>查看各项指标的计算公式</summary>
+<p class="note">零分也参与计算。没有题目参与某项评分时，该项显示“—”。切换题型会更新上方指标和题目列表，列表内的搜索与筛选只改变显示的题目。</p>
+<table aria-label="单题计算公式和各项未参与评分的题数"><thead><tr><th scope="col">指标与单题计算公式</th><th scope="col">不可算</th><th scope="col">不适用</th></tr></thead><tbody id="definitions"></tbody></table>
+</details>
+</section>
+<nav class="report-nav" aria-label="快速定位"><a href="#process">构建过程</a><a href="#performance">题型表现</a><a href="#cost">用量与耗时</a><a href="#questions">逐题核对</a><a href="#retest">复测清单 →</a></nav>
+<h2 id="process">构建过程</h2><p class="note" id="buildInfo"></p>
+<div class="panel" id="build"></div>
+<details class="build-detail"><summary id="checkTitle">检查记录与重试</summary><div class="body" id="checks"></div></details>
+<h2 id="performance">题型表现</h2><p class="note">点题型查看对应题目。同一道题有多个问题也只计一次。</p><div class="panel" id="types"></div>
+<h2 id="cost">模型调用与已报告用量</h2>
+<p class="note">应用累计包含构建和问答，判卷单列。词元合计为完整回执中的输入加输出，缓存计入输入，推理计入输出。重试计入消耗，不增加题数。</p>
+<div class="panel" id="usage"></div><h3>分段用量</h3><div class="panel" id="segment-usage"></div>
+<h3>未收到完整用量回执</h3><div class="panel" id="unreceived"></div><p id="costNote" class="note"></p>
+<h3>逐题耗时</h3><div class="panel" id="latency"></div>
+<p class="note">仅纳入计时完整的样本。问答耗时含各次重试，按题求和。第 95 百分位按升序取累计达到 95% 的首个样本。各项时长之和不代表并发执行的实际经过时间。</p>
+</div>
+<div class="section-head" id="questions"><h2 id="qTitle">逐题核对</h2><small id="qHint"></small><div class="filter-hint" id="hint"></div></div>
+<div class="ranges" id="ranges" role="group" aria-label="按题目状态筛选"></div>
+<div class="filters">
+<label class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.7"/><path d="m16 16 4.5 4.5"/></svg><input type="search" id="search" aria-label="搜索题号、问题或回答" placeholder="搜索题号、问题或回答"></label>
+<button id="tagButton" aria-expanded="false" aria-controls="tagPanel" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 9 .2L21 12l-9 9L4 13Z"/><circle cx="9" cy="9" r="1.3"/></svg><span id="tagName">问题标签</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+<button id="reset" type="button">重置</button><span id="count" aria-live="polite"></span>
+</div>
+<div id="tagPanel" hidden>
+<div class="tagline"><span>按具体问题筛选</span><button type="button" id="hideTags">收起</button></div>
+<div id="tagList" role="group" aria-label="问题标签"></div>
+</div>
+<div data-pager="preview"></div><div id="items"></div><div data-pager="preview"></div>
+<details class="calc" id="batch"><summary>批次信息与数据来源</summary><p id="scopeNote"></p><dl id="identity"></dl></details>
+<footer id="footer"></footer>
+</main></div>
+<!-- report-schema（内嵌结构约束），不含运行凭据。 -->
+<script id="report-schema" type="application/json">__SCHEMA__</script>
+<!-- report-data（本批报告数据），生成时仅替换该块的正文。 -->
+<script id="report-data" type="application/json">__DATA__</script>
+<script>__SCRIPT__</script>
+</body></html>

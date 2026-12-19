@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections import defaultdict
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from ..application.build_ports import CandidateAudit, EventSink, Progress, Stage, StageTask
@@ -14,11 +15,11 @@ from ..domain.materials import PreparedRun, digest
 from ..domain.preparation import text_lines
 from .extraction_reuse import SavedExtraction, load_extraction
 from .files import Document, Evidence, FileTools, Fragment, Issue, Page, PageSnapshot, RuntimeContext, Span
-from .knowledge_editor import IDENTIFIER, KnowledgeEditor, links_for, path_for
+from .knowledge_editor import IDENTIFIER, KnowledgeEditor, path_for
 from .knowledge_files import CandidateFiles, read_bytes
 from .knowledge_pages import (
     candidate_bytes, initial_pages, issue_summaries, manifest, redirect_issue_resolutions, render_pages, snapshot_bytes,
-    pending_links, split_long_pages,
+    pending_links, observed_splits, legacy_render_pages, unlocatable_resolutions,
 )
 from .loop import BUILD_TOOL_TITLES, BuildToolFailure, ToolLoop, ToolStallFailure
 from .batch_diagnostic import BatchDiagnostic, BatchDraftFailure
@@ -74,6 +75,8 @@ class _SharedAttempt:
 class KnowledgeWorker:
     """各批独立工具上下文，同步共享已核验的局部编辑。"""
 
+    _public_file_tools = True
+
     def __init__(self, loop: ToolLoop, run: PreparedRun, raw_root: Path, wiki_root: Path, emit: EventSink) -> None:
         self._loop = loop  # 角色使用已注入的运行时模型适配器。
         self._run = run  # 外发确认后的本次构建快照。
@@ -90,9 +93,11 @@ class KnowledgeWorker:
         self._issues: dict[str, Issue] = {}  # 成功合入的疑问，按发现次序保存。
         self._selected: frozenset[str] = frozenset()  # 集中解疑实际选中的疑问编号。
         self._resolved_counts: tuple[int, int, int] = (0, 0, 0)  # 集中解疑结束时三类处置数量。
+        self._resolver_interruption: str | None = None  # 只保存可公开的中断原因。
         self._resolver_finished = False  # 只有解疑成功完成才按完成口径汇总。
         self._resolver_started = False  # 集中解疑只进入一次，失败也不重新打开。
         self._organizer_started = False  # 整理不重复进入。
+        self._before_organizing: dict[str, PageSnapshot] = {}  # 整理开始时的不可变快照，供拆分查证。
         self._organized = False  # 整理已通过工具及文件核验。
         self._organizer_handoff: OrganizerHandoff | None = None  # 仅同一任务的中断整理可消耗一次此交接。
         self._extracted: set[str] = set()  # 成功完整提取的不同正文片段编号。
@@ -267,39 +272,30 @@ class KnowledgeWorker:
 
     def _task_text(self, stage: StageTask, handoff: OrganizerHandoff | None = None) -> str:
         verified = [batch for batch, parts in self._batches.items() if parts.issubset(self._checked)]
-        task: dict[str, object] = {
-            "计划中的任务": stage.task, "当前批次": stage.batch, "本次尝试": stage.attempt,
-            "仍未恢复的执行错误": stage.failures,
+        directory = f"batches/{stage.batch}/" if stage.batch is not None else "batches/"
+        resolution = "集中解疑已完成" if self._resolver_finished else "集中解疑未完成，请核对已有处置和未处理疑问"
+        replacements = {
+            "批次目录": directory, "知识库目录": "wiki/", "批次数": str(len(self._batches)),
+            "解疑状态": resolution, "核查者总数": str(len(self._batches)), "已完成数": str(len(verified)),
         }
+        instruction = stage.task
+        for label, value in replacements.items():
+            instruction = instruction.replace("{" + label + "}", value)
+        task: dict[str, object] = {"任务": instruction, "知识库目录": "wiki/"}
+        if stage.batch is not None or stage.agent == "resolver":
+            task["原文目录"] = directory
+        if stage.agent == "resolver":
+            task["实际冻结疑问数"] = len(self._issues)
+        if stage.agent == "analyzer":
+            task["解疑状态"] = resolution
         if stage.agent == "organizer":
-            task["已成功核查的批次"] = stage.analyzed or verified
-            task["已成功核查的不同批次数"] = len(verified)
-            task["未完成核查的批次"] = [batch for batch in self._batches if batch not in verified]
-            task["待补知识链接（来源页、目标裸名）"] = pending_links(self._pages)
+            task["核查总数"] = len(self._batches)
+            task["实际完成数"] = len(verified)
             if handoff is not None:
                 task["同一整理尝试接续"] = {
                     "已提交编辑的页面": handoff.writes,
-                    "已成功工具次数（不含重放）": {BUILD_TOOL_TITLES.get(tool, tool): count
-                                                   for tool, count in handoff.tools.items()},
-                    "上次编辑拒绝": handoff.last_edit_rejection,
-                    "接续要求": ("基于当前已提交的候选继续整理。先重新查读目录、疑问清单和当前页面，"
-                                 "保留已提交的修改，勿重复写入。仍需局部编辑时，按工具定义检查参数，"
-                                 "追加不传行号，修订用已读正文的起止行，避开页首。"
-                                 "编辑后按回执回读，再提交整理结果。"),
+                    "接续要求": "从当前已提交的候选接续。先查读要修改的文件，编辑后按回执回读。",
                 }
-        if stage.batch is not None:
-            # 只发定位，不代读规范。知识规范与原文属于不同权限范围。
-            task["规范读取入口"] = {
-                "scope": "wiki", "target": "_schema",  # 读取知识区的规范页。
-                "start": 1, "end": len(self._pages["_schema"].lines),  # 规范首页至实际末行。
-            }
-            task["本批入口"] = [
-                {"doc_id": doc.id, "fragment_id": part.id, "start": part.span.start, "end": part.span.end,
-                 "source_key": part.source_key(doc.id),
-                 "source_header": part.source_header, "segment": part.segment, "segment_count": part.segment_count,
-                 "context": [{"start": region.start, "end": region.end} for region in part.context]}
-                for doc in self._documents for part in doc.fragments if part.batch_id == stage.batch
-            ]
         if stage.agent == "extractor" and stage.batch and self.saved is not None:
             task["前次已写入的相关页"] = [
                 {"page_id": key, "line_count": len(self._pages[key].lines)}
@@ -379,6 +375,13 @@ class KnowledgeWorker:
         try:
             await self._execute(stage, stop, sharing)
         except BaseException as failure:
+            if stage.agent == "resolver" and self._resolver_started and not self._resolver_finished:
+                if isinstance(failure, RuntimeFailure):
+                    self._resolver_interruption = str(failure)
+                elif isinstance(failure, asyncio.CancelledError) or stop.is_set():
+                    self._resolver_interruption = "任务已取消"
+                else:
+                    self._resolver_interruption = "执行中断，请查阅构建记录"
             if stage.attempt == 1 and stage.batch is not None and isinstance(failure, RuntimeFailure):
                 reason: str | BatchDiagnostic
                 if isinstance(failure, BatchDraftFailure):
@@ -396,11 +399,13 @@ class KnowledgeWorker:
             self._active.discard(key)
 
     async def _execute(self, stage: StageTask, stop: asyncio.Event, sharing: _SharedAttempt) -> None:
+        from .build_files import fragment_file_key
+
         self._checkpoint(stop)
         expected = self._authorize(stage)
         self._check_raw()
         if not self._pages:
-            starting = render_pages(initial_pages(), {}, frozenset(), self._source_names)
+            starting = (render_pages if self._public_file_tools else legacy_render_pages)(initial_pages(), {}, frozenset(), self._source_names)
             self._files.initialize()
             self._commit(starting, {}, "初始化候选")
         self._files.check(candidate_bytes(self._pages))
@@ -416,6 +421,8 @@ class KnowledgeWorker:
         if stage.agent == "resolver":
             self._resolver_started = True
             frozen = self._issues.copy()
+            if self._public_file_tools:
+                self._selected = frozenset(frozen)
             self._update_views(sharing, organized=False)
             if not frozen:
                 await self._emit(Progress("解疑", "冻结的疑问队列为空，已在本地完成，无需请求模型。", "resolver"))
@@ -426,9 +433,8 @@ class KnowledgeWorker:
         if stage.agent == "organizer":
             self._organizer_handoff = None
             self._organizer_started = True
+            self._before_organizing = handoff.baseline if handoff and handoff.baseline else self._pages.copy()
             if handoff is None:
-                split, redirected = split_long_pages(self._pages, self._issues)
-                sharing.commit(split, (), redirected, "按主题拆分长页", None)
                 self._update_views(sharing, organized=False)
 
         pages = self._authorized_pages()
@@ -438,8 +444,10 @@ class KnowledgeWorker:
             meter = current_meter()
             usage = meter.snapshot_after_request() if meter is not None else None
             title = BUILD_TOOL_TITLES.get(name)
+            display = {"glob": "list_pages", "grep": "search", "read": "read_lines",
+                       "write": "write_page", "edit": "edit_page"}.get(name, name)
             await self._emit(Progress(_STAGE_TITLE[stage.agent], f"{title or '工具请求'} · {result}",
-                                      stage.agent, stage.batch, elapsed_ms=elapsed_ms, tool=name if title else None,
+                                      stage.agent, stage.batch, elapsed_ms=elapsed_ms, tool=display if title else None,
                                       usage=usage, attempt=stage.attempt if stage.batch is not None else None))
 
         source_parts = None
@@ -451,15 +459,22 @@ class KnowledgeWorker:
                           documents=self._documents if stage.agent != "organizer" else (), pages=pages, editor=editor,
                           issues=tuple(self._issues.values()), selected_issues=frozenset(frozen), shared=sharing,
                           source_parts=source_parts,
+                          public_build=self._public_file_tools,
+                          issue_sources={part.id: fragment_file_key(doc, part)
+                                         for doc in self._documents for part in doc.fragments},
+                          resume_writes=handoff.writes if handoff is not None else (),
+                          resume_migrations=handoff.migrations if handoff is not None else (),
                           prior_pages=self.saved.touched[stage.batch] if (
                               self.saved and stage.agent == "extractor" and stage.batch) else ())
+        if stage.agent == "organizer":
+            files.organizer_baseline = self._before_organizing
         try:
             attempt = await self._loop.run_tools(
                 files, system=SYSTEM[stage.agent], task=self._task_text(stage, handoff), stop=stop, on_tool=on_tool,
             )
         finally:
-            if stage.agent == "resolver":
-                # 工具上下文失败时会清空，实际处置以冻结前后已提交的疑问为据。
+            if stage.agent == "resolver" and not self._public_file_tools:
+                # 旧工具上下文失败时会清空，实际处置以冻结前后已提交的疑问为据。
                 self._selected = frozenset(key for key, prior in frozen.items() if self._issues[key] != prior)
         self._checkpoint(stop)
         reasons: dict[tuple[Stage, str], str] = {}
@@ -467,11 +482,11 @@ class KnowledgeWorker:
             schema_lines = len(self._pages["_schema"].lines)
             read_schema: set[int] = set()
             for read in attempt.changes.reads:
-                if read.scope == "raw":
+                if read.scope == "raw" and not self._public_file_tools:
                     break
                 if read.target == "_schema":
                     read_schema.update(range(read.span.start, read.span.end + 1))
-            if read_schema != set(range(1, schema_lines + 1)):
+            if not self._public_file_tools and read_schema != set(range(1, schema_lines + 1)):
                 raise RuntimeFailure("INVALID_RESULT")
             result = RESULTS[stage.agent].model_validate(attempt.result)
             if not isinstance(result, (ExtractorResult, AnalyzerResult)) or set(result.fragments) != expected:
@@ -481,11 +496,22 @@ class KnowledgeWorker:
             issues = self._redirect_issues(self._issues.copy(), editor, attempt.changes.deleted_pages)
             sharing.commit((), attempt.changes.deleted_pages, tuple(issue for key, issue in issues.items()
                            if issue != self._issues[key]), "移除已合并入口", None)
-            # 整理中追加和合并也可能令正文超长。使用实际导出大小，保留模型原文与每行引证。
-            preview = render_pages(self._pages, self._issues, self._selected, self._source_names, organized=True)
-            split, redirected = split_long_pages(self._pages, self._issues, rendered=preview,
-                                                reserved_ids=attempt.changes.deleted_pages)
-            sharing.commit(split, (), redirected, "按终稿大小拆分长页", None)
+            for source, related in observed_splits(self._before_organizing, self._pages).items():
+                if source in self._before_organizing:
+                    record("模型拆分知识页", source=source, targets=sorted(related))
+            if self._public_file_tools:
+                lost = unlocatable_resolutions(self._pages, self._issues, self._before_organizing)
+                review = []
+                for key in lost:
+                    item = self._issues[key]
+                    if not (item.resolution_trace and item.resolution_calls and item.resolution_citations
+                            and set(item.resolution_citations) <= self._evidence_text.keys()):
+                        raise RuntimeFailure("INVALID_RESULT")
+                    if not item.review_required:
+                        review.append(replace(item, review_required=True))
+                if review:
+                    sharing.commit((), (), tuple(review), "终稿复核解疑回链", None)
+                    record("解疑回链复核", review={item.id: True for item in review})
             self._update_views(sharing, organized=True)
             manifest(self._pages, self._run.run_id, {cid: source for cid, (source, _) in self._evidence_text.items()})
         await self._emit(Progress(_STAGE_TITLE[stage.agent], "已核对工具轨迹、正文覆盖和回读结果。", stage.agent, stage.batch,
@@ -509,9 +535,14 @@ class KnowledgeWorker:
             self._organized = True
 
     def _update_views(self, sharing: _SharedAttempt, *, organized: bool) -> None:
-        output = render_pages(self._pages, self._issues, self._selected, self._source_names, organized=organized)
+        if self._public_file_tools:
+            output = render_pages(self._pages, self._issues, self._selected, self._source_names,
+                                  organized=organized, baseline=self._before_organizing)
+        else:
+            output = legacy_render_pages(self._pages, self._issues, self._selected, self._source_names, organized=organized)
         changes = tuple(page for key, page in output.items() if page != self._pages.get(key))
-        sharing.commit(changes, (), (), "更新目录与疑问视图", None)
+        removed = tuple(k for k, page in self._pages.items() if page.info.category == "open_questions" and k not in output)
+        sharing.commit(changes, removed, (), "更新疑问视图" if self._public_file_tools else "更新目录与疑问视图", None)
 
     @staticmethod
     def _redirect_issues(issues: dict[str, Issue], editor: KnowledgeEditor, removed: tuple[str, ...]) -> dict[str, Issue]:
@@ -527,13 +558,16 @@ class KnowledgeWorker:
     def audit(self) -> CandidateAudit:
         checks = [f"提取已完整处理 {len(self._extracted)} / {len(self._expected)} 个正文片段",
                   f"核查已完整处理 {len(self._checked)} / {len(self._expected)} 个正文片段"]
-        checks.extend(f"{_STAGE_TITLE[role]}片段 {part} 无可用事实：{reason}"
-                      for (role, part), reason in self._no_facts.items())
+        for (role, part), reason in self._no_facts.items():
+            outcome = "未匹配有据事实，待核查" if "未匹配现有引证" in reason else "无可用事实"
+            checks.append(f"{_STAGE_TITLE[role]}片段 {part} {outcome}：{reason}")
         resolved, insufficient, open_issues = self._resolved_counts
         if self._resolver_finished:
             checks.append(f"集中解疑完成时已解决 {resolved} 项、材料不足 {insufficient} 项、未处理 {open_issues} 项")
         elif self._resolver_started:
-            checks.append("集中解疑未完成，已提交的处置和未处理疑问保留在知识库中。")
+            pending_count = sum(i.stage == "extractor" and i.outcome == "still_open" for i in self._issues.values())
+            reason = self._resolver_interruption or "任务中断"
+            checks.append(f"集中解疑未完成，尚有 {pending_count} 项未处理。{reason}。已提交的处置保留在构建记录中。")
         analyzer_issues = sum(issue.stage == "analyzer" for issue in self._issues.values())
         checks.append(f"核查新增有效疑问 {analyzer_issues} 项")
         failures: list[str] = []
@@ -555,12 +589,23 @@ class KnowledgeWorker:
             try:
                 files = candidate_bytes(self._pages)
                 self._files.check(files)
-                pages = manifest(self._pages, self._run.run_id, {key: value[0] for key, value in self._evidence_text.items()})
+                pages = manifest(self._pages, self._run.run_id,
+                                 {key: value[0] for key, value in self._evidence_text.items()},
+                                 observed_splits(self._before_organizing, self._pages), model_catalog=self._public_file_tools)
                 digests = {f"wiki/{path.as_posix()}": digest(content) for path, content in files.items()}
-                entries = {"skill" if name == "SKILL" else name for name in links_for(self._pages["_index"].lines)}
+                from ..domain.wiki_layout import catalog_entries
+                entries = catalog_entries(self._pages["_index"].lines, notes=checks)
                 valid_entries = len((entries & self._pages.keys()) - {"_index"})
                 checks.append(f"索引链接核对完成，实际列入 {valid_entries} 个不同有效入口")
                 checks.append("候选知识文件已逐字节回读，证据行段已核对")
+                owners: dict[str, set[str]] = {}
+                for key, page in self._pages.items():
+                    if page.info.category in ("entities", "metrics", "relations"):
+                        for name in (page.info.title, *page.info.aliases):
+                            owners.setdefault(name.strip().casefold(), set()).add(key)
+                for name, keys in sorted(owners.items()):
+                    if len(keys) > 1:
+                        checks.append(f"名称或别名待核对：{name}（{'、'.join(sorted(keys))}）")
                 if pending := pending_links(self._pages):
                     checks.append(f"尚有 {len(pending)} 处链接待补知识页，已按文字展示。")
                 if self._organized:

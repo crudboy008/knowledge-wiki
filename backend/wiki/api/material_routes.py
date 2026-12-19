@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from uuid import uuid4
 
 from fastapi import APIRouter, Request
@@ -88,6 +88,11 @@ async def _read_selection(request: Request) -> tuple[BuildSelection, str]:
             selection = await _selection(form)
     except HTTPException:
         raise BuildError(422, "INVALID_INPUT", "无法解析多段表单。") from None
+    library_ids = request.headers.getlist("X-Library-Id")
+    if library_ids:
+        if len(library_ids) != 1 or not library_ids[0].strip():
+            raise BuildError(422, "INVALID_INPUT", "请提供一个有效的目标知识库编号。", ("X-Library-Id",))
+        selection = replace(selection, library_id=library_ids[0].strip())
     return selection, request.headers.get("Idempotency-Key", "")
 
 

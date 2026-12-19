@@ -9,7 +9,7 @@ from typing import Any
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
-DOCS_DIR = Path(__file__).resolve().parents[2] / "docs"
+CONTRACTS_DIR = Path(__file__).resolve().parents[2] / "contracts"
 
 
 class ContractTest(unittest.TestCase):
@@ -18,8 +18,8 @@ class ContractTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.examples = json.loads((DOCS_DIR / "04-契约样例.json").read_text(encoding="utf-8"))
-        definition = yaml.safe_load((DOCS_DIR / "04-接口定义.yaml").read_text(encoding="utf-8"))
+        cls.examples = json.loads((CONTRACTS_DIR / "examples" / "接口契约样例.json").read_text(encoding="utf-8"))
+        definition = yaml.safe_load((CONTRACTS_DIR / "接口定义.yaml").read_text(encoding="utf-8"))
         schemas = definition["components"]["schemas"]
         checker = FormatChecker()
         cls.validators = {}

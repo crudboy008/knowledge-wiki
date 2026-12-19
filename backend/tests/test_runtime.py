@@ -21,7 +21,8 @@ from backend.wiki.runtime.files import (
 )
 from backend.wiki.runtime.loop import Budget, ToolLoop
 from backend.wiki.runtime.protocol import (
-    BatchQuota, ModelReply, ModelRequest, Role, RuntimeFailure, Scope, TextDelta, ToolCall, Usage, request_bytes, tool_content,
+    BatchQuota, JsonObject, ModelReply, ModelRequest, Role, RuntimeFailure, Scope, TextDelta, ToolCall, Usage,
+    request_bytes, tool_content,
 )
 
 
@@ -166,7 +167,7 @@ class FileAuthorizationTests(unittest.TestCase):
         for page_number in range(13):
             query = schema.ListPages(category="entities", cursor=cursor)
             result = tools.execute(query, lambda: None)
-            self.assertEqual(result.progress, page_number > 0)
+            self.assertTrue(result.progress)
             if page_number == 1:
                 self.assertFalse(tools.execute(query, lambda: None).progress)
                 with self.assertRaises(RuntimeFailure) as invalid:
@@ -293,7 +294,11 @@ class FileAuthorizationTests(unittest.TestCase):
         first = tools.execute(schema.RegisterIssue(fragment_id="f1", question="交割  时间？", citations=[], needed="公告"), lambda: None)
         repeat = tools.execute(schema.RegisterIssue(fragment_id="f1", question="交割 时间？", citations=[], needed="原件"), lambda: None)
         self.assertEqual(first.data["issue_id"], repeat.data["issue_id"])
-        self.assertFalse(repeat.progress)
+        self.assertTrue(repeat.progress)
+        self.assertTrue(repeat.data["updated"])
+        unchanged = tools.execute(schema.RegisterIssue(fragment_id="f1", question="交割 时间？",
+                                                       citations=[], needed="原件"), lambda: None)
+        self.assertFalse(unchanged.progress)
         with self.assertRaisesRegex(RuntimeFailure, "授权"):
             tools.execute(schema.RegisterIssue(fragment_id="f2", question="交割时间？", citations=[], needed="公告"), lambda: None)
 
@@ -486,13 +491,13 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
         model = ScriptedModel(
             ModelReply(calls=(listing,)),
             ModelReply(calls=(_call("search", "search", scope="raw", query="合成无匹配", cursor=None),)),
-            ModelReply(calls=(listing,)),
+            *(ModelReply(calls=(listing,)) for _ in range(3)),
         )
         with self.assertLogs("backend.wiki.runtime.loop", level="INFO") as logs, self.assertRaises(RuntimeFailure) as raised:
             await ToolLoop(model).run_tools(self.files.tools("baseline"), system="角色", task="任务")
         self.assertEqual(raised.exception.code, "NO_PROGRESS")
-        self.assertEqual(len(model.requests), 3)
-        self.assertIn("连续多轮没有新增证据或写入", "\n".join(logs.output))
+        self.assertEqual(len(model.requests), 5)
+        self.assertIn("连续多轮重复相同操作且无进展", "\n".join(logs.output))
 
     async def test_new_read_resets_whole_round_streak(self) -> None:
         listing = _call("list", "list_docs")
@@ -648,12 +653,12 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result.requests), 6)
         self.assertEqual(result.result["pages"], ["p1"])
 
-    async def test_build_retains_correctable_write_drafts_only_in_live_paired_history(self) -> None:
+    async def test_build_retains_correctable_write_drafts_in_live_history_and_archive(self) -> None:
         from backend.tests.test_knowledge import KnowledgeFixtureModel, Script, knowledge_fixture_run
         from backend.wiki.application.build_ports import Progress, StageTask
         from backend.wiki.application.build_records import recording
         from backend.wiki.infrastructure.build_records import LocalRecords
-        from backend.wiki.runtime.knowledge import KnowledgeWorker
+        from backend.tests.test_knowledge import LegacyKnowledgeWorker
         from backend.wiki.runtime.limits import BuildLimits, BuildMeter, build_scope
 
         test = self
@@ -662,7 +667,8 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
         reasoning = "合成私有推理"
         assistant_text = "合成拒绝回合自由正文"
         preserved: list[tuple[str, str]] = []
-        redacted_ids: list[str] = []
+        credential_ids: list[str] = []
+        forbidden_ids: list[str] = []
         events: list[Progress] = []
 
         class DraftModel(KnowledgeFixtureModel):
@@ -688,8 +694,11 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
                     preserved.append((error["_call"], json.dumps(command[1], ensure_ascii=False)))
                     for denied in redacted:
                         test.assertFalse(denied["ok"])
-                        test.assertTrue(denied["_call"].startswith("call_denied_"))
-                        redacted_ids.append(denied["_call"])
+                        if denied["code"] == "FORBIDDEN":
+                            test.assertTrue(denied["_call"].startswith("call_denied_"))
+                            forbidden_ids.append(denied["_call"])
+                        else:
+                            credential_ids.append(denied["_call"])
                 content = self._fact("星桥科技登记编号为 AB-771。", part["citations"])
                 written, = yield (self._write("draft-target", "星桥登记", content),)
                 test.assertTrue(written["ok"])
@@ -704,7 +713,7 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
             self.files.raw.joinpath(document.doc_id + ".txt").write_bytes(document.text.encode("utf-8"))
         model = DraftModel()
         wiki = self.files.root / "draft-wiki"
-        worker = KnowledgeWorker(ToolLoop(model), prepared, self.files.raw, wiki, emit)
+        worker = LegacyKnowledgeWorker(ToolLoop(model), prepared, self.files.raw, wiki, emit)
         batch = prepared.batches[0]
         with (recording(LocalRecords(self.files.root)), build_scope(BuildMeter(BuildLimits(requests=16))),
               self.assertLogs("backend.wiki.runtime.loop", level="INFO") as logs):
@@ -712,7 +721,8 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.audit().extracted, frozenset(part.fragment_id for part in batch.fragments))
         self.assertIn("星桥科技登记编号为 AB-771。", wiki.joinpath("entities", "draft-target.md").read_text(encoding="utf-8"))
         self.assertEqual(len(preserved), 3)
-        self.assertEqual(len(redacted_ids), 3)
+        self.assertEqual(len(credential_ids), 1)
+        self.assertEqual(len(forbidden_ids), 2)
 
         live = model.requests[-1].messages
         live_calls: dict[str, str] = {}
@@ -728,6 +738,8 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(call_id.startswith("call_denied_"))
             self.assertEqual(live_calls[call_id], arguments)
             self.assertEqual(sum(message.get("tool_call_id") == call_id for message in live), 1)
+        for call_id in (*forbidden_ids, *credential_ids):
+            self.assertEqual(live_calls[call_id], "{}")
         self.assertIn(reasoning, repr(live))  # 同次模型协议继续使用已有的推理字段。
         for marker in (*private_markers, assistant_text):
             self.assertNotIn(marker, repr(live))
@@ -736,18 +748,158 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
         requests = [row["data"]["request"]["messages"] for row in map(json.loads, trace.splitlines())
                     if row["kind"] == "模型请求"]
         self.assertEqual(len(requests), len(model.requests))
-        denied_ids = [row["data"]["call_id"] for row in map(json.loads, trace.splitlines()) if row["kind"] == "工具拒绝"]
-        self.assertEqual(len(denied_ids), len(preserved) + len(redacted_ids))
+        rejected = {row["data"]["call_id"]: row["data"] for row in map(json.loads, trace.splitlines())
+                    if row["kind"] == "工具拒绝"}
+        denied_ids = list(rejected)
+        self.assertEqual(len(denied_ids), len(preserved) + len(forbidden_ids) + len(credential_ids))
         self.assertEqual(len(set(denied_ids)), len(denied_ids))
-        self.assertTrue(all(key.startswith("call_denied_") for key in denied_ids))
         self.assertEqual(denied_ids, [m["tool_call_id"] for m in requests[-1] if m.get("tool_call_id") in denied_ids])
+        for call_id, arguments in preserved:
+            self.assertEqual(rejected[call_id]["arguments"], arguments)
+            live_result, = (m["content"] for m in live if m.get("tool_call_id") == call_id)
+            self.assertEqual(rejected[call_id]["result"], json.loads(str(live_result)))
+        for call_id in forbidden_ids:
+            self.assertNotIn("arguments", rejected[call_id])
+        credential, = credential_ids
+        self.assertIn("合成凭据页", rejected[credential]["arguments"])
+        self.assertIn("已排除敏感内容", rejected[credential]["arguments"])
         for messages in requests:
             calls = [call["id"] for message in messages if message["role"] == "assistant" for call in message["tool_calls"]]
             receipts = [message["tool_call_id"] for message in messages if message["role"] == "tool"]
             self.assertEqual(calls, receipts)
-            self.assertTrue(all(call_id not in calls for call_id, _ in preserved))
+        for marker in (*private_markers, assistant_text, reasoning, "reasoning_content"):
+            self.assertNotIn(marker, trace)
         for marker in (*drafts, *private_markers, assistant_text, reasoning, "reasoning_content"):
-            self.assertNotIn(marker, trace + repr(events) + "\n".join(logs.output))
+            self.assertNotIn(marker, repr(events) + "\n".join(logs.output))
+
+    async def test_build_archives_mixed_replayed_and_last_round_rejections(self) -> None:
+        from backend.wiki.application.build_ports import StageTask
+        from backend.wiki.application.build_records import attempt_scope, recording
+        from backend.wiki.infrastructure.build_records import LocalRecords
+        from backend.wiki.runtime.limits import BuildLimits, BuildMeter, build_scope
+
+        good = _call("read-original", "read_lines", scope="wiki", target="p1", start=1, end=1)
+        malformed = ToolCall("bad-json-original", "list_pages", '{"category":"合成普通参数",')
+        invalid = _call("invalid-finish-original", "finish", result={"pages": "合成异常提交", "issues": []})
+        model = ScriptedModel(ModelReply(calls=(good, malformed, malformed)), ModelReply(calls=(invalid,)))
+        events: list[tuple[str, str]] = []
+
+        async def notify(name: str, message: str, _: int) -> None:
+            events.append((name, message))
+
+        with (recording(LocalRecords(self.files.root)), build_scope(BuildMeter(BuildLimits(requests=3))),
+              attempt_scope(StageTask("organizer", "离线故障", None, 2)),
+              self.assertLogs("backend.wiki.runtime.loop", level="INFO") as logs):
+            with self.assertRaises(RuntimeFailure) as stopped:
+                await ToolLoop(model, budget=Budget(requests=2)).run_tools(
+                    self.files.tools("organizer"), system="整理", task="合成任务", on_tool=notify,
+                )
+        self.assertEqual(stopped.exception.code, "BUDGET_EXHAUSTED")
+        trace = (self.files.root / "records/trace.jsonl").read_text(encoding="utf-8")
+        rows = [json.loads(line) for line in trace.splitlines()]
+        tool_rows = [row["data"] for row in rows if row["kind"] in ("工具回执", "工具拒绝")]
+        expected = ((1, 1, good, False), (1, 2, malformed, False), (1, 3, malformed, True), (2, 1, invalid, False))
+        for saved, (round_number, position, call, replay) in zip(tool_rows, expected, strict=True):
+            self.assertEqual((saved["round"], saved["position"], saved["replay"]), (round_number, position, replay))
+            self.assertEqual((saved["agent"], saved["batch"], saved["attempt"]), ("organizer", None, 2))
+            self.assertEqual((saved["call_id"], saved["tool"], saved["arguments"]), (call.id, call.name, call.arguments))
+        assistant, *receipts = model.requests[1].messages[2:]
+        self.assertEqual(assistant["tool_calls"], [call.message() for call in (good, malformed, malformed)])
+        for received, saved in zip(receipts, tool_rows[:-1], strict=True):
+            self.assertEqual(received["tool_call_id"], saved["call_id"])
+            self.assertEqual(json.loads(str(received["content"])), saved["result"])
+        self.assertEqual(tool_rows[-1]["result"]["code"], "INVALID_RESULT")
+        self.assertEqual(len([row for row in rows if row["kind"] == "模型请求"]), 2)
+        for marker in ("合成普通参数", "合成异常提交"):
+            self.assertNotIn(marker, repr(events) + "\n".join(logs.output))
+
+    def test_build_replay_requires_the_revision_that_authorized_edit_feedback(self) -> None:
+        from unittest.mock import patch
+
+        from backend.wiki.runtime.build_files import _EditMatchError
+        from backend.wiki.runtime.loop import _correction
+
+        path = "wiki/entities/example.md"
+        feedback: JsonObject = {"file_path": path, "matches": [{"start": 5, "end": 5, "lines": ["合成旧行"]}]}
+        outcome = _correction(_EditMatchError("需要复核", feedback, revision=14))
+        files = self.files.tools("organizer")
+        with patch("backend.wiki.runtime.build_files.current_edit_feedback_revision", return_value=14) as check:
+            self.assertIs(ToolLoop._replay(files, outcome), outcome)
+            check.assert_called_once_with(files, path)
+        with patch("backend.wiki.runtime.build_files.current_edit_feedback_revision", return_value=15):
+            replay = ToolLoop._replay(files, outcome)
+        self.assertIn("重新读取待改行", str(replay.data["message"]))
+        self.assertNotIn("合成旧行", repr(replay.data))
+        self.assertEqual(outcome.data["next_action"], feedback)
+
+    async def test_build_only_sends_current_copyable_edit_feedback_that_fits_the_round(self) -> None:
+        from unittest.mock import patch
+
+        from backend.wiki.application.build_records import recording
+        from backend.wiki.infrastructure.build_records import LocalRecords
+        from backend.wiki.runtime.build_files import _EditMatchError
+        from backend.wiki.runtime.limits import BuildLimits, BuildMeter, build_scope
+        from backend.wiki.runtime.loop import _ToolResult, _correction
+
+        changed_path = "wiki/entities/changed.md"
+        other_path = "wiki/entities/unchanged.md"
+        old_line = "写入前的合成原文"
+        secret_line = "Authorization: Bearer private-feedback-fixture"
+        long_line = "合成正文" * 310
+        lines = {"stale": old_line, "private": secret_line, **{f"long-{i}": long_line for i in range(9)}}
+        calls = tuple(_call(call_id, "edit_page") for call_id in (*lines, "write"))
+        revision = 14
+
+        def run_tool(_files: FileTools, call: ToolCall, _checkpoint: Callable[[], None], **_kwargs: object) -> _ToolResult:
+            nonlocal revision
+            if call.id == "write":
+                revision += 1
+            if call.id not in lines:
+                return _ToolResult({"ok": True, "data": {}})
+            path = changed_path if call.id == "stale" else other_path
+            feedback: JsonObject = {"file_path": path, "matches": [{"start": 5, "end": 5, "lines": [lines[call.id]]}]}
+            return _correction(_EditMatchError("现行文件未找到原字符串。", feedback, revision=revision))
+
+        def current_revision(_files: FileTools, path: str) -> int:
+            return revision if path == changed_path else 14
+
+        model = ScriptedModel(ModelReply(calls=calls), ModelReply(calls=(_call("last", "list_pages"),)))
+        budget = Budget(requests=2)
+        with (patch.object(ToolLoop, "_execute", side_effect=run_tool),
+              patch("backend.wiki.runtime.build_files.current_edit_feedback_revision", side_effect=current_revision),
+              recording(LocalRecords(self.files.root)), build_scope(BuildMeter(BuildLimits(requests=3)))):
+            with self.assertRaises(RuntimeFailure) as stopped:
+                await ToolLoop(model, budget=budget).run_tools(self.files.tools("organizer"), system="整理", task="合成任务")
+        self.assertEqual(stopped.exception.code, "BUDGET_EXHAUSTED")
+        self.assertEqual(len(model.requests), 2)
+        live = {row["tool_call_id"]: str(row["content"]) for row in model.requests[1].messages if row["role"] == "tool"}
+        self.assertEqual(list(live), [call.id for call in calls])
+        self.assertLessEqual(sum(len(tool_content(content).encode("utf-8")) - 2 for content in live.values()),
+                             budget.round_tool_bytes)
+        visible: list[str] = []
+        for call_id in lines:
+            feedback = json.loads(live[call_id])["next_action"]
+            if "matches" in feedback:
+                visible.append(call_id)
+                self.assertEqual(feedback["matches"][0]["lines"], [long_line])
+            else:
+                self.assertIn("重新查看待改行", feedback["instruction"])
+        self.assertTrue(visible)
+        self.assertLess(len(visible), 9)
+        self.assertEqual(visible, [f"long-{i}" for i in range(len(visible))])
+        self.assertNotIn(old_line, live["stale"])
+        self.assertNotIn("已排除", live["private"])
+
+        trace = (self.files.root / "records/trace.jsonl").read_text(encoding="utf-8")
+        rows = [json.loads(line) for line in trace.splitlines()]
+        rejected = {row["data"]["call_id"]: row["data"]["result"] for row in rows if row["kind"] == "工具拒绝"}
+        self.assertEqual(rejected["stale"]["next_action"]["matches"][0]["lines"], [old_line])
+        self.assertNotIn("private-feedback-fixture", trace)
+        for index in range(9):
+            self.assertEqual(rejected[f"long-{index}"]["next_action"]["matches"][0]["lines"], [long_line])
+        archived_messages, = (row["data"]["request"]["messages"] for row in rows
+                              if row["kind"] == "模型请求" and row["data"]["round"] == 2)
+        self.assertEqual({row["tool_call_id"]: row["content"] for row in archived_messages if row["role"] == "tool"}, live)
 
     async def test_tool_limit_applies_to_each_reply_for_build_and_question(self) -> None:
         reads = tuple(_call(str(line), "read_lines", scope="wiki", target="p1", start=line, end=line)
@@ -898,8 +1050,8 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
              "read_lines", "授权目录无法定位可读页面"),
             ("analyst", _call("id", "search", scope="raw", query="secret-value", cursor=None),
              "search", "无权访问请求的范围"),
-            ("analyst", _call("id", "list_pages", category=None, cursor="secret-cursor"),
-             "list_pages", "续页游标无效或不属于本侧问答"),
+            ("analyst", _call("id", "search", scope="raw", query="secret-value", cursor="secret-cursor"),
+             "search", "无权访问请求的范围"),
             ("baseline", _call("id", "read_lines", scope="raw", target="secret-doc", start=1, end=1),
              "read_lines", "无法定位请求的原文资料编号"),
             ("baseline", _call("id", "read_lines", scope="raw", target="d1", start=6, end=7),
@@ -930,6 +1082,56 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("轮次=1 工具=list_pages 类别=INVALID_ARGUMENT 原因=工具参数包含定义之外的字段", logs.output[1])
         self.assertNotIn("secret-", "\n".join(logs.output))
 
+    async def test_invalid_cursor_preserves_prior_read_but_blocks_same_round_finish(self) -> None:
+        def finish(call_id: str) -> ToolCall:
+            return _call(call_id, "finish", result={"evidence": "supported", "citations": ["k1"], "gap": None})
+
+        model = ScriptedModel(
+            ModelReply(calls=(_call("read", "read_lines", scope="wiki", target="p1", start=2, end=2),)),
+            ModelReply(calls=(_call("bad", "search", scope="wiki", query="价格", cursor="unknown"), finish("early"))),
+            ModelReply(calls=(_call("retry", "search", scope="wiki", query="价格", cursor=None), finish("end"))),
+        )
+        with self.assertLogs("backend.wiki.runtime.loop", level="WARNING"):
+            result = await ToolLoop(model).run_tools(self.files.tools("analyst"), system="问答", task="合成任务")
+        self.assertEqual(json.loads(str(model.requests[2].messages[-1]["content"]))["code"], "INVALID_RESULT")
+        self.assertEqual(result.result["citations"], ["k1"])
+
+    async def test_invalid_cursor_does_not_reset_question_limits(self) -> None:
+        replies = tuple(ModelReply(calls=(
+            _call(f"bad-{step}", "search", scope="wiki", query="价格", cursor=f"unknown-{step}"),
+        )) for step in range(3))
+        for budget, code in ((Budget(), "NO_PROGRESS"), (Budget(requests=1), "BUDGET_EXHAUSTED")):
+            with self.subTest(code=code), self.assertRaises(RuntimeFailure) as raised:
+                await ToolLoop(ScriptedModel(*replies), budget=budget).run_tools(
+                    self.files.tools("analyst"), system="问答", task="合成任务")
+            self.assertEqual(raised.exception.code, code)
+
+    async def test_question_can_restart_after_unknown_cursor(self) -> None:
+        cases: tuple[tuple[Role, str, dict[str, Any]], ...] = (
+            ("analyst", "search", {"scope": "wiki", "query": "价格"}),
+            ("analyst", "list_pages", {"category": None}),
+            ("baseline", "search", {"scope": "raw", "query": "价格"}),
+            ("baseline", "list_docs", {}),
+        )
+        for role, tool, args in cases:
+            with self.subTest(tool=tool, role=role):
+                model = ScriptedModel(
+                    ModelReply(calls=(_call("bad", tool, cursor="secret-token", **args),)),
+                    ModelReply(calls=(_call("retry", tool, cursor=None, **args),)),
+                    ModelReply(calls=(_call("end", "finish", result={
+                        "evidence": "clarify", "citations": [], "gap": None}),)),
+                )
+                with self.assertLogs("backend.wiki.runtime.loop", level="WARNING") as logs:
+                    await ToolLoop(model).run_tools(self.files.tools(role), system="问答", task="合成任务")
+                receipt = model.requests[1].messages[-1]
+                self.assertEqual(receipt["tool_call_id"], "bad")
+                error = json.loads(str(receipt["content"]))
+                self.assertEqual(error["code"], "INVALID_ARGUMENT")
+                self.assertIn("第一页", error["message"])
+                self.assertNotIn("data", error)
+                self.assertNotIn("secret-token", repr(error) + repr(logs.output))
+                self.assertTrue(json.loads(str(model.requests[2].messages[-1]["content"]))["ok"])
+
     async def test_question_rejects_a_valid_cursor_used_for_a_different_query(self) -> None:
         (self.files.wiki / "page.md").write_text("合成搜索命中\n" * 21, encoding="utf-8")
         delivered: list[str] = []
@@ -939,13 +1141,27 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
                 if len(request.messages) == 2:
                     yield ModelReply(calls=(_call("first", "search", scope="wiki", query="搜索", cursor=None),))
                     return
-                cursor = json.loads(str(request.messages[-1]["content"]))["data"]["cursor"]
-                delivered.append(str(cursor))
-                yield ModelReply(calls=(_call("other", "search", scope="wiki", query="命中", cursor=cursor),))
+                receipt = json.loads(str(request.messages[-1]["content"]))
+                if not delivered:
+                    cursor = receipt["data"]["cursor"]
+                    delivered.append(str(cursor))
+                    yield ModelReply(calls=(_call("other", "search", scope="wiki", query="命中", cursor=cursor),))
+                elif not receipt["ok"]:
+                    corrections.append(receipt)
+                    yield ModelReply(calls=(_call("retry", "search", scope="wiki", query="命中", cursor=None),))
+                else:
+                    yield ModelReply(calls=(
+                        _call("read", "read_lines", scope="wiki", target="p1", start=2, end=2),
+                        _call("end", "finish", result={"evidence": "supported", "citations": ["k1"], "gap": None}),
+                    ))
 
-        with self.assertLogs("backend.wiki.runtime.loop", level="WARNING") as logs, self.assertRaises(RuntimeFailure) as stopped:
-            await ToolLoop(SwitchedQuery()).run_tools(self.files.tools("analyst"), system="问答", task="合成任务")
-        self.assertEqual(stopped.exception.code, "FORBIDDEN")
+        corrections: list[dict[str, Any]] = []
+        with self.assertLogs("backend.wiki.runtime.loop", level="WARNING") as logs:
+            result = await ToolLoop(SwitchedQuery()).run_tools(self.files.tools("analyst"), system="问答", task="合成任务")
+        self.assertEqual(result.result["citations"], ["k1"])
+        error, = corrections
+        self.assertEqual(error["code"], "INVALID_ARGUMENT")
+        self.assertNotIn("data", error)
         cursor, = delivered
         logged, = logs.output
         self.assertIn("轮次=2 工具=search", logged)

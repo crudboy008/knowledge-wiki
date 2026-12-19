@@ -172,7 +172,12 @@ class BuildGraphTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(request.max_tokens)
                 task = request.messages[-1]["content"]
                 assert isinstance(task, str)
-                self.assertEqual(json.loads(task), {"batches": run.planning_batches()})
+                task_payload = json.loads(task)
+                self.assertEqual(task_payload["batches"], [
+                    {"batch_id": b.batch_id, "path": f"batches/{b.batch_id}/"} for b in run.batches
+                ])
+                self.assertIn("四个预定义智能体", task_payload["任务"])
+                self.assertEqual(set(task_payload), {"任务", "batches"})
                 self.assertNotIn(_BODY, repr(request.messages))
                 self.assertEqual([event.plan for event in events if event.plan], [{"steps": steps}])
                 self.assertNotIn("私有合成推理", repr(events))
@@ -577,7 +582,7 @@ class BuildGraphTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("organizer", [call[0] for call in worker.order])
                 self.assertIn("授权范围", result.failures[0])
 
-    async def test_existing_fact_conflict_stops_immediately_after_prior_analyzer_success(self) -> None:
+    async def test_legacy_fact_signal_follows_ordinary_analyzer_retry(self) -> None:
         run = _prepared()
         batches = tuple(batch.batch_id for batch in run.batches)
         first, middle, _ = batches
@@ -587,15 +592,10 @@ class BuildGraphTests(unittest.IsolatedAsyncioTestCase):
             run, worker, events.emit, asyncio.Event(),
         )
 
-        self.assertEqual(result.status, "failed")
-        self.assertEqual(result.analyzed, (first,))
-        self.assertEqual(worker.order, [
-            *(("extractor", batch, 1) for batch in batches), ("resolver", None, 1),
-            ("analyzer", first, 1), ("analyzer", middle, 1), ("analyzer", batches[-1], 1),
-        ])
-        self.assertEqual([e.batch for e in events if e.batch_state == "interrupted"], [batches[-1]])
-        self.assertEqual(result.failures, tuple(e.message for e in events if e.batch_state == "failed"))
-        self.assertIn("已有事实与依据不符", result.failures[0])
+        self.assertEqual(set(result.analyzed), set(batches))
+        self.assertIn(("analyzer", middle, 2), worker.order)
+        self.assertIn(("organizer", None, 1), worker.order)
+        self.assertFalse(any(e.batch_state == "interrupted" for e in events))
 
     async def test_global_stage_failures_do_not_retry(self) -> None:
         run = _prepared()

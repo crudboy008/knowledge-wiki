@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 
 from backend.wiki.runtime import schema
-from backend.wiki.runtime.files import Document, Evidence, FileTools, Fragment, LookupDenied, Page, PageInfo, RuntimeContext, Span
+from backend.wiki.runtime.files import (
+    Document, Evidence, FileTools, Fragment, LookupDenied, Page, PageInfo, ReadWindowFull, RuntimeContext, Span,
+)
 from backend.wiki.runtime.protocol import JsonObject, LineRangeFailure, Role, RuntimeFailure
 
 
@@ -69,8 +71,27 @@ class InquiryFileToolsTests(unittest.TestCase):
         self.knowledge.finish({"evidence": "supported", "citations": ["wiki-full"], "gap": None})
         self.assertEqual(tuple(read.span for read in self.knowledge.changes().reads), (Span(2, 4),))
 
-    def test_raw_clip_never_joins_adjacent_or_unapproved_regions(self) -> None:
-        for start, end in ((1, 2), (3, 4), (4, 6), (5, 7), (5, 90), (4, 90), (8, 90)):
+    def test_raw_clip_keeps_adjacent_authorizations_separate(self) -> None:
+        for start, end, citations_after_read in ((1, 2, []), (3, 4, ["raw-full"])):
+            with self.subTest(start=start, end=end):
+                read = self.source.execute(schema.ReadLines(scope="raw", target="d1", start=start, end=end), lambda: None)
+                self.assertEqual((read.data["start"], read.data["end"], read.data["next_start"]), (start, start, end))
+                self.assertEqual(read.data["truncation_reason"], "fragment_end")
+                self.assertEqual(read.data["citations"], citations_after_read)
+                follow = self.source.execute(schema.ReadLines(scope="raw", target="d1", start=end, end=end), lambda: None)
+                self.assertNotIn("next_start", follow.data)
+                citations = follow.data["citations"]
+                assert isinstance(citations, list)
+                self.assertNotIn("raw-adjacent", citations)
+
+    def test_raw_clip_never_crosses_unapproved_regions(self) -> None:
+        for start, end in ((4, 6), (4, 90)):
+            with self.subTest(start=start, end=end):
+                with self.assertRaises(ReadWindowFull) as denied_window:
+                    self.source.execute(schema.ReadLines(scope="raw", target="d1", start=start, end=end), lambda: None)
+                self.assertEqual(denied_window.exception.retry,
+                                 {"readable_start": 4, "readable_end": 4, "start": 4, "suggested_end": 4})
+        for start, end in ((5, 7), (5, 90), (8, 90)):
             with self.subTest(start=start, end=end):
                 with self.assertRaises(LookupDenied) as denied:
                     self.source.execute(schema.ReadLines(scope="raw", target="d1", start=start, end=end), lambda: None)
@@ -122,7 +143,7 @@ class InquiryFileToolsTests(unittest.TestCase):
             token = directory.data["cursor"]
             assert isinstance(token, str)
             second = self.knowledge.execute(schema.ListPages(category=category, cursor=token), lambda: None)
-            self.assertFalse(directory.progress)
+            self.assertEqual(directory.progress, expected)
             self.assertEqual(second.progress, expected)
 
     def test_inquiry_models_only_see_their_permitted_scope(self) -> None:

@@ -2,3 +2,6 @@
 benchmarks/** -text
 scripts/bank_judge.py -text
 scripts/银行制度评测报告模板.html -text
+
+# 阶段包按原始字节校验，避免工作区自动转换换行符。
+docs/*-*/** -text

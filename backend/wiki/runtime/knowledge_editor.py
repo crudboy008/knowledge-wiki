@@ -13,7 +13,7 @@ from typing import Literal, TypeVar
 
 from pydantic import Field, ValidationError
 
-from ..domain.page_names import is_deferred_link_name
+from ..domain.page_names import is_deferred_link_name, markup_view, replace_markers
 from .batch_diagnostic import BatchProblem, EditFieldFailure
 from .files import Evidence, LookupDenied, MergePlan, NewPage, PageChange, PageInfo, PageSnapshot, Span
 from .protocol import Role, RuntimeFailure, parse_object
@@ -25,6 +25,7 @@ CITATION = re.compile(r"(?<!\[)\[([a-zA-Z0-9_-]{1,128})\](?![\](])")
 FACT = re.compile(r'<a id="(fact-[a-f0-9]{32})"></a>\Z')
 _REVISION_AT = re.compile(r"修订:([1-9][0-9]*)\Z")
 ROOT_PATHS = {"_schema": "_schema.md", "_index": "_index.md", "skill": "SKILL.md", "escalations": "escalations.md"}
+RISK_SECTION = re.compile(r"escalations-section-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 CATEGORIES = {
     "schema": "知识规范", "index": "知识索引", "guide": "阅读指南", "risks": "风险清单",
     "entities": "实体", "metrics": "指标", "relations": "关系", "open_questions": "构建疑问",
@@ -118,6 +119,8 @@ def safe_label(text: str) -> str:
 def path_for(info: PageInfo, source: str | None) -> Path:
     if info.id in ROOT_PATHS:
         return Path(ROOT_PATHS[info.id])
+    if info.category == "risks" and RISK_SECTION.fullmatch(info.id) and IDENTIFIER.fullmatch(info.id) and source is None:
+        return Path(info.id + ".md")
     if info.category not in {"entities", "metrics", "relations", "open_questions"}:
         raise RuntimeFailure("INVALID_RESULT")
     prefixes = {"metrics": "metrics-", "relations": "relations-", "open_questions": "questions-"}
@@ -128,18 +131,34 @@ def path_for(info: PageInfo, source: str | None) -> Path:
 
 
 def header(info: PageInfo) -> tuple[str, ...]:
+    metadata = () if info.entity_type is None else (
+        "metadata: " + json.dumps({"type": info.entity_type}, ensure_ascii=False),
+    )
     return (
-        "---", f"name: {info.id}", f"description: {json.dumps(info.title, ensure_ascii=False)}",
-        f"aliases: {json.dumps(info.aliases, ensure_ascii=False)}", "---", f"# {info.title}",
+        "---", f"name: {info.id}", f"description: {json.dumps(info.title if info.description is None else info.description, ensure_ascii=False)}",
+        f"aliases: {json.dumps(info.aliases, ensure_ascii=False)}", *metadata, "---", f"# {info.title}",
     )
 
 
-def references(lines: Sequence[str]) -> tuple[Evidence, ...]:
-    return tuple(Evidence(cid, Span(row, row)) for row, line in enumerate(lines, 1) for cid in CITATION.findall(line))
+def frontmatter_end(lines: Sequence[str]) -> int:
+    """返回页首结束后的偏移，也是结束分隔线的一基行号。"""
+    if lines and lines[0] == "---":
+        return next((index for index, line in enumerate(lines[1:], 2) if line == "---"), 0)
+    return 0
+
+
+def references(lines: Sequence[str], *, body_only: bool = False) -> tuple[Evidence, ...]:
+    start = 0 if body_only else frontmatter_end(lines)
+    return tuple(Evidence(cid, Span(row, row)) for row, line in enumerate(lines[start:], start + 1)
+                 for cid in CITATION.findall(markup_view(line)))
 
 
 def links_for(lines: Sequence[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(key for line in lines for key in LINK.findall(line)))
+    return tuple(dict.fromkeys(key for line in lines[frontmatter_end(lines):] for key in LINK.findall(markup_view(line))))
+
+
+def redirect_name(line: str, old: str, new: str) -> str:
+    return replace_markers(LINK, line, lambda match: f"[[{new}]]" if match[1] == old else match[0])
 
 
 def link_page_id(name: str) -> str:
@@ -203,6 +222,14 @@ class KnowledgeEditor:
 
     def set_pages(self, pages: Sequence[PageInfo]) -> None:
         self._pages = {page.id: page for page in pages}
+
+    @property
+    def source_names(self) -> Mapping[str, str]:
+        return self._source_names
+
+    @property
+    def evidence_ids(self) -> Collection[str]:
+        return self._evidence_text.keys()
 
     def write_text(
         self, info: PageInfo, owner: str | None, args: WritePage, evidence: Collection[str],
@@ -291,7 +318,7 @@ class KnowledgeEditor:
         return page.info.category == "entities" and page.source_doc_id is not None
 
     def _replace_fact(self, page: PageSnapshot, args: EditPage, line: int) -> PageChange:
-        if (page.info.category not in ("entities", "metrics", "relations", "risks") or line <= HEADER_LINES + 1
+        if (page.info.category not in ("entities", "metrics", "relations", "risks") or line <= len(header(page.info)) + 1
                 or line > len(page.lines) or not FACT.fullmatch(page.lines[line - 2]) or not page.lines[line - 1].startswith("- ")):
             raise RuntimeFailure("INVALID_ARGUMENT")
         # 旧引证可错误。保留原快照与变更记录，正文只登记本次实际核对的依据。
@@ -385,14 +412,14 @@ class KnowledgeEditor:
         kept, removed = survivor.info.id, duplicate.info.id
 
         def redirect(line: str) -> str:
-            return line.replace(f"[[{removed}]]", f"[[{kept}]]")
+            return redirect_name(line, removed, kept)
 
         # 保留页和入链使用运行时当前快照；同次尝试前一次合并的结果也能参与下一次。
         from .knowledge_pages import _contents, _continuation_links, _generated
 
         original, generated = _contents(survivor)
         following, extra = _contents(duplicate)
-        combined = [*survivor.lines[:HEADER_LINES], *original]
+        combined = [*header(survivor.info), *original]
         # 原样迁移标题及其下的全部事实。相同标题可能位于不同位置，不能全页逐行去重。
         # 后半页若没有起始主题，保留其原标题作为边界，避免挂到前一页末尾主题之下。
         if following and any(line.startswith("## ") for line in original) and not following[0].startswith("## "):

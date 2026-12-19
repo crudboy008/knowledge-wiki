@@ -1,0 +1,1442 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "知识库单文件评测报告 · 1.0.0",
+  "description": "一个评测批次，知识库侧单轮。所有时间为毫秒，比例保留未舍入小数。跨项校验见交付约定。",
+  "$defs": {
+    "元数据": {
+      "type": "object",
+      "properties": {
+        "契约版本": {
+          "const": "1.0.0"
+        },
+        "模板版本": {
+          "const": "1.0.0"
+        },
+        "批次编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "报告名称": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "评测集": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "数据性质": {
+          "enum": [
+            "模拟",
+            "实测"
+          ]
+        },
+        "生成时间": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "format": "date-time"
+        },
+        "版本编号": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "评测包指纹": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "黄金清单摘要": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "知识库摘要": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "规则摘要": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "问答模型": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "裁判模型": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "侧别": {
+          "enum": [
+            "知识库"
+          ]
+        },
+        "计划次数": {
+          "const": 1
+        },
+        "计划题数": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "实际完成次数": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "范围说明": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "契约版本",
+        "模板版本",
+        "批次编号",
+        "报告名称",
+        "评测集",
+        "数据性质",
+        "生成时间",
+        "版本编号",
+        "评测包指纹",
+        "黄金清单摘要",
+        "知识库摘要",
+        "规则摘要",
+        "问答模型",
+        "裁判模型",
+        "侧别",
+        "计划次数",
+        "计划题数",
+        "实际完成次数",
+        "范围说明"
+      ],
+      "additionalProperties": false
+    },
+    "请求": {
+      "type": "object",
+      "properties": {
+        "运行段编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "请求编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "角色": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "回执": {
+          "enum": [
+            "完整",
+            "缺失",
+            "部分"
+          ]
+        },
+        "缺失原因": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "输入": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "缓存读取": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "输出": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "推理": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "运行段编号",
+        "请求编号",
+        "角色",
+        "回执",
+        "缺失原因",
+        "输入",
+        "缓存读取",
+        "输出",
+        "推理"
+      ],
+      "additionalProperties": false
+    },
+    "计量": {
+      "type": "object",
+      "properties": {
+        "耗时毫秒": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "请求记录": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/请求"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "说明": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "耗时毫秒",
+        "请求记录",
+        "说明"
+      ],
+      "additionalProperties": false
+    },
+    "构建事件": {
+      "type": "object",
+      "properties": {
+        "运行段编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "事件序号": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "批次": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "尝试序号": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "状态": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "说明": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "运行段编号",
+        "事件序号",
+        "批次",
+        "尝试序号",
+        "状态",
+        "说明"
+      ],
+      "additionalProperties": false
+    },
+    "阶段": {
+      "type": "object",
+      "properties": {
+        "阶段": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "状态": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "进度": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "阶段结果": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "计量": {
+          "$ref": "#/$defs/计量"
+        },
+        "检查记录": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/构建事件"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "阶段",
+        "状态",
+        "进度",
+        "阶段结果",
+        "计量",
+        "检查记录"
+      ],
+      "additionalProperties": false
+    },
+    "构建": {
+      "type": "object",
+      "properties": {
+        "版本编号": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "说明": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "阶段": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/阶段"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "版本编号",
+        "说明",
+        "阶段"
+      ],
+      "additionalProperties": false
+    },
+    "判定": {
+      "type": "object",
+      "properties": {
+        "状态": {
+          "enum": [
+            "可算",
+            "不可算",
+            "不适用"
+          ]
+        },
+        "分子": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "分母": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "值": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "原因": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "状态",
+        "分子",
+        "分母",
+        "值",
+        "原因"
+      ],
+      "additionalProperties": false
+    },
+    "统计": {
+      "type": "object",
+      "properties": {
+        "逐题均值": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "可算": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "不可算": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "不适用": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "未计入": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "案例编号": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+              },
+              "状态": {
+                "enum": [
+                  "不可算",
+                  "不适用"
+                ]
+              },
+              "原因": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "required": [
+              "案例编号",
+              "状态",
+              "原因"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "逐题均值",
+        "可算",
+        "不可算",
+        "不适用",
+        "未计入"
+      ],
+      "additionalProperties": false
+    },
+    "分组": {
+      "type": "object",
+      "properties": {
+        "题数": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "问题题数": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "指标": {
+          "type": "object",
+          "properties": {
+            "知识覆盖率": {
+              "$ref": "#/$defs/统计"
+            },
+            "知识准确率": {
+              "$ref": "#/$defs/统计"
+            },
+            "知识召回率": {
+              "$ref": "#/$defs/统计"
+            },
+            "检索精确率": {
+              "$ref": "#/$defs/统计"
+            },
+            "答案相关性": {
+              "$ref": "#/$defs/统计"
+            },
+            "答案正确性": {
+              "$ref": "#/$defs/统计"
+            },
+            "答案完整性": {
+              "$ref": "#/$defs/统计"
+            },
+            "忠实度": {
+              "$ref": "#/$defs/统计"
+            }
+          },
+          "required": [
+            "知识覆盖率",
+            "知识准确率",
+            "知识召回率",
+            "检索精确率",
+            "答案相关性",
+            "答案正确性",
+            "答案完整性",
+            "忠实度"
+          ],
+          "additionalProperties": false
+        },
+        "行为结果": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "按问题统计题数": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "题数",
+        "问题题数",
+        "指标",
+        "行为结果",
+        "按问题统计题数"
+      ],
+      "additionalProperties": false
+    },
+    "汇总": {
+      "type": "object",
+      "properties": {
+        "题数": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "问题题数": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "指标": {
+          "type": "object",
+          "properties": {
+            "知识覆盖率": {
+              "$ref": "#/$defs/统计"
+            },
+            "知识准确率": {
+              "$ref": "#/$defs/统计"
+            },
+            "知识召回率": {
+              "$ref": "#/$defs/统计"
+            },
+            "检索精确率": {
+              "$ref": "#/$defs/统计"
+            },
+            "答案相关性": {
+              "$ref": "#/$defs/统计"
+            },
+            "答案正确性": {
+              "$ref": "#/$defs/统计"
+            },
+            "答案完整性": {
+              "$ref": "#/$defs/统计"
+            },
+            "忠实度": {
+              "$ref": "#/$defs/统计"
+            }
+          },
+          "required": [
+            "知识覆盖率",
+            "知识准确率",
+            "知识召回率",
+            "检索精确率",
+            "答案相关性",
+            "答案正确性",
+            "答案完整性",
+            "忠实度"
+          ],
+          "additionalProperties": false
+        },
+        "行为结果": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "按问题统计题数": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "分题型": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/分组"
+          }
+        }
+      },
+      "required": [
+        "题数",
+        "问题题数",
+        "指标",
+        "行为结果",
+        "按问题统计题数",
+        "分题型"
+      ],
+      "additionalProperties": false
+    },
+    "知识点": {
+      "type": "object",
+      "properties": {
+        "编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "陈述": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "用途": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "依据": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      },
+      "required": [
+        "编号",
+        "陈述",
+        "用途",
+        "依据"
+      ],
+      "additionalProperties": false
+    },
+    "收录": {
+      "type": "object",
+      "properties": {
+        "收录": {
+          "enum": [
+            "正确",
+            "错误",
+            "遗漏",
+            "待核"
+          ]
+        },
+        "证据": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "页面": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "行号": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "摘录": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "required": [
+              "页面",
+              "行号",
+              "摘录"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "已查全库": {
+          "type": "boolean"
+        },
+        "原因": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "收录",
+        "证据",
+        "已查全库",
+        "原因"
+      ],
+      "additionalProperties": false
+    },
+    "构建裁定": {
+      "type": "object",
+      "properties": {
+        "案例编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "输入摘要": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "知识点": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/收录"
+          }
+        }
+      },
+      "required": [
+        "案例编号",
+        "输入摘要",
+        "知识点"
+      ],
+      "additionalProperties": false
+    },
+    "回答事实": {
+      "type": "object",
+      "properties": {
+        "陈述": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "回答原句": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "相关": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "正确": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "制度依据": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "支持段落": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "原因": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "陈述",
+        "回答原句",
+        "相关",
+        "正确",
+        "制度依据",
+        "支持段落",
+        "原因"
+      ],
+      "additionalProperties": false
+    },
+    "问答裁定": {
+      "type": "object",
+      "properties": {
+        "案例编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "输入摘要": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "相关段落": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "读取依据": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "答中依据": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "回答事实": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/回答事实"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "行为符合": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "行为检查": {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "说明": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "案例编号",
+        "输入摘要",
+        "相关段落",
+        "读取依据",
+        "答中依据",
+        "回答事实",
+        "行为符合",
+        "行为检查",
+        "说明"
+      ],
+      "additionalProperties": false
+    },
+    "出处": {
+      "type": "object",
+      "properties": {
+        "文档": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "行号": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "摘录": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "文档",
+        "行号",
+        "摘录"
+      ],
+      "additionalProperties": false
+    },
+    "送达": {
+      "type": "object",
+      "properties": {
+        "页面": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "起行": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "末行": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "正文": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "页面",
+        "起行",
+        "末行",
+        "正文"
+      ],
+      "additionalProperties": false
+    },
+    "尝试": {
+      "type": "object",
+      "properties": {
+        "尝试序号": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "结果": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "说明": {
+          "type": "string"
+        },
+        "问答计量": {
+          "$ref": "#/$defs/计量"
+        }
+      },
+      "required": [
+        "尝试序号",
+        "结果",
+        "说明",
+        "问答计量"
+      ],
+      "additionalProperties": false
+    },
+    "引用定位": {
+      "type": "object",
+      "properties": {
+        "引用编号": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "库内资料编号": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "制度编号": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "文件名": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "标准行号": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "原文行号": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "原文起列与末列": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "定位问题": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "引用编号",
+        "库内资料编号",
+        "制度编号",
+        "文件名",
+        "标准行号",
+        "原文行号",
+        "原文起列与末列",
+        "定位问题"
+      ],
+      "additionalProperties": false
+    },
+    "样本": {
+      "type": "object",
+      "properties": {
+        "案例编号": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        },
+        "侧别": {
+          "enum": [
+            "知识库"
+          ]
+        },
+        "独立作答序号": {
+          "const": 1
+        },
+        "问题类型": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "测试问题": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "预期行为": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "行为结果": {
+          "enum": [
+            "符合",
+            "不符合",
+            "待核",
+            "未评"
+          ]
+        },
+        "答题状态": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "查读状态": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "指标": {
+          "type": "object",
+          "properties": {
+            "知识覆盖率": {
+              "$ref": "#/$defs/判定"
+            },
+            "知识准确率": {
+              "$ref": "#/$defs/判定"
+            },
+            "知识召回率": {
+              "$ref": "#/$defs/判定"
+            },
+            "检索精确率": {
+              "$ref": "#/$defs/判定"
+            },
+            "答案相关性": {
+              "$ref": "#/$defs/判定"
+            },
+            "答案正确性": {
+              "$ref": "#/$defs/判定"
+            },
+            "答案完整性": {
+              "$ref": "#/$defs/判定"
+            },
+            "忠实度": {
+              "$ref": "#/$defs/判定"
+            }
+          },
+          "required": [
+            "知识覆盖率",
+            "知识准确率",
+            "知识召回率",
+            "检索精确率",
+            "答案相关性",
+            "答案正确性",
+            "答案完整性",
+            "忠实度"
+          ],
+          "additionalProperties": false
+        },
+        "问题": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "问题": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "位置": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "说明": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "required": [
+              "问题",
+              "位置",
+              "说明"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "参考答案": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "必要知识点": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/知识点"
+          }
+        },
+        "行为检查": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "编号": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+              },
+              "陈述": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "依据": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              }
+            },
+            "required": [
+              "编号",
+              "陈述",
+              "依据"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "依据原文": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/出处"
+          }
+        },
+        "实际回答": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "引用": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/引用定位"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "送达段落": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/送达"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "构建任务摘要": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "问答任务摘要": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "构建裁定": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/构建裁定"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "问答裁定": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/问答裁定"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "作答尝试": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/尝试"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "判卷计量": {
+          "$ref": "#/$defs/计量"
+        }
+      },
+      "required": [
+        "案例编号",
+        "侧别",
+        "独立作答序号",
+        "问题类型",
+        "测试问题",
+        "预期行为",
+        "行为结果",
+        "答题状态",
+        "查读状态",
+        "指标",
+        "问题",
+        "参考答案",
+        "必要知识点",
+        "行为检查",
+        "依据原文",
+        "实际回答",
+        "引用",
+        "送达段落",
+        "构建任务摘要",
+        "问答任务摘要",
+        "构建裁定",
+        "问答裁定",
+        "作答尝试",
+        "判卷计量"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "properties": {
+    "元数据": {
+      "$ref": "#/$defs/元数据"
+    },
+    "构建": {
+      "$ref": "#/$defs/构建"
+    },
+    "汇总": {
+      "$ref": "#/$defs/汇总"
+    },
+    "逐题": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/样本"
+      }
+    }
+  },
+  "required": [
+    "元数据",
+    "构建",
+    "汇总",
+    "逐题"
+  ],
+  "additionalProperties": false
+}

@@ -50,9 +50,9 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _text(body: dict[str, object], field: str, *, others: tuple[str, ...] = ()) -> str:
+def _text(body: dict[str, object], field: str) -> str:
     value = body.get(field)
-    if body.keys() != {field, *others} or not isinstance(value, str) or not value.strip():
+    if body.keys() != {field} or not isinstance(value, str) or not value.strip():
         raise BuildError(422, "INVALID_INPUT", "请求缺少必填文本、含空值或包含未定义的字段。", (field,))
     try:
         value = value.strip()
@@ -126,10 +126,7 @@ def chat_router(
 
     @router.post("/{chat_id}/turns", status_code=202)
     async def ask(chat_id: str, request: Request) -> JSONResponse:
-        body = await _object(request)
-        if body.get("confirmed") is not True:
-            raise BuildError(403, "ACCESS_DENIED", "请先确认问题可发送至指定模型渠道。")
-        question = _text(body, "question", others=("confirmed",))
+        question = _text(await _object(request), "question")
         if check_model is not None:
             check_model()
         return JSONResponse(getter().ask(chat_id, question, _key(request)), status_code=202)

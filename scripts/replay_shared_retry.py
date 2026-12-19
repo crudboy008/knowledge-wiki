@@ -1,7 +1,7 @@
 """只读回放第十五次的提取轨迹。实际数据留在原隔离目录，所有写入只在临时目录。
 
 从项目根目录执行 python -m scripts.replay_shared_retry <原构建目录>。
-使用存档的规划和成功工具参数。被拒参数已脱敏，用同类错误模拟。
+使用历史任务格式和存档的规划。规范通读末行取当前实际范围。被拒参数已脱敏，用同类错误模拟。
 第四批首次收到最后三轮拒绝后模拟传输中断，补跑为脚本应答。
 不导入真实网关，不调用模型，不继续解疑、核查、发布或问答。
 """
@@ -21,7 +21,8 @@ from backend.wiki.domain.materials import PreparedRun, digest
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
 from backend.wiki.infrastructure.material_files import SourceManifest, read_source, write_preparation
 from backend.wiki.runtime.build_graph import BuildGraph
-from backend.wiki.runtime.knowledge import KnowledgeWorker
+from backend.tests.test_knowledge import LegacyKnowledgeWorker
+from backend.wiki.runtime.knowledge_pages import initial_pages, snapshot_bytes
 from backend.wiki.runtime.loop import ToolLoop
 from backend.wiki.runtime.protocol import ModelReply, ModelRequest, ToolCall, Usage
 
@@ -115,6 +116,10 @@ class Replay:
         if "code" in row:
             return refused(row["seq"], row)
         name, args = row["tool"], row["arguments"]
+        if name == "read_lines" and json.loads(args).get("target") == "_schema":
+            # 原档案从首行通读当时的规范。规范已换版，按本次入口通读，不能跳过实际查读。
+            assert json.loads(args) == {"scope": "wiki", "target": "_schema", "start": 1, "end": 12}
+            args = json.dumps(self.starts[row["batch"]]["规范读取入口"])
         if name in ("list_pages", "finish"):
             obj = json.loads(args)
             if obj.get("cursor"):
@@ -126,11 +131,18 @@ class Replay:
 
     def check_files(self) -> None:
         assert len(self.mutations) == len(self.changes), f"写入数量异常 {len(self.mutations)}"
+        schema = snapshot_bytes(initial_pages()["_schema"])
         for old, new in zip(self.changes, self.mutations, strict=True):
+            if old["seq"] == 9:
+                # 仅初始化的规范页已换版，原始档案内容已在加载时逐字核验。
+                assert old["path"] == "wiki/_schema.md" and old["before"] is None
+                assert new["after"].encode() == schema
+                old = dict(old, after_sha256=digest(schema))
             for key in ("path", "call_id", "batch", "before_sha256", "after_sha256"):
                 assert old[key] == new[key], f"变更不一致，原事件 {old['seq']} 的 {key}"
         for path, content in self.original.items():
-            assert (self.sandbox / path).read_bytes() == content.encode(), f"候选不一致 {path}"
+            expected = schema if path == "wiki/_schema.md" else content.encode()
+            assert (self.sandbox / path).read_bytes() == expected, f"候选不一致 {path}"
 
     def retry(self, task: Row, turn: int) -> tuple[ToolCall, ...]:
         """仅模拟新一次的提取者决策。重新通读规范、原文及该批已提交的每一页。"""
@@ -139,7 +151,7 @@ class Replay:
         name = "read_lines"
         if turn == 1:
             self.check_files()
-            print("第四批补跑开始前，85 次变更的前后摘要与原记录一致。")
+            print("第四批补跑前，84 次变更的前后摘要与原记录一致，初始化规范页与当前规范逐字节一致。")
             args = [task["规范读取入口"]]
         elif turn == 2:
             args = [dict(scope="raw", target=p["doc_id"], start=p["start"], end=p["end"]) for p in parts]
@@ -210,7 +222,15 @@ class Replay:
                     self.retry_reads.append(json.loads(row["arguments"])["target"])
                 return
             old = self.steps[self.position]
-            if any(old.get(k) != row.get(k) for k in ("batch", "round", "tool", "code", "call_id")):
+            # 旧档案无拒绝编号。普通失败应保留模拟调用的编号，权限拒绝仍使用安全占位。
+            if "code" in old:
+                expected = (f"call_denied_{row['round']}_{row['position']}" if old["code"] == "FORBIDDEN"
+                            else f"denied_{old['seq']}")
+            else:
+                expected = old["call_id"]
+            if row.get("call_id") != expected or any(
+                old.get(k) != row.get(k) for k in ("batch", "round", "tool", "code")
+            ):
                 self.error = f"事件 {old['seq']} 未复现 {kind} {row.get('tool')} {row.get('reason', '')}"
                 self.stop.set()
                 return
@@ -242,7 +262,7 @@ async def run_replay(source: Path, sandbox: Path) -> None:
     run = prepare(source, sandbox)
     replay = Replay(source, sandbox)
     loop = ToolLoop(replay)
-    worker = KnowledgeWorker(loop, run, sandbox / "text", sandbox / "wiki", replay.emit)
+    worker = LegacyKnowledgeWorker(loop, run, sandbox / "text", sandbox / "wiki", replay.emit)
     with recording(replay.record):
         await BuildGraph(loop).run(run, worker, replay.emit, replay.stop)
     assert not replay.error, replay.error
@@ -257,7 +277,7 @@ async def run_replay(source: Path, sandbox: Path) -> None:
                                   [Path(r["path"]).stem for r in replay.changes if r["batch"] == "b0004" and r["call_id"]])
     replay.check_files()
     print("调度记录", replay.dispatched, "提取完成顺序", replay.joined)
-    print("成功工具 239 次按原参数回放，随运行重新生成的续页凭据和疑问编号已对应替换。")
+    print("成功工具 239 次按历史次序回放，四批规范通读使用现行末行，续页凭据和疑问编号按本次回执替换。")
     print("原 17 次拒绝缺少参数，按相同错误类别模拟。第四批收到最后三次只读页拒绝后，下一请求模拟传输中断。")
     print("第四批第 2 次按原任务和相同输入重新读取规范、4 份原文及 16 个当前页面，未重复写入。")
     print("第三批在第 580 条追加的 4 行与第四批第 368 条写入的 10 行均保留。共享页摘要",

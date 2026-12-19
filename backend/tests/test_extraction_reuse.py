@@ -12,10 +12,11 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from backend.tests.test_knowledge import KnowledgeFixtureModel, Script, knowledge_fixture_run
+from backend.tests.test_knowledge import KnowledgeFixtureModel, Script, knowledge_fixture_run, LegacyKnowledgeWorker
 from backend.wiki.application.build_ports import Progress, StageTask
 from backend.wiki.application.build_records import recording
-from backend.wiki.domain.materials import digest
+from backend.tests.test_public_build import _Model as PublicFixtureModel
+from backend.wiki.domain.materials import SourceInput, digest
 from backend.wiki.infrastructure.material_files import write_preparation
 from backend.wiki.main import create_app
 from backend.wiki.runtime.build_graph import BuildGraph
@@ -99,6 +100,7 @@ def _hashes(root: Path) -> dict[Path, str]:
 
 class ExtractionReuseTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("backend.wiki.main.KnowledgeWorker", LegacyKnowledgeWorker))
         self.enterContext(patch("backend.wiki.main.project_key", return_value=None))
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.old = _Script(("b0002", "b0003"))
@@ -196,7 +198,15 @@ class ExtractionReuseTests(unittest.TestCase):
 
 class InterruptedCoverageTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_between_worker_return_and_graph_confirmation_preserves_writes_only(self) -> None:
-        run = knowledge_fixture_run()
+        await self._stop_after_return(public=True)
+
+    async def test_stop_after_legacy_fixture_return(self) -> None:
+        await self._stop_after_return(public=False)
+
+    async def _stop_after_return(self, *, public: bool) -> None:
+        run = knowledge_fixture_run((SourceInput(
+            "合成材料.txt", "星桥又称星桥科技，已实施登记，登记期限为三年。".encode(), simulated=True,
+        ),)) if public else knowledge_fixture_run()
         root = Path(self.enterContext(TemporaryDirectory()))
         write_preparation(root, run)
         stop = asyncio.Event()
@@ -207,6 +217,11 @@ class InterruptedCoverageTests(unittest.IsolatedAsyncioTestCase):
                 await super().execute(stage, stop)
                 stop.set()  # 执行器已处理完工具回执，但图节点尚未记成功。
 
+        class LegacyStopOnReturn(LegacyKnowledgeWorker):
+            async def execute(self, stage: StageTask, stop: asyncio.Event) -> None:
+                await super().execute(stage, stop)
+                stop.set()
+
         def capture(kind: str, row: dict[str, object]) -> None:
             if kind == "尝试中断":
                 interrupted.add(str(row["batch"]))
@@ -214,8 +229,9 @@ class InterruptedCoverageTests(unittest.IsolatedAsyncioTestCase):
         async def emit(event: Progress) -> None:
             pass
 
-        loop = ToolLoop(_Script())
-        worker = StopOnReturn(loop, run, root / "text", root / "wiki", emit)
+        loop = ToolLoop(PublicFixtureModel() if public else _Script())
+        worker_type = StopOnReturn if public else LegacyStopOnReturn
+        worker = worker_type(loop, run, root / "text", root / "wiki", emit)
         with recording(capture):
             result = await BuildGraph(loop).run(run, worker, emit, stop)
         self.assertEqual(result.status, "cancelled")

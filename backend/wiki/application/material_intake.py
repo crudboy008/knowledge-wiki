@@ -23,7 +23,10 @@ class IntakeRepository(Protocol):
 
     def reserve(
         self, run_id: str, version_name: str | None, prepare: Callable[[SourceLookup], PreparedRun],
+        *, library_id: str,
     ) -> tuple[RunRecord, PreparedRun]: ...
+
+    def require_active_library(self, library_id: str) -> None: ...
 
     def begin(self, run: PreparedRun) -> None: ...
 
@@ -62,6 +65,7 @@ class MaterialIntake:
     @staticmethod
     def _fingerprint(selection: BuildSelection) -> str:
         return digest(json.dumps({
+            "library_id": selection.library_id,
             "sample_id": selection.sample_id, "base_run_id": selection.base_run_id,
             "keep_ids": selection.keep_ids, "version_name": selection.version_name,
             "files": [(item.display_name, digest(item.zh_bytes)) for item in selection.files],
@@ -132,9 +136,11 @@ class MaterialIntake:
             if prior is not None:
                 if prior[0] != fingerprint:
                     raise BuildError(409, "KEY_CONFLICT", "该动作去重键已经用于其他内容。")
+                self.store.require_active_library(selection.library_id)
                 return AcceptedBuild(prior[1], False)
             run, prepared = self.store.reserve(
                 run_id, selection.version_name, lambda lookup: self._prepare(run_id, self._select(lookup, selection)),
+                library_id=selection.library_id,
             )
             self._accepted[action_key] = (fingerprint, run)
             self._pending[run_id] = prepared

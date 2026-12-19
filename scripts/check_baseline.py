@@ -79,7 +79,7 @@ def check_home(screenshots: Path | None) -> None:
         assert client.get("/").status_code == client.head("/").status_code == 200
         assert client.get("/api/v1/runs").raise_for_status().json() == []
         assert client.get("/api/v1/samples").raise_for_status().json() == []
-        for url in ("/probe", "/AGENTS.md", "/assets/%2e%2e/AGENTS.md", "/docs/01-应用模型配置.yaml"):
+        for url in ("/probe", "/AGENTS.md", "/assets/%2e%2e/AGENTS.md", "/config/应用模型配置.yaml"):
             assert client.get(url).status_code == 404, url
         print("T4 实际服务", base, "首页 200，非公开路径 404")
         with sync_playwright() as playwright:

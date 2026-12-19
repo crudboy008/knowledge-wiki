@@ -6,10 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from backend.tests.test_knowledge import KnowledgeFixtureModel, knowledge_fixture_run
+from backend.tests.test_knowledge import KnowledgeFixtureModel, LegacyKnowledgeWorker, knowledge_fixture_run
 from backend.wiki.application.build_ports import Progress, StageTask
 from backend.wiki.runtime.files import Issue, PageInfo, PageSnapshot, Span
-from backend.wiki.runtime.knowledge import KnowledgeWorker, _SharedAttempt
+from backend.wiki.runtime.knowledge import _SharedAttempt
 from backend.wiki.runtime.knowledge_editor import header, references
 from backend.wiki.runtime.knowledge_pages import candidate_bytes, initial_pages, render_pages
 from backend.wiki.runtime.loop import ToolLoop
@@ -31,7 +31,7 @@ class CandidateCommitTests(unittest.IsolatedAsyncioTestCase):
             pass
 
         model = KnowledgeFixtureModel()
-        self.worker = KnowledgeWorker(ToolLoop(model), prepared, raw, root / "wiki", emit)
+        self.worker = LegacyKnowledgeWorker(ToolLoop(model), prepared, raw, root / "wiki", emit)
         self.addCleanup(lambda: self.assertEqual(model.requests, []))
         self.worker._files.initialize()
         self.info = PageInfo("shared", "entities", "共享主体")

@@ -6,7 +6,7 @@ from dataclasses import replace
 from backend.wiki.runtime.files import Issue, PageInfo, PageSnapshot
 from backend.wiki.runtime.knowledge_editor import header, links_for, references
 from backend.wiki.runtime.knowledge_pages import (
-    initial_pages, manifest, redirect_issue_resolutions, render_pages, snapshot_bytes, split_long_pages,
+    initial_pages, manifest, redirect_issue_resolutions, legacy_render_pages, snapshot_bytes, split_long_pages,
     unlocatable_resolutions,
 )
 from backend.wiki.runtime.markdown_edit import PageTextError, compose_text
@@ -40,10 +40,10 @@ class PageRenderingTests(unittest.TestCase):
         lines = (*original.lines[:change.start - 1], *change.lines, *original.lines[change.stop - 1:])
         edited = replace(original, lines=lines, evidence=references(lines))
         pages["escalations"] = edited
-        result = render_pages(pages, {}, frozenset(), {}, organized=True)
+        result = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
         self.assertEqual(change.lines, (second,))
         self.assertEqual(result["escalations"], edited)
-        self.assertEqual(render_pages(result, {}, frozenset(), {}, organized=True), result)
+        self.assertEqual(legacy_render_pages(result, {}, frozenset(), {}, organized=True), result)
         manifest(result, "run", {"d0001-c0001": "d0001", "d0001-c0002": "d0001"})
 
     def test_long_page_keeps_model_overview_and_does_not_select_body_facts(self) -> None:
@@ -55,11 +55,11 @@ class PageRenderingTests(unittest.TestCase):
         pages[info.id] = snapshot(info, "## 现状概览", authored, "## 刻度", ordinary, *filler)
         other = PageInfo("fog-meter", "entities", "双棱雾计")
         pages[other.id] = snapshot(other, "## 既往记载", *filler)
-        rendered = render_pages(pages, {}, frozenset(), {}, organized=True)
+        rendered = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
         self.assertEqual(rendered[info.id], pages[info.id])
         self.assertEqual(rendered[other.id], pages[other.id])
         self.assertNotIn("## 现状概览", rendered[other.id].lines)
-        self.assertEqual(render_pages(rendered, {}, frozenset(), {}, organized=True), rendered)
+        self.assertEqual(legacy_render_pages(rendered, {}, frozenset(), {}, organized=True), rendered)
 
     def test_long_mixed_body_splits_and_redirects_both_kinds_of_issue(self) -> None:
         plain = "- 尾段主体资格核查 [d0001-c0001]"
@@ -86,8 +86,8 @@ class PageRenderingTests(unittest.TestCase):
         issues.update((issue.id, issue) for issue in moved)
         selected = frozenset(issues)
         sources = {"d0001": "事项目录"}
-        intermediate = render_pages(all_pages, issues, selected, sources)
-        result = render_pages(intermediate, issues, selected, sources, organized=True)
+        intermediate = legacy_render_pages(all_pages, issues, selected, sources)
+        result = legacy_render_pages(intermediate, issues, selected, sources, organized=True)
         self.assertIn("deal", links_for(result[continuation.info.id].lines))
         self.assertIn(continuation.info.id, links_for(result["deal"].lines))
         question = result["questions-d0001"]
@@ -95,7 +95,7 @@ class PageRenderingTests(unittest.TestCase):
         self.assertIn(f"- 处置依据定位：[[deal]] [[{continuation.info.id}]] [d0001-c0001]", question.lines)
         self.assertIn(f"[定位事实](../entities/{continuation.info.id}.md#fact-{5:032x})", "\n".join(question.lines))
         self.assertTrue(all(len(snapshot_bytes(result[page.info.id])) < 100 * 1024 for page in changed))
-        self.assertEqual(render_pages(result, issues, selected, sources, organized=True), result)
+        self.assertEqual(legacy_render_pages(result, issues, selected, sources, organized=True), result)
 
     def test_grown_root_and_continuation_reuse_family_without_overwriting_reserved_parts(self) -> None:
         base = "contract-d0001"
@@ -130,7 +130,7 @@ class PageRenderingTests(unittest.TestCase):
         mapped = replace(issue, resolution_facts=(tail_root, tail_part))
         issues = {issue.id: mapped}
         selected = frozenset(issues)
-        preview = render_pages(pages, issues, selected, sources, organized=True)
+        preview = legacy_render_pages(pages, issues, selected, sources, organized=True)
         self.assertGreater(len(snapshot_bytes(preview[base])), 100 * 1024)
         self.assertGreater(len(snapshot_bytes(preview[part_two])), 100 * 1024)
         pending_removal = base + "-part-4"
@@ -147,7 +147,7 @@ class PageRenderingTests(unittest.TestCase):
         part_tail = next(page.info.id for page in second_split if tail_part in page.lines)
         self.assertEqual(issues[issue.id].target, root_tail)
 
-        product = render_pages(after, issues, selected, sources, organized=True)
+        product = legacy_render_pages(after, issues, selected, sources, organized=True)
         self.assertIn(f"<!-- 连续阅读页号：[[{part_two}]] -->", product[base].lines)
         self.assertIn(f"<!-- 连续阅读页号：[[{base}]] -->", product[part_two].lines)
         self.assertIn(part_two, links_for(product[base].lines))
@@ -156,7 +156,7 @@ class PageRenderingTests(unittest.TestCase):
         self.assertIn(part_two, links_for(product[part_tail].lines))
         self.assertIn(f"- 处置依据定位：[[{root_tail}]] [[{part_tail}]] [d0001-c0001] [d0001-c0002]",
                       product["questions-d0001"].lines)
-        self.assertEqual(product, render_pages(product, issues, selected, sources, organized=True))
+        self.assertEqual(product, legacy_render_pages(product, issues, selected, sources, organized=True))
         self.assertEqual(split_long_pages(after, issues, rendered=product), ((), ()))
         manifest(product, "fixture", {"d0001-c0001": source, "d0001-c0002": source})
 
@@ -170,7 +170,7 @@ class PageRenderingTests(unittest.TestCase):
             title = f"计量记录{number}" + "名" * 160
             pages[key] = snapshot(PageInfo(key, "metrics", title), "- 汇入 [[deal]] [d0001-c0001]", source="d0001")
         self.assertLess(len(snapshot_bytes(pages["deal"])), 100 * 1024)
-        preview = render_pages(pages, {}, frozenset(), {}, organized=True)
+        preview = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
         self.assertGreater(len(snapshot_bytes(preview["deal"])), 100 * 1024)
         self.assertGreater(len(snapshot_bytes(preview["_schema"])), 100 * 1024)
         with self.assertRaises(RuntimeFailure):
@@ -178,7 +178,7 @@ class PageRenderingTests(unittest.TestCase):
         split, _ = split_long_pages(pages, {}, rendered=preview)
         self.assertEqual([page.info.id for page in split], ["deal", "deal-part-2"])
         pages.update((page.info.id, page) for page in split)
-        product = render_pages(pages, {}, frozenset(), {}, organized=True)
+        product = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
         manifest(product, "fixture", {"d0001-c0001": "d0001"})
         self.assertEqual(split_long_pages(pages, {}, rendered=product), ((), ()))
 
@@ -190,7 +190,7 @@ class PageRenderingTests(unittest.TestCase):
                     resolution_facts=("- 已确认付款 [d0001-c0001]",))
         new = Issue("q2", "version", "f1", "d0001", "b1", "analyzer", "款项待核实？", ("d0001-c0002",),
                     "银行回单", related_issue=old.id)
-        result = render_pages(pages, {old.id: old, new.id: new}, frozenset((old.id,)), {"d0001": "事项目录"}, organized=True)
+        result = legacy_render_pages(pages, {old.id: old, new.id: new}, frozenset((old.id,)), {"d0001": "事项目录"}, organized=True)
         question = result["questions-d0001"]
         self.assertIn("- 原处置回链（历史）：[[deal]] [d0001-c0001]", question.lines)
         self.assertIn("- 未处理：原结论已被质疑，关联疑问 q2", question.lines)
@@ -212,7 +212,7 @@ class PageRenderingTests(unittest.TestCase):
         moved = replace(issue, resolution_facts=(new_one,), linked_citations=("d0001-c0001",))
         issues[issue.id] = moved
         self.assertEqual(unlocatable_resolutions(pages, issues), ())
-        question = render_pages(pages, issues, frozenset(issues), sources, organized=True)["questions-d0001"]
+        question = legacy_render_pages(pages, issues, frozenset(issues), sources, organized=True)["questions-d0001"]
         self.assertIn("- 处置依据定位：[[sprout]] [d0001-c0001]", question.lines)
         self.assertIn("- 原处置证据（历史）：[d0001-c0001] [d0001-c0002]", question.lines)
 
@@ -220,9 +220,9 @@ class PageRenderingTests(unittest.TestCase):
         pages[info.id] = snapshot(info, "<!-- 系统维护区开始 -->", old_one, "<!-- 系统维护区结束 -->",
                                   "- 未见影像 [d0001-c0003]")
         self.assertEqual(unlocatable_resolutions(pages, issues), (issue.id,))
-        self.assertIn("questions-d0001", render_pages(pages, issues, frozenset(issues), sources))
+        self.assertIn("questions-d0001", legacy_render_pages(pages, issues, frozenset(issues), sources))
         with self.assertRaises(RuntimeFailure) as blocked:
-            render_pages(pages, issues, frozenset(issues), sources, organized=True)
+            legacy_render_pages(pages, issues, frozenset(issues), sources, organized=True)
         self.assertEqual(blocked.exception.code, "INVALID_RESULT")
 
     def test_rename_and_merge_redirect_stored_fact_links_on_all_target_pages(self) -> None:
@@ -241,7 +241,7 @@ class PageRenderingTests(unittest.TestCase):
         self.assertEqual(renamed["q2"].target, "new-peer")
         self.assertTrue(all(item.resolution_facts == (current,) for item in renamed.values()))
         self.assertEqual(unlocatable_resolutions(pages, renamed), ())
-        result = render_pages(pages, renamed, frozenset(renamed), {"d0001": "合成披露"}, organized=True)
+        result = legacy_render_pages(pages, renamed, frozenset(renamed), {"d0001": "合成披露"}, organized=True)
         question = result["questions-d0001"]
         self.assertIn("- 处置依据定位：[[new-peer]] [d0001-c0001]", question.lines)
         self.assertIn(f"[定位事实](../entities/new-name.md#fact-{2:032x})", "\n".join(question.lines))
@@ -267,7 +267,7 @@ class PageRenderingTests(unittest.TestCase):
         pages["record-a"] = snapshot(PageInfo("record-a", "entities", "星子"), "- 珠点图 [d0002-c0001]",
                                      source="d0002")
         sources = {"d0001": "合成仪器录", "d0002": "星子"}
-        result = render_pages(pages, {}, frozenset(), sources, organized=True)
+        result = legacy_render_pages(pages, {}, frozenset(), sources, organized=True)
         self.assertEqual(result["mood"], pages["mood"])
         self.assertNotIn("record-a", links_for(result["mood"].lines))
 
@@ -275,9 +275,18 @@ class PageRenderingTests(unittest.TestCase):
                                      source="d0003")
         authored = "- 整理核实只关联 [[record-b]]；每人独立登记 [d0001-c0001]"
         pages["mood"] = snapshot(pages["mood"].info, authored)
-        corrected = render_pages(pages, {}, frozenset(), {**sources, "d0003": "星子"}, organized=True)
+        corrected = legacy_render_pages(pages, {}, frozenset(), {**sources, "d0003": "星子"}, organized=True)
         self.assertEqual(corrected["mood"].lines[-1], authored)
         self.assertNotIn("record-a", links_for(corrected["mood"].lines))
+
+    def test_opening_map_precedes_generated_sections(self) -> None:
+        pages = initial_pages()
+        pages["_index"] = snapshot(pages["_index"].info, "## 从哪里开始", "- 风险先看 [[escalations]]")
+        for _ in range(2):
+            pages = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
+            headings = [line for line in pages["_index"].lines if line.startswith("## ")]
+            self.assertEqual(headings[0], "## 从哪里开始")
+            self.assertEqual(headings.count("## 从哪里开始"), 1)
 
     def test_topic_navigation_preserves_authored_order_without_ranking_linked_pages(self) -> None:
         pages = initial_pages()
@@ -291,30 +300,30 @@ class PageRenderingTests(unittest.TestCase):
                                   source=f"d000{i + 1}")
         native_backlink = "- 已有关联指标 [[metrics-d0001]] [d0001-c0001]"
         pages["group-3"] = snapshot(pages["group-3"].info, native_backlink)
-        base = render_pages(pages, {}, frozenset(), {}, organized=True)
+        base = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
         index = base["_index"]
         intro = index.lines[index.lines.index("## 按问题进入"):index.lines.index("## 实体")]
         self.assertNotIn("group-3", links_for(intro))
 
         topics = ("## 毛月标本", "- 先查低曝光页 [[group-1]]", "- 再看两次读数 [[metrics-d0002]]")
         pages["_index"] = snapshot(index.info, *topics)
-        result = render_pages(pages, {}, frozenset(), {}, organized=True)
+        result = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
         index = result["_index"]
         authored = index.lines.index(topics[0])
         self.assertEqual(index.lines[authored:authored + len(topics)], topics)
         self.assertLess(authored, index.lines.index("## 实体"))
         for i in range(4):
             self.assertIn(f"group-{i}", links_for(index.lines))
-        self.assertEqual(render_pages(result, {}, frozenset(), {}, organized=True), result)
+        self.assertEqual(legacy_render_pages(result, {}, frozenset(), {}, organized=True), result)
 
         row = index.lines.index(topics[-1]) + 1
         compose_text(index, EditText(page_id="_index", content="- 查另一指标 [[metrics-d0001]]",
                                      start=row, end=row), "organizer", result, ())
         for heading in ("## 按问题进入", "## 实体"):
-            protected_row = index.lines.index(heading) + 1
-            with self.assertRaises(PageTextError):
-                compose_text(index, EditText(page_id="_index", content=topics[-1],
-                                             start=protected_row, end=protected_row), "organizer", result, ())
+            # 旧导航标题在新版中也是可修订的正文。
+            heading_row = index.lines.index(heading) + 1
+            compose_text(index, EditText(page_id="_index", content=topics[-1],
+                                         start=heading_row, end=heading_row), "organizer", result, ())
         group = result["group-3"]
         self.assertLess(group.lines.index(native_backlink), group.lines.index("## 按来源回查指标与关系"))
         self.assertEqual("\n".join(group.lines).count("[[metrics-d0001]]"), 1)
@@ -329,11 +338,11 @@ class PageRenderingTests(unittest.TestCase):
         guide_entry = "- 逐行比较同名仪表，暂以下列页为起点 [[fog-meter]]。"
         pages["_index"] = snapshot(pages["_index"].info, index_entry)
         pages["skill"] = snapshot(pages["skill"].info, guide_entry)
-        result = render_pages(pages, {}, frozenset(), {}, organized=True)
+        result = legacy_render_pages(pages, {}, frozenset(), {}, organized=True)
         self.assertIn(index_entry, result["_index"].lines)
         self.assertIn(guide_entry, result["skill"].lines)
         self.assertIn("- 白盒：三棱雨计 [[rain-meter]]、雾计 [[fog-meter]]", result["_index"].lines)
-        self.assertEqual(render_pages(result, {}, frozenset(), {}, organized=True), result)
+        self.assertEqual(legacy_render_pages(result, {}, frozenset(), {}, organized=True), result)
         manifest(result, "run", {"d0001-c0001": "d0001"})
 
     def test_source_segment_entry_does_not_require_an_unsplit_root(self) -> None:
@@ -342,7 +351,7 @@ class PageRenderingTests(unittest.TestCase):
         for index, key in enumerate((one, two), 1):
             info = PageInfo(key, "metrics", "海湾记录", source_segment=index)
             pages[key] = snapshot(info, f"- 合成数据 [d0001-c000{index}]", source="d0001")
-        output = render_pages(pages, {}, frozenset(), {"d0001": "海湾记录"}, organized=True)
+        output = legacy_render_pages(pages, {}, frozenset(), {"d0001": "海湾记录"}, organized=True)
         self.assertIn(two, links_for(output[one].lines))
         self.assertIn(one, links_for(output[two].lines))
         self.assertEqual(output[two].info.source_segment, 2)

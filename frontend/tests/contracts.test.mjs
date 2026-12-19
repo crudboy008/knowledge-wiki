@@ -5,8 +5,8 @@ import Ajv2020 from 'ajv/dist/2020.js'
 import addFormats from 'ajv-formats'
 import { parse } from 'yaml'
 
-const contract = parse(readFileSync(new URL('../../docs/04-接口定义.yaml', import.meta.url), 'utf8'))
-const samples = JSON.parse(readFileSync(new URL('../../docs/04-契约样例.json', import.meta.url), 'utf8'))
+const contract = parse(readFileSync(new URL('../../contracts/接口定义.yaml', import.meta.url), 'utf8'))
+const samples = JSON.parse(readFileSync(new URL('../../contracts/examples/接口契约样例.json', import.meta.url), 'utf8'))
 
 // 严格类型提示无法从条件分支推断外层类型。仍按接口定义执行类型、格式和组合约束校验。
 const ajv = new Ajv2020({ allErrors: true, strictTypes: false })
@@ -164,6 +164,8 @@ test('回答终态的完整快照与事件属于同一执行流', () => {
 })
 
 const invalidCases = [
+  ['提问正文只有空白', 'ask_question', (data) => { data.question = ' \t\n' }],
+  ['提问夹带已移除的外发确认', 'ask_question', (data) => { data.confirmed = true }],
   ['构建未经确认', 'build_from_sample', (data) => { data.confirmed = false }],
   ['混用内置样例和旧版资料', 'build_from_version', (data) => { data.sample_id = 'demo' }],
   ['空保留清单又未上传资料', 'build_from_version', (data) => { data.keep_ids = [] }],
@@ -195,3 +197,15 @@ for (const [label, sampleName, change] of invalidCases) {
     assert.equal(validatorFor(schema)(invalid), false)
   })
 }
+
+test('查读中只接收可见记录，完成信号不附正文或查读对象', () => {
+  const validate=validatorFor('AnswerEvent')
+  const event={...payload('answer_preview'),delta:null,kind:'retrieval'}
+  const retrieval={title:'检索资料',detail:'查读公开公告'}
+  assert.ok(validate({...event,retrieval}),ajv.errorsText(validate.errors))
+  assert.ok(validate({...event,kind:'retrieval_done'}))
+  assert.equal(validate(event),false)
+  assert.equal(validate({...event,retrieval,kind:'retrieval_done'}),false)
+  assert.equal(validate({...event,retrieval,delta:'错误附带正文'}),false)
+  assert.equal(validate({...event,retrieval:{...retrieval,secret:'不应存在'}}),false)
+})

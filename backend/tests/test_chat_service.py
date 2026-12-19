@@ -90,7 +90,7 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
         app.include_router(reading_router(lambda: ReadingService(reader)))
         self.client = AsyncClient(transport=ASGITransport(app), base_url="http://local.invalid")
         self.addAsyncCleanup(self.client.aclose)
-        spec = Path(__file__).resolve().parents[2] / "docs" / "04-接口定义.yaml"
+        spec = Path(__file__).resolve().parents[2] / "contracts" / "接口定义.yaml"
         self.components = yaml.safe_load(spec.read_text(encoding="utf-8"))["components"]
 
     def _validate(self, schema: str, value: object) -> None:
@@ -112,7 +112,7 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
         return f"/api/v1/chats/{chat_id}"
 
     async def _ask(self, chat_id: str, question: str, key: str = "ask") -> Turn:
-        response = await self.client.post(self._url(chat_id) + "/turns", json={"question": question, "confirmed": True},
+        response = await self.client.post(self._url(chat_id) + "/turns", json={"question": question},
                                           headers={"Idempotency-Key": key})
         return cast(Turn, self._payload(response, 202, "Turn"))
 
@@ -168,11 +168,21 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
         url = self._url(chat["chat_id"])
         renamed = await self.client.patch(url, json={"name": "测试会话"})
         self.assertEqual(renamed.json()["title"], "测试会话")
-        denied = await self.client.post(url + "/turns", json={"question": "资料？", "confirmed": 1})
-        self.assertEqual(denied.status_code, 403)
-        invalid = await self.client.post(url + "/turns", json={"question": " ", "confirmed": True},
-                                         headers={"Idempotency-Key": "ask"})
-        self.assertEqual(invalid.status_code, 422)
+        for body in (
+            {},
+            {"question": " \t\n"},
+            {"question": 1},
+            {"question": "资料？", "confirmed": True},
+            {"question": "资料？", "extra": True},
+        ):
+            with self.subTest(body=body):
+                invalid = await self.client.post(url + "/turns", json=body, headers={"Idempotency-Key": "ask"})
+                self._payload(invalid, 422, "Problem")
+                self.assertEqual(invalid.json()["code"], "INVALID_INPUT")
+        missing_key = await self.client.post(url + "/turns", json={"question": "资料？"})
+        self._payload(missing_key, 422, "Problem")
+        self.assertEqual(missing_key.json()["items"], ["Idempotency-Key"])
+        self.assertEqual((await self.client.get(url + "/turns")).json(), [])
         self.assertFalse(self.engine.requests)
         self.assertEqual((await self.client.delete(url)).status_code, 204)
         self.assertEqual((await self.client.get(url)).json()["code"], "CHAT_NOT_FOUND")
@@ -185,7 +195,7 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
         plan = self._plan(InquiryResult("交易价格？", text, "supported", (self.evidence[0],), tokens=0),
                           "八十元。 ", "[1]\n", pause=True)
         chat = await self._new("chat")
-        turn = await self._ask(chat["chat_id"], "价格？")
+        turn = await self._ask(chat["chat_id"], " 价格？\t")
         self.assertEqual(turn, await self._ask(chat["chat_id"], "价格？"))
         await asyncio.wait_for(plan.ready.wait(), 2)
         stream_id = turn["wiki"]["stream_id"]
@@ -310,8 +320,9 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
                 assert retried["raw"] is not None
                 self.assertNotEqual(retried["raw"]["stream_id"], started["raw"]["stream_id"])
                 busy = await self.client.post(self._url(chat_id) + "/turns",
-                                              json={"question": "另一个问题？", "confirmed": True},
+                                              json={"question": "另一个问题？"},
                                               headers={"Idempotency-Key": "concurrent-question"})
+                self._payload(busy, 409, "Problem")
                 self.assertEqual(busy.json()["code"], "BUSY")
                 raw_plan.proceed.set()
                 self.assertEqual((await self._terminal(retried, retried["raw"]["stream_id"]))["kind"], "done")

@@ -16,9 +16,10 @@ import httpx
 from fastapi.testclient import TestClient
 
 from backend.wiki.main import create_app
+from backend.wiki.model_route import MAGPIE_FLASH_MODEL, OFFICIAL_MODEL
 from backend.wiki.runtime.gateway import ApplicationModel
 from backend.wiki.runtime.protocol import MODEL
-from backend.tests.test_knowledge import FIXTURE_SOURCES, Command, KnowledgeFixtureModel
+from backend.tests.test_knowledge import FIXTURE_SOURCES, Command, KnowledgeFixtureModel, LegacyKnowledgeWorker
 
 
 async def _efforts() -> frozenset[str]:
@@ -39,8 +40,15 @@ class DemoTransport:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         try:
-            assert str(request.url) == "https://api.deepseek.com/chat/completions"
-            assert request.headers["authorization"] == "Bearer synthetic-offline"
+            if MODEL == OFFICIAL_MODEL:
+                assert str(request.url) == "https://api.deepseek.com/chat/completions"
+                assert request.headers["authorization"] == "Bearer synthetic-offline"
+            else:
+                assert str(request.url) == "http://127.0.0.1:9427/v1/chat/completions"
+                assert "authorization" not in request.headers
+                if MODEL == MAGPIE_FLASH_MODEL:
+                    assert request.headers["User-Agent"] == "KnowledgeWiki/1.0"
+                    assert len(request.headers["x-opencode-session"]) == 32
             body = json.loads(request.content)
             assert body["model"] == MODEL and body["reasoning_effort"] == "high"
             assert "max_tokens" not in body
@@ -135,6 +143,7 @@ class DemoTransport:
 
 class SingleAppTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("backend.wiki.main.KnowledgeWorker", LegacyKnowledgeWorker))
         key = patch("backend.wiki.main.project_key", return_value=None)
         key.start()
         self.addCleanup(key.stop)

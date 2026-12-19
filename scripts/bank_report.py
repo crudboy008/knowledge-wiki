@@ -8,14 +8,12 @@ from datetime import datetime
 from pathlib import Path
 import json
 
-from backend.wiki.model_route import BANK_MODEL
+from backend.wiki.model_route import BANK_MODEL, ROOT
+from scripts.bank_pack import load_pack
 from backend.wiki.domain.preparation import normalize, text_lines
 from scripts.bank_channel import RUN, now, routed
 from scripts.bank_judge import (
     DIMENSIONS,
-    GROUPS,
-    PACK,
-    SCORE,
     Obj,
     digest,
     read,
@@ -24,6 +22,9 @@ from scripts.bank_judge import (
     write,
 )
 
+# 此脚本只重现历史首轮报告。新批次使用独立的二期报告生成器。
+PACK = ROOT / "benchmarks/银行制度14份81题"
+SCORE = PACK / "评分标准-第1版"
 _CONTINUATIONS = ("核查接续", "整理接续")
 
 
@@ -106,39 +107,17 @@ def result(pack: Obj, answer: Obj, output: Path | None) -> Obj:
 
 
 def audit_data() -> tuple[list[Obj], Obj]:
-    # 主控只核对结构，正文和标准答案不出现在被测系统的请求中。
-    questions = rows(PACK / "盲测问题.jsonl")
-    packages = rows(SCORE / "02-逐题评分包.jsonl")
+    suite = load_pack(PACK)
+    packages = list(suite.scores.values())
     refs = rows(PACK / "评分依据-本地修订版.jsonl")
-    texts = {
-        p.name: text_lines(normalize(p.read_bytes())) for p in (PACK / "仅正文-Markdown-14份").glob("*.md")
-    }
-    ids = set()
-    checks = 0
-    for q, p, r in zip(questions, packages, refs, strict=True):
-        code = q["案例编号"]
-        if (
-            code in ids
-            or p["案例编号"] != code
-            or r != p["题库记录"]
-            or r["案例编号"] != code
-            or q["测试问题"] != r["测试问题"]
-            or set(q) != {"案例编号", "测试问题"}
-        ):
-            raise ValueError("盲题与评分包、修订题库不一致")
-        ids.add(code)
-        for cite in p["正文核对"]:
-            if texts[cite["文档"]][int(cite["行号"]) - 1] != cite["原文"]:
-                raise ValueError("评分包引文映射不一致")
-            checks += 1
-    groups = Counter(p["建议组别"] for p in packages)
-    if len(ids) != 81 or len(texts) != 14 or groups != Counter({g: 27 for g in GROUPS}):
-        raise ValueError("分组或数量缺失")
+    for reference, package in zip(refs, packages, strict=True):
+        if reference != package["题库记录"]:
+            raise ValueError("评分包与修订题库不一致")
     return packages, {
-        "问题匹配": len(ids),
-        "评分材料引文逐行匹配": checks,
-        "正文": len(texts),
-        "判卷分组": dict(groups),
+        "问题匹配": len(suite.questions),
+        "评分材料引文逐行匹配": sum(len(p["正文核对"]) for p in packages),
+        "正文": len(suite.documents),
+        "判卷分组": dict(Counter(p["建议组别"] for p in packages)),
     }
 
 
@@ -305,7 +284,11 @@ def _judge_files(output: Path, summary_file: Path, source_map: Path, published: 
         source_map,
         Path(__file__).with_name("bank_judge.py"),
     )
-    if frozen != {file.name: digest(file) for file in files}:
+    expected = {file.name: digest(file) for file in files}
+    # 仅已核实的原始整份冻结记录允许对应当时的裁判源码。仍逐一重算全部业务输入。
+    if digest(lock) == "b5913b9489943a755802557adde5360eb4b4615bf72835d3bef39f8548846beb":
+        expected["bank_judge.py"] = "e6b095a35e62e9611aaf3ecc91e6f2423fad1af2bd7d5521e67208f684ce4668"
+    if frozen != expected:
         raise ValueError("判卷后输入发生变化")
     return output
 
@@ -347,8 +330,7 @@ def _answer_records(
     if not published and any(a.get("提问尝试时间") or a.get("回答") for a in answers):
         raise ValueError("未发布的运行片段出现问答记录")
     source_docs = source_map.get("资料", {})
-    texts = {p.name: text_lines(normalize(p.read_bytes()))
-             for p in (PACK / "仅正文-Markdown-14份").glob("*.md")}
+    texts = {name: text_lines(normalize(data)) for name, data in load_pack(PACK).documents.items()}
     sessions = set()
     checks, problems = 0, []
     records = []

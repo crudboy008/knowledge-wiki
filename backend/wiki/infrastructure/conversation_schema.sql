@@ -61,6 +61,8 @@ CREATE TEMP TABLE answers (
     error_json TEXT CHECK(json_valid(error_json) OR error_json IS NULL), -- 仅失败时保存脱敏错误详情
     trace_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(trace_json)='array'), -- 操作摘要列表
     trace_complete INTEGER NOT NULL DEFAULT 0 CHECK(trace_complete IN (0,1)), -- 一表示检索记录完整
+    previous_retrievals_json TEXT NOT NULL DEFAULT '[]' CHECK(json_type(previous_retrievals_json)='array'), -- 原文重试前各流的临时查读记录
+    retrieval_events_json TEXT CHECK(json_type(retrieval_events_json)='array'), -- 终态的脱敏检索过程，未采集时为空
     stream_id TEXT NOT NULL UNIQUE, -- 本次执行的唯一流编号，事件缓存按此编号隔离
     CHECK ((status='done')=(answer IS NOT NULL) AND (status='done')=(evidence IS NOT NULL)),
     CHECK ((status='failed')=(error_json IS NOT NULL)),

@@ -1,5 +1,49 @@
 // 由 python -m scripts.contract_types 根据接口定义生成，请勿手改。
 
+/** 知识库摘要 */
+export type Library = {
+  /** 稳定的知识库编号 */
+  library_id: string
+  /** 知识库名称 */
+  name: string
+  /** 知识库简介 */
+  description: string
+  /** 是否收藏 */
+  favorite: boolean
+  /** 是否下架 */
+  archived: boolean
+  /** 当前使用的已发布任务编号，无版本时为空 */
+  current_run_id: string | null
+  /** 本库全部构建编号 */
+  run_ids: Array<string>
+  /** 已绑定首轮档案的发布任务编号，未登记时为空 */
+  evaluation_run_id: string | null
+  /** 是否已登记本库的静态评测资料 */
+  evaluation: boolean
+}
+
+/** 新建知识库 */
+export type LibraryCreate = {
+  /** 知识库名称 */
+  name: string
+  /** 知识库简介 */
+  description: string
+}
+
+/** 修改知识库 */
+export type LibraryUpdate = {
+  /** 知识库名称 */
+  name?: string
+  /** 知识库简介 */
+  description?: string
+  /** 是否收藏 */
+  favorite?: boolean
+  /** 是否下架 */
+  archived?: boolean
+  /** 当前使用的已发布任务编号，无版本时为空 */
+  current_run_id?: string
+}
+
 /** 请求失败详情 */
 export type Problem = {
   /** 稳定错误码，见中文错误表 */
@@ -240,6 +284,8 @@ export type PageLink = {
   category: string
   /** 搜索片段，无则空 */
   snippet: string | null
+  /** 模型编写的用途说明，未登记时为空 */
+  description?: string | null
 }
 
 /** 目录或搜索结果 */
@@ -253,6 +299,12 @@ export type Page = {
   markdown: string
   /** 关联页 */
   links: Array<PageLink>
+  /** 本版页面已登记的别名 */
+  aliases?: Array<string>
+  /** 同版实际引用本页的页面 */
+  backlinks?: Array<PageLink>
+  /** 同版可追溯的拆分来源或去向 */
+  split_pages?: Array<PageLink>
   /** 版本内引用编号 */
   citations: Array<string>
 }
@@ -318,10 +370,30 @@ export type Chats = Array<Chat>
 
 /** 用户提交的单次问题 */
 export type Ask = {
-  /** 去空白后的问题 */
+  /** 去除首尾空白后非空的问题 */
   question: string
-  /** 已确认问题允许外发 */
-  confirmed: true
+}
+
+/** 当前问答执行中可安全展示的一次检索或交付事件 */
+export type RetrievalEvent = {
+  /** 中文事件标题 */
+  title: string
+  /** 经脱敏的查读内容、范围、回执或失败详情，仅按纯文本显示 */
+  detail: string
+  /** 可安全显示的上游调用编号，无适用编号时省略 */
+  call_id?: string
+}
+
+/** 同一轮原文对照重试前的单次执行，仅随临时会话留存 */
+export type PreviousRetrieval = {
+  /** 原执行流编号 */
+  stream_id: string
+  /** 该次失败或停止 */
+  status: "failed" | "stopped"
+  /** 该次执行的后端耗时，毫秒。未采集时为空，旧记录可缺省 */
+  elapsed_ms?: number | null
+  /** 该次执行已取得的脱敏查读事件 */
+  retrieval_events: Array<RetrievalEvent>
 }
 
 /** 某一查询模式的执行快照 */
@@ -344,6 +416,10 @@ export type Answer = {
   error: Problem | null
   /** 本模式的脱敏检索步骤摘要 */
   trace: Array<string>
+  /** 本侧按实际执行顺序记录的临时查读详情，旧快照可缺省 */
+  retrieval_events?: Array<RetrievalEvent>
+  /** 仅原文对照重试时保留的过往执行，按发生顺序逐次独立显示 */
+  previous_retrievals?: Array<PreviousRetrieval>
   /** 本次执行的流编号，重试生成新编号 */
   stream_id: string
 }
@@ -439,10 +515,52 @@ export type AnswerEvent = {
   stream_id: string
   /** 流内连续序号，从一开始 */
   seq: number
-  /** 临时正文、已核验正文增量、成功、失败或已停止 */
-  kind: "preview" | "delta" | "done" | "failed" | "stopped"
+  /** 查读记录、检索结束、临时正文、已核验正文增量、成功、失败或已停止 */
+  kind: "retrieval" | "retrieval_done" | "preview" | "delta" | "done" | "failed" | "stopped"
+  /** 仅查读记录事件携带一条已脱敏的查读动作或回执 */
+  retrieval?: RetrievalEvent
   /** 正文片段保留换行与空格。临时正文的空值用于撤回本轮预览 */
   delta: string | null
   /** 仅终态返回本侧完整结果 */
   result: Answer | null
+}
+
+/** 追溯资料 */
+export type TraceDocument = {
+  /** 构建内文档编号 */
+  id: string
+  /** 资料显示编号 */
+  code: string
+  /** 资料名称 */
+  name: string
+  /** 本次所在批次 */
+  batch: number
+  /** 提取时引用页数 */
+  extracted?: number
+  /** 发布时引用页数 */
+  published?: number
+}
+
+/** 页面定位 */
+export type TracePageRef = {
+  /** 档案内已登记的页面路径 */
+  path: string
+  /** 标题 */
+  title: string
+  /** 分类 */
+  kind: string
+}
+
+/** 文档证据，提取按档案序号，发布按正文行号 */
+export type TraceEvidence = {
+  /** 行号，从一开始 */
+  line: number
+  /** 可展示的文本 */
+  text: string
+  /** 本次构建内的证据编号 */
+  codes: Array<string>
+  /** 档案序号或发布正文行号 */
+  origin: "archive" | "published"
+  /** 证据编号对应的原文起止行，含两端 */
+  ranges: Record<string, [number, number]>
 }

@@ -7,14 +7,14 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
-from backend.tests.test_knowledge import KnowledgeFixtureModel
+from backend.tests.test_knowledge import KnowledgeFixtureModel, LegacyKnowledgeWorker
 from backend.wiki.application.build_ports import Progress
 from backend.wiki.domain.materials import BilingualMap, LineMapping, SourceInput, digest
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
 from backend.wiki.runtime.files import FileTools, PageInfo, PageSnapshot, ResolutionFailure, RuntimeContext, StaleRevision
-from backend.wiki.runtime.knowledge import KnowledgeWorker, _SharedAttempt
+from backend.wiki.runtime.knowledge import _SharedAttempt
 from backend.wiki.runtime.knowledge_editor import KnowledgeEditor, header, links_for, references
-from backend.wiki.runtime.knowledge_pages import initial_pages, issue_summaries, render_pages, snapshot_bytes, split_long_pages
+from backend.wiki.runtime.knowledge_pages import initial_pages, issue_summaries, legacy_render_pages, snapshot_bytes, split_long_pages
 from backend.wiki.runtime.loop import ToolLoop, _tool_reason
 from backend.wiki.runtime.protocol import Role, RuntimeFailure, Scope
 from backend.wiki.runtime.schema import (
@@ -50,7 +50,7 @@ class SharedKnowledgeTest(TestCase):
             pass
 
         model = KnowledgeFixtureModel()
-        self.worker = KnowledgeWorker(ToolLoop(model), self.prepared, self.raw, root / "wiki", emit)
+        self.worker = LegacyKnowledgeWorker(ToolLoop(model), self.prepared, self.raw, root / "wiki", emit)
         self.worker._files.initialize()
         self.worker._commit(initial_pages(), {}, "隔离夹具初始化")
         self.addCleanup(lambda: self.assertEqual(model.requests, []))
@@ -137,7 +137,7 @@ class SharedKnowledgeTest(TestCase):
         for target in ("_index", "skill"):
             self.read(tools, target, 1, 1)
             with self.assertRaises(RuntimeFailure):
-                self.tool(tools, EditText(page_id=target, content="海底观测 [[unknown]]"))
+                self.tool(tools, EditText(page_id=target, content="海底观测 [[../unknown]]"))
             written = self.tool(tools, EditText(page_id=target, content=f"海底观测 [[{page}]]"))
             checked = self.read(tools, target, written["start"], written["end"])
             self.assertIn("海底观测", str(checked["lines"]))
@@ -371,7 +371,7 @@ class SharedKnowledgeTest(TestCase):
         target = self.edit(extractor, None, "合同:d1", {"section": "第一条",
                            "quotation": "第一条甲可出售资产。 但须获得书面同意。", "language": "中文原件",
                            "status": "原条款", "text": "资产处置约定"}, proof)
-        finalized = render_pages(self.worker._pages, {}, frozenset(), self.worker._source_names, organized=True)
+        finalized = legacy_render_pages(self.worker._pages, {}, frozenset(), self.worker._source_names, organized=True)
         report = finalized[announcement["page_id"]]
         self.assertNotIn(target["page_id"], links_for(report.lines))
         self.assertIn("未导入附件", "\n".join(report.lines))
@@ -465,7 +465,7 @@ class SharedKnowledgeTest(TestCase):
         self.assertEqual((current.reason, current.resolution_trace, current.resolution_citations),
                          (prior.reason, prior.resolution_trace, prior.resolution_citations))
         self.assertEqual(current.linked_citations, ("d4-c0002",))
-        rendered = render_pages(self.worker._pages, self.worker._issues, frozenset((issue,)),
+        rendered = legacy_render_pages(self.worker._pages, self.worker._issues, frozenset((issue,)),
                                 self.worker._source_names, organized=True)["questions-d4"]
         self.assertIn("- 处置依据定位：[[contract-d4]] [d4-c0002]", rendered.lines)
         self.assertIn("- 原处置证据（历史）：[d4-c0001]", rendered.lines)
@@ -611,7 +611,7 @@ class SharedKnowledgeTest(TestCase):
         self.assertIn("原结论已被质疑", summaries[0])
         self.assertNotIn("直接控制", "\n".join(self.worker._pages[page_id].lines))
         self.assertIn("直接持有管理公司", "\n".join(self.worker._pages[page_id].lines))
-        organized = render_pages(self.worker._pages, self.worker._issues, frozenset((registered["issue_id"],)),
+        organized = legacy_render_pages(self.worker._pages, self.worker._issues, frozenset((registered["issue_id"],)),
                                  self.worker._source_names, organized=True)
         self.assertIn(page_id, links_for(organized[left].lines))
         self.assertIn(page_id, links_for(organized[common].lines))
@@ -647,11 +647,11 @@ class SharedKnowledgeTest(TestCase):
         self.assertIn(changed[1].info.id, links_for(changed[0].lines))
         self.assertIn(info.id, links_for(changed[1].lines))
         self.assertEqual(sum(len(page.evidence) for page in changed), 60)
-        final = render_pages({**pages, **{page.info.id: page for page in changed}}, {}, frozenset(), {}, organized=True)
+        final = legacy_render_pages({**pages, **{page.info.id: page for page in changed}}, {}, frozenset(), {}, organized=True)
         self.assertTrue({page.info.id for page in changed}.issubset(links_for(final["_index"].lines)))
         self.assertTrue(all(len(snapshot_bytes(final[page.info.id])) < 100 * 1024 for page in changed))
 
-    def test_resolver_reads_full_frozen_queue_and_selects_at_most_ten(self) -> None:
+    def test_resolver_reads_full_frozen_queue_and_processes_beyond_ten(self) -> None:
         _, extractor = self.open("extractor", "b0003")
         evidence = self.read(extractor, "d3", 1, 1, scope="raw")["citations"]
         records = [self.tool(extractor, RegisterIssue(fragment_id="f0003", question=f"记录 {i} 何在？",
@@ -669,19 +669,17 @@ class SharedKnowledgeTest(TestCase):
         second = self.tool(resolver, ListIssues(cursor=first["cursor"]))
         self.assertEqual(len(second["issues"]), 2)
         self.tool(resolver, direction)
-        for issue_id in records[:9]:
+        for issue_id in records:
             self.tool(resolver, direction.model_copy(update={"issue_id": issue_id}))
-        with self.assertRaises(RuntimeFailure):
-            self.tool(resolver, direction.model_copy(update={"issue_id": records[9]}))
-        self.assertEqual(resolver.selected_issues(), frozenset((major, *records[:9])))
+        self.assertEqual(resolver.selected_issues(), frozenset((major, *records)))
 
     def test_split_source_receipts_follow_the_authorized_part_not_the_file_name(self) -> None:
-        from backend.wiki.runtime.knowledge_pages import render_pages
+        from backend.wiki.runtime.knowledge_pages import legacy_render_pages
 
         doc = self.prepared.documents[3]
         prepared = prepare_batches("fixture", (doc,), batch_chars=4)
         self.assertEqual(len(prepared.batches), 2)
-        self.worker = KnowledgeWorker(self.worker._loop, prepared, self.raw, self.raw.parent / "split", self.worker._emit)
+        self.worker = LegacyKnowledgeWorker(self.worker._loop, prepared, self.raw, self.raw.parent / "split", self.worker._emit)
         self.worker._files.initialize()
         self.worker._commit(initial_pages(), {}, "独立分段资料")
         for ordinal, batch in enumerate(prepared.batches, 1):
@@ -705,7 +703,7 @@ class SharedKnowledgeTest(TestCase):
                     self.assertIn("同资料跨段", self.read(tools, earlier, added["end"], added["end"])["lines"][0])
                 page = self.tool(tools, WritePage(page_id=f"{prefix}-{key}", title="采样结果", content=body))
                 self.read(tools, page["page_id"], page["start"], page["end"])
-        views = render_pages(self.worker._pages, {}, frozenset(), self.worker._source_names, organized=True)
+        views = legacy_render_pages(self.worker._pages, {}, frozenset(), self.worker._source_names, organized=True)
         for prefix in ("contract", "metrics", "relations"):
             first, second = f"{prefix}-d4-part-1", f"{prefix}-d4-part-2"
             self.assertIn(second, links_for(views[first].lines))

@@ -1,102 +1,109 @@
 import './style.css'
+import './motion.css'
+import './pager.css'
+import './evaluation.css'
+import './libraries.css'
+import { readEvaluationSummary, renderEvaluation } from './evaluation'
 import { api, ApiError } from './api/client'
-import type { Chat, Chats, Run, Turns, UncheckedRange } from './api/contracts'
-import { activeRun, Builds, runName } from './builds'
+import type { Chat, Chats, Library, Run, Turns, UncheckedRange } from './api/contracts'
+import { activeRun, Builds } from './builds'
 import { Conversation } from './chat'
 import { button, dateTime, Dialog, icon, loading, node, problem } from './dom'
-import { renderArchives, renderDocuments, renderKnowledge } from './reading'
+import { action, Libraries, libraryIcon, libraryMark, libraryVersions, versionNumber, versionTitle } from './libraries'
+import { documentReader, documentRow, renderArchives, renderDocuments, renderKnowledge } from './reading'
 import { uncheckedLabel, uncheckedNotice, uncheckedRanges } from './unchecked'
 
 const navigation = {
-  overview: '概览', documents: '原始资料', runs: '构建记录', knowledge: '知识页面',
-  chat: '智能问答', archives: '历史演示材料',
+  overview: '知识概览', documents: '原始资料', knowledge: '知识页面', chat: '智能问答',
+  versions: '版本管理', runs: '构建记录', evaluation: '评测中心', archives: '历史演示材料',
 } as const
 type View = keyof typeof navigation
-type WorkspaceState = {
-  /** 上次访问的工作区页面。 */
-  view: View
-  /** 选中的版本编号。 */
-  version: string | null
-  /** 可恢复的会话编号，未打开会话时为空。 */
-  chat: string | null
-  /** 选中的构建记录，列表页时为空。 */
-  run: string | null
-}
+type LibraryView = { view: View; chat: string | null; run: string | null }
+type Saved = { active: string | null; workspaces: Record<string, LibraryView>; recent: Record<string, number> }
+const storageKey = 'knowledge-wiki.libraries'
+const emptyView: LibraryView = { view: 'overview', chat: null, run: null }
 
-const storageKey = 'knowledge-wiki.workspace'
-const blank: WorkspaceState = { view: 'overview', version: null, chat: null, run: null }
-
-function savedWorkspace(): WorkspaceState {
+function savedWorkspace(): Saved {
   try {
-    const value: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null')
-    if (!value || typeof value !== 'object' || !('view' in value)
-      || typeof value.view !== 'string' || !Object.hasOwn(navigation, value.view)) return { ...blank }
-    return {
-      view: value.view as View,
-      version: 'version' in value && typeof value.version === 'string' ? value.version : null,
-      chat: 'chat' in value && typeof value.chat === 'string' ? value.chat : null,
-      run: 'run' in value && typeof value.run === 'string' ? value.run : null,
+    const raw = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null')
+    if (raw && typeof raw === 'object') {
+      return {
+        active: typeof raw.active === 'string' ? raw.active : null,
+        workspaces: Object.fromEntries(Object.entries(raw.workspaces ?? {}).filter(([, item]) =>
+          item && typeof item === 'object' && 'view' in item
+          && typeof item.view === 'string' && Object.hasOwn(navigation, item.view))) as Record<string, LibraryView>,
+        recent: Object.fromEntries(Object.entries(raw.recent ?? {}).filter(([, stamp]) =>
+          typeof stamp === 'number' && Number.isFinite(stamp))) as Record<string, number>,
+      }
     }
   } catch {
-    return { ...blank }
+    // 禁用浏览器存储时仍可在当前页面使用工作空间。
   }
+  return { active: null, workspaces: {}, recent: {} }
 }
 
 class Workspace {
-  /** 按创建时间显示的全部构建历史。 */
+  /** 全部库和构建摘要，显示前按所属库筛选。 */
+  private libraries: Library[] = []
   private runs: Run[] = []
-  /** 左栏只显示当前版本的会话。 */
   private chats: Chats = []
-  /** 左栏最近一次会话列表请求。 */
   private chatRevision = 0
-  /** 当前导航和可恢复资源。 */
-  private readonly state = savedWorkspace()
-  /** 打开的会话摘要，始终绑定其原版本。 */
+  private readonly saved = savedWorkspace()
+  private active: string | null = null
+  private state = { ...emptyView }
   private selectedChat: Chat | null = null
-  /** 当前工作区共享弹窗。 */
   private readonly dialog = new Dialog()
-  /** 工作区导航栏。 */
   private readonly sidebar = node('aside', 'sidebar')
-  /** 正文区域外的顶部栏。 */
   private readonly header = node('header', 'topbar')
-  /** 正文挂载点。 */
   private readonly content = node('div', 'content')
-  /** 当前工作区状态说明。 */
   private readonly alert = node('div', 'workspace-alert')
-  /** 在版本页面保留构建核查提示，独立于临时状态说明。 */
   private readonly versionAlert = node('div', 'workspace-alert')
   private shownUnchecked: UncheckedRange[] | undefined
-  /** 窄屏侧栏蒙层。 */
   private readonly shade = button('', () => this.toggleNav(false), 'nav-shade')
-  /** 构建与问答模块。 */
   private readonly builds: Builds
   private readonly conversation: Conversation
-  /** 尚未加载过任务列表时用于保留初始状态。 */
+  private readonly manager: Libraries
+  private readonly statistics = new Map<string, { documents?: number, pages?: number }>()
   private initialized = false
-  /** 正在恢复指定会话时递增，忽略旧恢复请求。 */
   private openRevision = 0
-  /** 临时状态提醒，如会话失效和发布完成。 */
   private notice: HTMLElement | null = null
-  /** 后端读取失败，保留之前有效的列表。 */
   private error: unknown = null
-  /** 后端会话列表读取失败，原版本资料仍可独立阅读。 */
-  private chatsError: unknown = null
-  /** 是否正在读取当前工作区。 */
-  private refreshing = false
-  /** 已经挂载过内容的页面，用于保留独立的历史材料读取。 */
-  private mountedView: View | null = null
+  private chatsError = false
+  private refreshing: Promise<void> | null = null
+  private refreshAgain = false
+  private collapsed = false
+  private readonly changingCurrent = new Set<string>()
 
   constructor(private readonly root: HTMLElement) {
     this.builds = new Builds({
-      runs: () => this.runs, refresh: () => this.refresh(),
-      update: run => this.updateRun(run),
-      showRun: id => this.navigate('runs', id || null),
-      showVersion: id => this.selectVersion(id, 'overview'),
+      runs: () => this.libraryRuns(),
+      allRuns: () => this.runs,
+      library: () => this.library,
+      refresh: () => this.refresh(),
+      update: (run, libraryId) => this.updateRun(run, libraryId),
+      showRun: id => this.showRun(id),
+      showVersion: id => { void this.setCurrent(id, true) },
+      showVersions: () => this.navigate('versions'),
     }, this.dialog)
     this.conversation = new Conversation({
       open: (chat, turn) => this.openChat(chat, turn),
       invalid: (chat, reason) => this.invalidateChat(chat, reason),
       refresh: () => this.refreshChats(),
+      scope: chat => {
+        const library = this.owner(chat.run_id)
+        return library ? { name: library.name, version: versionNumber(this.versions(library), chat.run_id) } : null
+      },
+      create: () => this.newChat(),
+    }, this.dialog)
+    this.manager = new Libraries({
+      libraries: () => this.libraries,
+      runs: id => this.libraryRuns(id),
+      recent: id => Object.hasOwn(this.saved.recent, id) ? this.saved.recent[id] ?? 0 : 0,
+      select: (id, view, run) => this.enter(id, view, run),
+      save: library => this.saveLibrary(library),
+      upload: id => { if (this.active === id) this.builds.upload() },
+      chat: version => this.conversation.create(version),
+      counts: version => this.statistics.get(version),
     }, this.dialog)
     this.sidebar.setAttribute('aria-label', '工作空间')
     this.shade.setAttribute('aria-label', '收起工作空间导航')
@@ -106,106 +113,126 @@ class Workspace {
     this.root.append(this.sidebar, this.shade,
       node('main', 'workspace', this.header, this.alert, this.versionAlert, this.content))
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && !this.dialog.element.open) {
-        this.toggleNav(false)
-        if (this.state.view === 'chat') this.conversation.closeDrawer()
-      }
+      if (event.key !== 'Escape' || this.dialog.element.open) return
+      this.toggleNav(false)
+      if (this.state.view === 'chat') this.conversation.closeDrawer()
     })
     this.drawShell()
     this.content.replaceChildren(node('div', 'wrap', loading('正在读取工作空间…')))
     void this.refresh()
   }
 
-  private versions() {
-    return this.runs.filter(run => run.status === 'ready').sort((a, b) => {
-      const order = Date.parse(b.finished_at ?? b.created_at) - Date.parse(a.finished_at ?? a.created_at)
-      return order || (b.run_id > a.run_id ? 1 : b.run_id === a.run_id ? 0 : -1)
-    })
+  private get library() {
+    return this.libraries.find(item => item.library_id === this.active && !item.archived) ?? null
+  }
+
+  private owner(runId: string) {
+    return this.libraries.find(library => library.run_ids.includes(runId))
+  }
+
+  private libraryRuns(id = this.active) {
+    const membership = new Set(this.libraries.find(library => library.library_id === id)?.run_ids)
+    return this.runs.filter(run => membership.has(run.run_id))
+  }
+
+  private versions(library = this.library) {
+    return library ? libraryVersions(this.libraryRuns(library.library_id)) : []
+  }
+
+  private current(library = this.library) {
+    return this.versions(library).find(run => run.run_id === library?.current_run_id)
   }
 
   private persist() {
     if (!this.initialized) return
-    try {
-      sessionStorage.setItem(storageKey, JSON.stringify(this.state))
-    } catch {
-      // 浏览器限制会话存储时，当前工作区仍可使用。
-    }
+    this.saved.active = this.active
+    if (this.active) this.saved.workspaces = { ...this.saved.workspaces, [this.active]: { ...this.state } }
+    try { sessionStorage.setItem(storageKey, JSON.stringify(this.saved)) } catch { /* 会话存储不可用。 */ }
   }
 
-  private async refresh() {
-    if (this.refreshing) return
-    this.refreshing = true
-    const first = !this.initialized
-    const saved = first && this.state.view === 'chat' ? this.state.chat : null
-    const scope = this.openRevision
+  private refresh(): Promise<void> {
+    if (this.refreshing) {
+      this.refreshAgain = true
+      return this.refreshing
+    }
+    this.refreshing = this.load(!this.initialized).finally(() => {
+      this.refreshing = null
+      if (this.refreshAgain) {
+        this.refreshAgain = false
+        return this.refresh()
+      }
+    })
+    return this.refreshing
+  }
+
+  private async load(first: boolean) {
+    const previousCurrent = this.current()?.run_id
     try {
-      const [runs, chat] = await Promise.all([
-        api.runs(), saved ? api.chat(saved).catch(error => error as unknown) : Promise.resolve(null),
-      ])
+      const [runs, libraries] = await Promise.all([api.runs(), api.libraries()])
       this.error = null
-      this.runs = runs
+      this.runs = runs.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+      this.libraries = libraries
       this.initialized = true
-      if (saved && scope === this.openRevision && chat && typeof chat === 'object' && 'chat_id' in chat) {
-        const recovered = chat as Chat
-        if (recovered.chat_id === saved && this.versions().some(run => run.run_id === recovered.run_id)) {
-          this.openChat(recovered)
-          return
+      if (first) {
+        if (location.hash === '#evaluation') {
+          history.replaceState(null, '', location.pathname + location.search)
+          const evaluation = libraries.find(item => item.evaluation && !item.archived)
+          if (evaluation) { this.enter(evaluation.library_id, 'evaluation'); return }
+        } else if (this.saved.active) {
+          const restore = libraries.find(item => item.library_id === this.saved.active && !item.archived)
+          if (restore) { this.enter(restore.library_id); return }
         }
       }
-      if (saved && scope === this.openRevision) {
-        if (chat instanceof ApiError && chat.problem?.code === 'CHAT_NOT_FOUND') {
-          this.state.chat = null
-          this.notice = node('p', 'notice', '旧会话已失效，请新建对话。仍可查看已发布版本。')
-        } else {
-          this.notice = problem(chat ?? new Error('暂时无法恢复原会话。'), () => void this.recoverChat(saved))
-        }
-      }
-      if (!this.versions().some(run => run.run_id === this.state.version)) this.state.version = this.versions()[0]?.run_id ?? null
+      if (this.active && !this.library) { this.goHome(); return }
       this.drawShell()
-      if (this.state.view === 'overview' || (first && this.mountedView !== this.state.view)) this.drawView()
-      else this.builds.refreshList()
+      if (first || !this.library || ['versions', 'overview'].includes(this.state.view)
+        || (previousCurrent !== this.current()?.run_id && ['documents', 'knowledge'].includes(this.state.view))) {
+        this.drawView()
+      } else this.builds.refreshList()
       void this.refreshChats()
     } catch (error) {
       this.error = error
-      if (!this.initialized && this.mountedView === null) this.content.replaceChildren(node('div', 'wrap', node('h1', '', '概览'),
+      if (!this.initialized) this.content.replaceChildren(node('div', 'wrap', node('h1', '', '我的知识库'),
         node('p', 'muted', '暂时无法读取工作空间。')))
       this.drawShell()
-      this.drawAlerts()
-    } finally {
-      this.refreshing = false
     }
   }
 
   private async refreshChats() {
-    const version = this.state.version
     const request = ++this.chatRevision
-    if (!version) return false
-    let loaded = false
-    try {
-      const chats = await api.chats(version)
-      if (this.chatRevision !== request) return false
-      this.chats = chats.filter(chat => chat.run_id === version)
-      this.chatsError = null
-      loaded = true
-    } catch (error) {
-      if (this.chatRevision !== request) return false
-      this.chatsError = error
-    }
+    const versions = this.versions()
+    const replies = await Promise.allSettled(versions.map(run => api.chats(run.run_id)))
+    if (this.chatRevision !== request) return false
+    this.chatsError = replies.some(reply => reply.status === 'rejected')
+    this.chats = replies.flatMap((reply, index) => {
+      const id = versions[index]?.run_id
+      return (reply.status === 'fulfilled' ? reply.value : this.chats).filter(chat => chat.run_id === id)
+    })
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
     this.drawShell()
-    return loaded
+    return !this.chatsError && versions.length > 0
   }
 
-  private updateRun(run: Run) {
+  private saveLibrary(library: Library, redraw = true) {
+    const exists = this.libraries.some(item => item.library_id === library.library_id)
+    this.libraries = exists ? this.libraries.map(item => item.library_id === library.library_id ? library : item)
+      : [library, ...this.libraries]
+    if (!redraw) return
+    if (library.archived && this.active === library.library_id) { this.goHome(); return }
+    this.drawShell()
+    if (!this.library || ['versions', 'overview'].includes(this.state.view)) this.drawView()
+  }
+
+  private updateRun(run: Run, libraryId?: string) {
     const previous = this.runs.find(item => item.run_id === run.run_id)
     this.runs = [run, ...this.runs.filter(item => item.run_id !== run.run_id)]
       .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-    if (run.status === 'ready' && previous && previous.status !== 'ready') {
-      if (this.state.version === null) this.state.version = run.run_id
-      this.notice = node('div', 'row notice', node('span', '', `构建 #${run.run_id} 已发布。`),
-        button('查看新版本', () => this.selectVersion(run.run_id, 'overview'), 'chip'))
+    const library = libraryId ? this.libraries.find(item => item.library_id === libraryId) : this.owner(run.run_id)
+    if (library && !library.run_ids.includes(run.run_id)) {
+      this.saveLibrary({ ...library, run_ids: [...library.run_ids, run.run_id] }, false)
     }
+    if (run.status === 'ready' && previous?.status !== 'ready') void this.refresh()
     this.drawShell()
-    this.drawAlerts()
     this.builds.refreshList()
   }
 
@@ -213,42 +240,98 @@ class Workspace {
     this.root.classList.toggle('nav-open', open)
   }
 
-  private navigate(view: View, run: string | null = null) {
+  private goHome() {
+    this.persist()
     this.openRevision += 1
+    this.chatRevision += 1
+    this.active = null
+    this.state = { ...emptyView }
+    this.selectedChat = null
+    this.notice = null
     this.toggleNav(false)
-    if (this.notice?.matches('[role="status"]')) {
-      this.notice = null
-      this.drawAlerts()
-    }
-    if (this.mountedView === view && this.state.view === view && this.state.run === run
-      && (view === 'archives' || view === 'runs')) return
-    this.state.view = view
-    this.state.run = run
+    this.dialog.close()
     this.drawShell()
     this.drawView()
   }
 
-  private selectVersion(version: string, view = this.state.view) {
-    this.state.version = version
-    this.state.chat = null
-    this.selectedChat = null
+  private enter(id: string, view?: View, run?: string) {
+    const library = this.libraries.find(item => item.library_id === id && !item.archived)
+    if (!library) return
+    this.persist()
+    this.active = id
+    this.saved.recent = { ...this.saved.recent, [id]: Date.now() }
+    const saved = Object.hasOwn(this.saved.workspaces, id) ? this.saved.workspaces[id] : undefined
+    this.state = saved ? { ...saved }
+      : { ...emptyView, view: this.current(library) ? 'overview' : this.libraryRuns(id).length ? 'runs' : 'versions' }
     this.chats = []
-    this.chatsError = null
-    this.notice = null
-    this.navigate(view === 'runs' ? 'overview' : view)
+    this.chatsError = false
+    this.chatRevision += 1
+    this.selectedChat = null
+    this.dialog.close()
+    const requested = view ?? this.state.view
+    const chosen = requested === 'archives' && library.library_id !== 'default' ? 'overview' : requested
+    this.navigate(chosen, chosen === 'runs' ? run ?? this.state.run : null)
+    if (chosen === 'chat' && !view && this.state.chat) void this.recoverChat(this.state.chat)
     void this.refreshChats()
   }
 
-  private openChat(chat: Chat, turn?: number, snapshot?: Turns) {
+  private showRun(id: string) {
+    if (!id) { this.navigate('runs'); return }
+    const library = this.owner(id)
+    if (!library || library.archived) return
+    if (library.library_id !== this.active) this.enter(library.library_id, 'runs', id)
+    else this.navigate('runs', id)
+  }
+
+  private navigate(view: View, run: string | null = null, evaluationSets = false) {
     this.openRevision += 1
-    if (this.state.version !== chat.run_id) {
+    this.toggleNav(false)
+    this.notice = null
+    this.state.view = view
+    this.state.run = run && this.libraryRuns().some(item => item.run_id === run) ? run : null
+    this.drawShell()
+    this.drawView(undefined, undefined, evaluationSets)
+  }
+
+  private async setCurrent(id: string, overview = false, onError?: (error: unknown) => void) {
+    const library = this.library
+    if (!library || !this.versions(library).some(run => run.run_id === id)) return
+    if (this.changingCurrent.has(library.library_id)) return
+    this.changingCurrent.add(library.library_id)
+    const scope = this.openRevision
+    try {
+      const saved = library.current_run_id === id ? library : await api.updateLibrary(library.library_id, { current_run_id: id })
+      this.saveLibrary(saved)
+      if (overview && this.active === saved.library_id && scope === this.openRevision) {
+        this.dialog.close()
+        this.navigate('overview')
+      }
+    } catch (error) {
+      if (onError) onError(error)
+      else if (this.active === library.library_id) {
+        this.notice = problem(error, () => void this.setCurrent(id, overview))
+        this.drawAlerts()
+      }
+    } finally { this.changingCurrent.delete(library.library_id) }
+  }
+
+  private openChat(chat: Chat, turn?: number, snapshot?: Turns) {
+    const library = this.owner(chat.run_id)
+    if (!library || library.archived || !this.versions(library).some(run => run.run_id === chat.run_id)) return
+    if (library.library_id !== this.active) {
+      this.persist()
+      this.active = library.library_id
+      this.state = { ...emptyView }
       this.chats = []
-      this.chatsError = null
-      this.state.version = chat.run_id
+      this.chatsError = false
+      this.chatRevision += 1
     }
+    this.saved.recent = { ...this.saved.recent, [library.library_id]: Date.now() }
+    this.openRevision += 1
     this.selectedChat = chat
     this.state.chat = chat.chat_id
     this.state.view = 'chat'
+    this.state.run = null
     this.notice = null
     this.toggleNav(false)
     this.drawShell()
@@ -257,8 +340,8 @@ class Workspace {
   }
 
   private invalidateChat(chat: Chat | null, reason: 'deleted' | 'lost') {
-    if (chat && (chat.run_id !== this.state.version || chat.chat_id !== this.state.chat)) {
-      if (chat.run_id === this.state.version) void this.refreshChats()
+    if (chat && (this.owner(chat.run_id)?.library_id !== this.active || chat.chat_id !== this.state.chat)) {
+      void this.refreshChats()
       return
     }
     if (reason === 'lost') this.notice = node('p', 'notice', '该会话已失效，请新建对话。仍可查看已发布版本。')
@@ -278,8 +361,10 @@ class Workspace {
     try {
       const [chat, snapshot] = await Promise.all([api.chat(id), turn === undefined ? undefined : api.turns(id)])
       if (!current()) return
-      if (chat.chat_id !== id || (turn !== undefined && chat.run_id !== this.state.version)) {
-        throw new Error('该问题与选中的版本或会话不一致。')
+      if (chat.chat_id !== id || this.owner(chat.run_id)?.library_id !== this.active
+        || !this.versions().some(run => run.run_id === chat.run_id)
+        || (turn !== undefined && chat.run_id !== this.current()?.run_id)) {
+        throw new Error('该问题与选中的知识库、版本或会话不一致。')
       }
       if (turn !== undefined && (!snapshot || !snapshot.some(item => item.chat_id === id && item.turn_no === turn))) {
         this.notice = node('p', 'notice', '原始问题已失效。')
@@ -308,6 +393,12 @@ class Workspace {
     }
   }
 
+  private newChat() {
+    if (!this.library) { this.manager.pickChat(); return }
+    const current = this.current()
+    if (current) void this.conversation.create(current.run_id)
+  }
+
   private renameVersion(run: Run) {
     const input = node('input')
     input.required = true
@@ -315,23 +406,42 @@ class Workspace {
     const save = node('button', 'primary', '保存名称')
     save.type = 'submit'
     const error = node('div')
-    const form = node('form', '', node('label', 'field', '版本名称', input), error, node('div', 'row end', save))
+    const form = node('form', 'libDialog', node('label', 'field', '版本名称', input), error, node('div', 'row end', save))
     form.addEventListener('submit', async event => {
       event.preventDefault()
       if (!input.value.trim() || save.disabled) return
       save.disabled = true
       try {
-        const updated = await api.renameVersion(run.run_id, input.value.trim())
-        this.updateRun(updated)
+        this.updateRun(await api.renameVersion(run.run_id, input.value.trim()))
         if (form.isConnected) this.dialog.close()
-        if (this.state.view === 'overview') this.drawView()
-      } catch (failure) {
-        error.replaceChildren(problem(failure))
-      } finally {
-        save.disabled = false
-      }
+        if (['versions', 'overview'].includes(this.state.view)) this.drawView()
+      } catch (failure) { error.replaceChildren(problem(failure)) }
+      finally { save.disabled = false }
     })
     this.dialog.show('修改版本名', form)
+    input.focus()
+  }
+
+  private chooseVersion(library: Library) {
+    const versions = this.versions(library)
+    const panel = node('div', 'libDialog')
+    const error = node('div')
+    for (const run of [...versions].reverse().slice(0, 5)) {
+      const line = button('', () => {
+        if (panel.getAttribute('aria-busy') === 'true') return
+        panel.setAttribute('aria-busy', 'true')
+        void this.setCurrent(run.run_id, true, failure => error.replaceChildren(problem(failure)))
+          .finally(() => panel.removeAttribute('aria-busy'))
+      }, 'line')
+      line.append((library.current_run_id === run.run_id ? '✓　' : '') + versionTitle(versions, run))
+      if (uncheckedRanges(run)) line.append(node('small', '', uncheckedLabel))
+      panel.append(line)
+    }
+    panel.append(error, button('查看全部版本 →', () => {
+      this.dialog.close()
+      this.navigate('versions')
+    }, 'plain'))
+    this.dialog.show(`${library.name} · 选择版本`, panel)
   }
 
   private drawAlerts() {
@@ -351,119 +461,282 @@ class Workspace {
     this.versionAlert.replaceChildren(...(ranges ? [uncheckedNotice(ranges, this.dialog)] : []))
   }
 
-  private drawShell() {
-    const position = this.sidebar.scrollTop
-    const version = this.state.version
-    const versions = this.versions()
-    const brandImage = node('img')
-    brandImage.src = '/assets/wiki.png'
-    brandImage.alt = ''
-    const brand = node('div', 'brand row',
-      node('span', 'brand-title', node('span', 'brand-mark', brandImage), '知识库'))
-    const close = button('', () => this.toggleNav(false), 'mobile icon')
-    close.append(icon('close'))
-    close.setAttribute('aria-label', '收起导航')
-    brand.append(close)
-    const build = button('', () => this.builds.choose(), 'primary')
-    build.append(icon('plus'), this.runs.some(activeRun) ? '查看运行中的构建' : '新建构建任务')
-    build.disabled = !this.initialized
-    const select = node('select')
-    select.id = 'knowledge-version'
-    const label = node('label', 'sidebar-title', '知识库版本')
-    label.htmlFor = select.id
-    select.disabled = !versions.length
-    if (!versions.length) select.append(node('option', '', this.initialized ? '暂无已发布版本' : '正在读取…'))
-    for (const [index, run] of versions.entries()) {
-      const option = node('option', '', (uncheckedRanges(run) ? `${uncheckedLabel} · ` : '')
-        + runName(run) + (index === 0 ? '（最新）' : ''))
-      if (run.run_id === version) select.title = option.textContent ?? ''
-      option.value = run.run_id
-      select.append(option)
-    }
-    if (version) select.value = version
-    select.addEventListener('change', () => this.selectVersion(select.value))
-    const nav = node('nav', 'sidebar-nav')
-    nav.setAttribute('aria-label', '工作空间页面')
-    for (const view of Object.keys(navigation) as View[]) {
-      const control = button('', () => this.navigate(view), view === this.state.view ? 'on' : '')
-      control.append(icon(view), navigation[view])
-      if (view === this.state.view) control.setAttribute('aria-current', 'page')
-      control.disabled = !version && (view === 'documents' || view === 'knowledge' || view === 'chat')
-      nav.append(control)
-    }
-    this.sidebar.replaceChildren(brand, build, label, select, node('div', 'sidebar-title', '工作空间'), nav)
-    if (version) {
-      const fresh = button('', () => void this.conversation.create(version), 'new-chat')
-      fresh.append(icon('plus'), '新建对话')
-      this.sidebar.append(fresh, node('div', 'sidebar-title', '最近对话'))
-      if (this.chatsError) this.sidebar.append(button('重试读取对话', () => void this.refreshChats(), 'link'))
-      for (const chat of this.chats) {
-        const item = button(chat.title, () => void this.recoverChat(chat.chat_id),
-          `recent ${this.state.view === 'chat' && chat.chat_id === this.state.chat ? 'on' : ''}`)
-        item.title = chat.title
-        this.sidebar.append(item)
-      }
-    }
-    this.sidebar.scrollTop = position
-    const menu = button('', () => this.toggleNav(true), 'mobile icon')
-    menu.setAttribute('aria-label', '打开工作空间导航')
-    menu.append(icon('menu'))
-    const selected = versions.find(run => run.run_id === version)
-    this.header.replaceChildren(node('div', 'row breadcrumb', menu,
-      node('span', 'breadcrumb-home', '知识库'), node('span', 'breadcrumb-divider', '/'), node('strong', '', navigation[this.state.view])))
-    if (this.state.view === 'runs') this.header.append(node('span', 'scope', '全部版本'))
-    else if (selected) this.header.append(node('span', 'scope', runName(selected)))
-    if (this.state.view === 'chat' && this.selectedChat) this.header.append(node('div', 'header-actions',
-      button('会话资料', () => this.conversation.showSources(), 'chip'), button('管理', () => this.conversation.manage())))
-    this.drawVersionAlert(selected)
-    this.drawAlerts()
-    this.persist()
+  private brand(canGoHome = false) {
+    const picture = node('img')
+    picture.src = '/assets/wiki.png'
+    picture.alt = ''
+    const identity = node('span', 'bankIdentity', node('span', 'brand-mark', picture),
+      node('strong', '', '宁波银行'), node('span', 'bankProduct', '知识库'))
+    if (!canGoHome) return identity
+    const home = button('', () => this.goHome(), 'wkBack')
+    home.setAttribute('aria-label', '宁波银行知识库，返回全部知识库')
+    home.append(identity)
+    return home
   }
 
-  private drawView(turn?: number, snapshot?: Turns) {
+  private drawShell() {
+    const library = this.library
+    this.root.classList.toggle('lobbyMode', !library)
+    this.root.classList.toggle('folded', Boolean(library && this.collapsed))
+    if (!library) {
+      this.sidebar.replaceChildren()
+      const fresh = action('新建对话', () => this.newChat())
+      fresh.disabled = !this.initialized
+      this.header.replaceChildren(this.brand(), fresh)
+      this.drawVersionAlert()
+      this.drawAlerts()
+      return
+    }
+    const position = this.sidebar.querySelector<HTMLElement>('.localHistory')?.scrollTop ?? 0
+    const versions = this.versions(library)
+    const selected = this.current(library)
+    const versionLabel = selected ? versionNumber(versions, selected.run_id) : '暂无已发布版本'
+    const managed = this.libraryRuns().find(activeRun)
+    const switcher = button('', () => this.manager.showSwitch(library), 'libswitch')
+    switcher.setAttribute('aria-label', `切换知识库，当前为${library.name}`)
+    switcher.append(node('span', '', library.name,
+      node('small', '', versionLabel + (selected ? selected === versions.at(-1) ? ' · 最新版本' : ' · 历史版本' : ''))), '⌄')
+    const upload = managed ? button('查看构建进度', () => this.showRun(managed.run_id), 'primary upload-action')
+      : action('上传文档', () => this.builds.upload(), 'primary upload-action')
+    const makeNav = (items: View[], label: string) => {
+      const nav = node('nav', 'sidebar-nav')
+      nav.setAttribute('aria-label', label)
+      for (const view of items) {
+        const control = button('', () => {
+          if (view === 'chat' && !this.selectedChat && this.state.chat) {
+            this.navigate(view)
+            void this.recoverChat(this.state.chat)
+          } else this.navigate(view)
+        })
+        control.append(icon(view === 'versions' ? 'overview' : view), navigation[view])
+        if (view === this.state.view) control.setAttribute('aria-current', 'page')
+        control.disabled = !selected && ['documents', 'knowledge', 'chat'].includes(view)
+        nav.append(control)
+      }
+      return nav
+    }
+    this.sidebar.replaceChildren(this.brand(true), switcher, upload, node('div', 'sidebar-title', '工作空间'),
+      makeNav(['overview', 'documents', 'knowledge', 'chat'], '工作空间页面'), node('div', 'sidebar-title', '本库管理'),
+      makeNav(['versions', 'runs', 'evaluation'], '本库管理'))
+    if (selected) {
+      this.sidebar.append(action('新建对话', () => this.newChat(), 'new-chat'), node('div', 'sidebar-title', '最近对话'))
+      if (this.chatsError) this.sidebar.append(button('重试读取对话', () => void this.refreshChats(), 'link'))
+      const history = node('div', 'localHistory')
+      for (const chat of this.chats) {
+        const active = this.state.view === 'chat' && chat.chat_id === this.state.chat
+        const item = button('', () => void this.recoverChat(chat.chat_id), `recent scopedChat${active ? ' on' : ''}`)
+        item.title = chat.title
+        item.append(node('span', '', chat.title),
+          node('small', '', `${library.name} · ${versionNumber(versions, chat.run_id)}`))
+        if (active) item.setAttribute('aria-current', 'page')
+        history.append(item)
+      }
+      this.sidebar.append(history)
+      history.scrollTop = position
+    }
+    const fold = button('', () => {
+      this.collapsed = !this.collapsed
+      this.drawShell()
+      this.header.querySelector<HTMLButtonElement>('.foldControl')?.focus()
+    }, 'foldControl')
+    fold.append(libraryIcon('fold'))
+    fold.title = this.collapsed ? '展开侧栏' : '收起侧栏'
+    fold.setAttribute('aria-label', fold.title)
+    const mobile = button('', () => this.toggleNav(true), 'mobile icon')
+    mobile.setAttribute('aria-label', '打开工作空间导航')
+    mobile.append(icon('menu'))
+    const crumbs = node('div', 'wkCrumb', this.collapsed && this.brand(true),
+      fold, mobile, button('全部知识库', () => this.goHome(), 'wkText'), '/',
+      node('b', '', library.name), '/', node('span', '', navigation[this.state.view]))
+    this.header.replaceChildren(crumbs)
+    const chat = this.state.view === 'chat' ? this.selectedChat : null
+    const chatVersion = chat && versions.find(run => run.run_id === chat.run_id)
+    if (chatVersion) {
+      this.header.append(node('span', 'scope', `会话 ${versionNumber(versions, chatVersion.run_id)}`
+        + (chatVersion.run_id === selected?.run_id ? '' : ` · 工作空间 ${versionLabel}`)))
+    } else if (['versions', 'runs', 'evaluation', 'archives'].includes(this.state.view)) {
+      this.header.append(node('span', 'scope', '本库全部版本'))
+    } else if (selected) {
+      this.header.append(button(`${versionLabel} · 切换版本`, () => this.chooseVersion(library), 'chip wkVersion'))
+    }
+    if (chat) this.header.append(node('div', 'header-actions',
+      button('会话资料', () => this.conversation.showSources(), 'chip'), button('管理', () => this.conversation.manage())))
+    this.drawVersionAlert(chatVersion || selected)
+    this.drawAlerts()
+  }
+
+  private drawView(turn?: number, snapshot?: Turns, evaluationSets = false) {
     this.builds.unmount()
     this.conversation.leave()
-    this.mountedView = this.state.view
-    this.content.classList.toggle('conversation', this.state.view === 'chat')
+    const library = this.library
+    const view = this.state.view
+    this.content.classList.toggle('conversation', Boolean(library && view === 'chat'))
     this.content.scrollTop = 0
-    if (this.state.view === 'runs') this.builds.mount(this.content, this.state.run)
-    if (this.state.view === 'archives') renderArchives(this.content, this.dialog)
-    const selected = this.versions().find(run => run.run_id === this.state.version)
-    if (this.state.view === 'overview') this.drawOverview(selected)
-    if ((!selected) && ['chat', 'documents', 'knowledge'].includes(this.state.view)) this.drawOverview()
-    else if (selected) {
-      if (this.state.view === 'documents') renderDocuments(this.content, selected.run_id, this.dialog)
-      if (this.state.view === 'knowledge') renderKnowledge(this.content, selected.run_id, this.dialog,
-        (id, number, gap) => void this.recoverChat(id, number, gap))
-      if (this.state.view === 'chat') this.conversation.mount(this.content, this.selectedChat, selected.run_id, turn, snapshot)
-    }
+    if (!library) { this.manager.mount(this.content); return }
+    const selected = this.current(library)
+    if (view === 'versions') this.drawVersions(library)
+    else if (view === 'runs') this.builds.mount(this.content, this.state.run)
+    else if (view === 'evaluation') renderEvaluation(this.content, this.dialog, library.evaluation,
+      library.evaluation_run_id, this.libraryRuns(), evaluationSets, () => this.navigate('overview'))
+    else if (view === 'archives' && library.library_id === 'default') renderArchives(this.content, this.dialog)
+    else if (view === 'overview' || !selected) this.drawOverview(library, selected)
+    else if (view === 'documents') renderDocuments(this.content, selected.run_id, this.dialog,
+      () => this.builds.upload(selected.run_id))
+    else if (view === 'knowledge') renderKnowledge(this.content, {
+      runId: selected.run_id, label: `${library.name} ${versionNumber(this.versions(library), selected.run_id)}`,
+    }, this.dialog,
+      (id, number, gap) => void this.recoverChat(id, number, gap))
+    else if (view === 'chat') this.conversation.mount(this.content, this.selectedChat,
+      this.selectedChat?.run_id ?? selected.run_id, turn, snapshot)
     this.persist()
   }
 
-  private drawOverview(selected?: Run) {
-    const wrap = node('div', 'wrap overview', node('h1', '', '概览'))
+  private drawVersions(library: Library) {
+    const versions = this.versions(library)
+    const more = button('···', () => this.manager.more(library), 'more')
+    more.setAttribute('aria-label', '知识库更多操作')
+    const panel = node('div', 'lib', node('div', 'row', node('h1', '', library.name),
+      node('div', 'libgroup', action('添加文档', () => this.builds.upload(), 'primary upload-action'), more)),
+    node('p', 'libintro', library.description))
+    const versionsTab = button(`版本管理　${versions.length}`, () => this.navigate('versions'), 'active')
+    versionsTab.setAttribute('aria-current', 'page')
+    const historyTab = button(`构建记录　${this.libraryRuns().length}`, () => this.navigate('runs'))
+    panel.append(node('nav', 'library-tabs', versionsTab, historyTab))
+    if (!versions.length) {
+      panel.append(node('div', 'libempty', node('h2', '', '还没有可用版本'),
+        this.libraryRuns().length ? button('查看构建记录', () => this.navigate('runs'), 'chip') : '添加文档，开始首次构建。'))
+      this.content.replaceChildren(panel)
+      return
+    }
+    const search = node('input')
+    search.type = 'search'
+    search.placeholder = '搜索版本名称或版本号'
+    search.setAttribute('aria-label', search.placeholder)
+    const filter = node('select')
+    filter.setAttribute('aria-label', '筛选版本')
+    filter.add(new Option('全部版本', 'all'))
+    filter.add(new Option(uncheckedLabel, 'unchecked'))
+    const order = node('select')
+    order.setAttribute('aria-label', '版本排序')
+    order.add(new Option('最新优先', 'new'))
+    order.add(new Option('最早优先', 'old'))
+    const rows = node('div')
+    let page = 0
+    const draw = () => {
+      const matching = versions.filter(run => versionTitle(versions, run).toLocaleLowerCase()
+        .includes(search.value.toLocaleLowerCase().trim()) && (filter.value === 'all' || Boolean(uncheckedRanges(run))))
+      if (order.value === 'new') matching.reverse()
+      const pages = Math.max(1, Math.ceil(matching.length / 5))
+      page = Math.min(page, pages - 1)
+      const entries = matching.slice(page * 5, page * 5 + 5).map(run => {
+        const current = run.run_id === library.current_run_id
+        const latest = run === versions.at(-1)
+        const meta = this.statistics.get(run.run_id)
+        const rename = button('···', () => this.renameVersion(run), 'more')
+        rename.setAttribute('aria-label', '修改版本名')
+        return node('article', 'librow', libraryMark(3), node('div', '',
+          node('div', 'libgroup', node('b', '', versionTitle(versions, run)),
+            current ? node('span', 'miniTag', '当前使用') : latest && node('span', 'miniTag', '最新'),
+            uncheckedRanges(run) && node('span', 'miniTag quiet', uncheckedLabel)),
+          node('div', 'libmeta', node('span', '', dateTime(run.finished_at ?? run.created_at)),
+            meta?.documents !== undefined && node('span', '', `${meta.documents} 份文档`),
+            meta?.pages !== undefined && node('span', '', `${meta.pages} 个知识页面`))),
+        node('div', 'libgroup', !current && button('设为当前', () => void this.setCurrent(run.run_id), 'chip'),
+          button('构建过程', () => this.showRun(run.run_id), 'plain'),
+          button('基于此版本构建', () => this.builds.upload(run.run_id), 'chip'), rename))
+      })
+      const prev = button('上一页', () => { page -= 1; draw() }, 'chip')
+      const next = button('下一页', () => { page += 1; draw() }, 'chip')
+      prev.disabled = page <= 0
+      next.disabled = page >= pages - 1
+      rows.replaceChildren(...(entries.length ? entries : [node('div', 'libempty', '没有匹配记录')]),
+        node('div', 'libpages', node('span', '', `共 ${matching.length} 条 · 每页 5 条`), prev, `${page + 1} / ${pages}`, next))
+    }
+    const reset = () => { page = 0; draw() }
+    search.addEventListener('input', reset)
+    filter.addEventListener('change', reset)
+    order.addEventListener('change', reset)
+    panel.append(node('div', 'libbar', search, filter, order), rows)
+    this.content.replaceChildren(panel)
+    draw()
+  }
+
+  private drawOverview(library: Library, selected?: Run) {
+    const fresh = action('新建对话', () => this.newChat(), 'primary upload-action')
+    fresh.disabled = !selected
+    const versions = this.versions(library)
+    const wrap = node('div', 'lib wkSummary', node('div', 'row',
+      node('div', 'libgroup', libraryMark(), node('h1', '', library.name)), fresh),
+    library.description && node('p', 'libintro', library.description))
     if (!selected) {
-      const available = button('新建构建任务', () => this.builds.choose(), 'primary')
-      available.disabled = !this.initialized
-      const history = button('构建记录', () => this.navigate('runs'), 'chip')
-      wrap.append(node('section', 'panel empty-state', node('h2', '', '暂无已发布版本'),
-        node('p', 'muted', '选择公开或合成资料发起构建。发布后可阅读知识页面、核对引用并提问。'),
-        node('div', 'row left', available, history)))
+      wrap.append(node('div', 'libempty', node('h2', '', '暂无已发布版本'),
+        node('div', 'libgroup', action('上传文档', () => this.builds.upload(), 'primary upload-action'),
+          button('构建记录', () => this.navigate('runs'), 'chip'))))
       this.content.replaceChildren(wrap)
       return
     }
-    wrap.append(node('div', 'row version-heading',
-      node('h2', '', runName(selected)), button('修改版本名', () => this.renameVersion(selected), 'chip')),
-    node('p', 'muted', `由构建 #${selected.run_id} 发布${selected.finished_at ? ` · ${dateTime(selected.finished_at)}` : ''}`))
-    for (const [view, label] of [
-      ['documents', '原始资料'], ['runs', '查看本版本构建过程'], ['knowledge', '浏览知识页面'],
+    const docTotal = node('strong', '', '…')
+    const pageTotal = node('strong', '', '…')
+    const stats = node('div', 'wkStats')
+    for (const [label, view, value] of [
+      ['原始资料', 'documents', docTotal], ['知识页面', 'knowledge', pageTotal],
+      ['已发布版本', 'versions', node('strong', '', String(versions.length))],
+      ['构建记录', 'runs', node('strong', '', String(this.libraryRuns().length))],
     ] as const) {
-      const line = button('', () => this.navigate(view, view === 'runs' ? selected.run_id : null), 'line')
-      line.append(icon(view), node('strong', '', label), node('span', 'line-end', '→'))
-      wrap.append(line)
+      const stat = button('', () => this.navigate(view), 'wkStat')
+      stat.append(node('span', '', label, node('i', '', '↗')), value)
+      stats.append(stat)
     }
-    wrap.append(button('进入智能问答', () => this.navigate('chat'), 'primary overview-action'))
+    const meta = node('small', '', `${dateTime(selected.finished_at ?? selected.created_at)} 发布`)
+    wrap.append(stats,
+      node('div', 'wkSection row', node('h2', '', '当前版本'), button('管理版本　›', () => this.navigate('versions'), 'plain')),
+      node('div', 'wkCurrent', node('div', '', node('div', 'libgroup',
+        node('b', '', versionTitle(versions, selected)),
+        node('span', 'miniTag', selected === versions.at(-1) ? '最新发布' : '历史版本'),
+        uncheckedRanges(selected) && node('span', 'miniTag quiet', uncheckedLabel)), meta),
+      node('div', 'libgroup', button('查看构建过程', () => this.showRun(selected.run_id), 'chip'),
+        button('切换版本', () => this.chooseVersion(library), 'chip'))))
+    if (library.evaluation) this.appendEvaluationOverview(wrap)
+    const documents = node('div', '', loading())
+    wrap.append(node('div', 'wkSection row', node('h2', '', '原始资料'),
+      button('查看全部　›', () => this.navigate('documents'), 'plain')), documents)
     this.content.replaceChildren(wrap)
+    const version = selected.run_id
+    const setStats = (stats: { documents?: number, pages?: number }) => {
+      this.statistics.set(version, { ...this.statistics.get(version), ...stats })
+    }
+    void api.run(version).then(detail => {
+      if (detail.run.run_id !== version) throw new Error('资料清单与当前版本不一致。')
+      setStats({ documents: detail.documents.length })
+      docTotal.textContent = String(detail.documents.length)
+      meta.append(` · ${detail.documents.length} 份资料`)
+      documents.replaceChildren(...detail.documents.slice(0, 4).map(document => documentRow(document, () =>
+        this.dialog.show('资料详情', documentReader({ version, document })))))
+    }).catch(error => {
+      docTotal.textContent = '—'
+      documents.replaceChildren(problem(error, () => this.drawOverview(library, selected)))
+    })
+    void api.pages(version).then(pages => {
+      setStats({ pages: pages.length })
+      pageTotal.textContent = String(pages.length)
+    }).catch(() => { pageTotal.textContent = '—' })
+    if (library.library_id === 'default') {
+      wrap.append(button('并购历史演示样例 →', () => this.navigate('archives'), 'plain'))
+    }
+  }
+
+  private appendEvaluationOverview(wrap: HTMLElement) {
+    const summary = node('div')
+    wrap.append(node('div', 'wkSection row', node('h2', '', '本库评测'),
+      button('评测中心　›', () => this.navigate('evaluation'), 'plain')), summary)
+    void readEvaluationSummary().then(pack => {
+      if (!pack) return
+      const number = new Intl.NumberFormat('zh-CN')
+      const counts = `${number.format(pack.docs)} 份制度 · ${number.format(pack.questions)} 道题 · ${number.format(pack.points)} 个必要知识点`
+      summary.append(node('div', 'wkCurrent',
+        node('div', '', node('b', '', '银行制度 · 黄金数据集第二版'), node('small', '', counts)),
+        button('查看评测集', () => this.navigate('evaluation', null, true), 'chip')))
+    }).catch(() => { /* 目录读取失败时仍可从评测中心重试。 */ })
   }
 }
 

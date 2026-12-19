@@ -1,10 +1,16 @@
 import { actionKey, api, ApiError } from './api/client'
-import type { Build, Doc, Run, RunDetail, Sample } from './api/contracts'
+import type { Build, Library, Run, RunDetail } from './api/contracts'
 import { connectStream } from './api/stream'
-import { buildProgress, isBuildEvent, roleName } from './build-progress'
+import { BuildMaterials } from './build-materials'
+import { BuildProgress, isBuildEvent, roleName } from './build-progress'
+import './build-progress.css'
+import { BuildTrace } from './build-trace'
+import { BuildUpload } from './build-upload'
 import { isBuildUsage, modelUsagePanel } from './build-usage'
 import { button, dateTime, Dialog, icon, loading, node, problem } from './dom'
 import { modelUnavailable, readModelRoute } from './model-route'
+import { Pager } from './pager'
+import { documentReader } from './reading'
 import { uncheckedLabel, uncheckedNotice, uncheckedRanges } from './unchecked'
 
 export const runLabels: Record<Run['status'], string> = {
@@ -20,50 +26,50 @@ export const runBadge = (run: Run) => node('span',
 )
 
 type BuildHost = {
-  /** 全部任务，包括未发布的历史。 */
+  /** 当前库的全部任务，包括未发布的历史。 */
   runs: () => Run[]
+  /** 全局任务列表，用于检查全局构建名额。 */
+  allRuns: () => Run[]
+  /** 当前工作空间的知识库，首页为空。 */
+  library: () => Library | null
   /** 重新读取服务端任务列表。 */
   refresh: () => Promise<void>
   /** 更新某次任务摘要与左侧状态。 */
-  update: (run: Run) => void
+  update: (run: Run, libraryId?: string) => void
   /** 打开指定构建记录。 */
   showRun: (id: string) => void
   /** 切换到已经发布的版本。 */
   showVersion: (id: string) => void
+  /** 返回本库的版本管理。 */
+  showVersions: () => void
 }
 
-type Origin = 'sample' | 'upload' | 'reuse'
-type Selection = {
-  /** 互斥的资料选择来源。 */
-  origin: Origin
-  /** 已选择的内置样例编号。 */
-  sample: string
-  /** 可复用的旧版编号。 */
-  base: string
-  /** 本版候选资料，成功读取后按此清单复用。 */
-  documents: Doc[]
-  /** 保留的旧版资料编号。 */
-  kept: Set<string>
-  /** 新选取的本机文件。 */
-  files: File[]
+type RunView = {
+  /** 此详情当前挂载的页面容器。 */
+  target: HTMLElement
+  /** 任务标题和主要操作。 */
+  head: HTMLElement
+  /** 按追溯档案是否可用放在进度前或追溯后的用量和计划。 */
+  metrics: HTMLElement
+  /** 随事件更新的加工过程展示。 */
+  progress: BuildProgress
+  /** 按真实档案浏览的批次、文档、节点和页面证据。 */
+  trace: BuildTrace
+  /** 构建报告区域。 */
+  report: HTMLElement
+  /** 本次构建的输入清单。 */
+  materials: BuildMaterials
 }
 
-function controlSelect(label: string, options: Array<[string, string]>, value: string, change: (v: string) => void) {
-  const select = node('select')
-  for (const [id, title] of options) {
-    const option = node('option', '', title)
-    option.value = id
-    select.append(option)
-  }
-  select.value = value
-  select.addEventListener('change', () => change(select.value))
-  return node('label', 'field', label, select)
-}
-
-function documentList(documents: Doc[]) {
-  return node('ul', 'plain-list', ...documents.map(doc =>
-    node('li', '', node('span', '', doc.name), doc.synthetic && node('span', 'tag', '模拟材料')),
-  ))
+type RunListFilter = {
+  /** 用户输入的任务编号、版本名或日期。 */
+  query: string
+  /** 未选时为全部构建状态。 */
+  status: '' | 'active' | 'failed' | 'ready' | 'cancelled'
+  /** 最早优先由用户开启，默认最新优先。 */
+  oldest: boolean
+  /** 本库构建记录翻页状态。 */
+  pager: Pager
 }
 
 export class Builds {
@@ -73,10 +79,18 @@ export class Builds {
   private inputs = new Map<string, Build>()
   /** 已读取的构建快照。 */
   private details = new Map<string, RunDetail>()
+  /** 最近一次主动读取详情的失败，允许在现有快照中重试。 */
+  private detailErrors = new Map<string, unknown>()
   /** 按任务记住本页内角色用量的展开状态。 */
   private usageExpanded = new Map<string, boolean>()
   /** 保留用户对各任务批次与完整时间线的开合选择。 */
   private eventExpanded = new Map<string, Map<string, boolean>>()
+  /** 按构建保留输入资料列表的页码与每页份数。 */
+  private materialPages = new Map<string, Pager>()
+  /** 按库保存历史搜索、筛选与翻页位置。 */
+  private runListFilters = new Map<string, RunListFilter>()
+  /** 同一任务收到新事件时，保留现有阶段图和资料控件。 */
+  private runView: RunView | undefined
   /** 已订阅任务对应的关闭方法。 */
   private streams = new Map<string, () => void>()
   /** 构建详情中展示的连接状态。 */
@@ -95,26 +109,21 @@ export class Builds {
   private stopping = new Set<string>()
   /** 正在发送的构建表单，用于限制重复提交。 */
   private submitting = false
-  /** 已发出且未收到回执，查阅任务历史后由用户确认下一次新动作。 */
-  private uncertain = false
+  /** 各库已发出且未收到回执的动作，查阅目标库的构建历史后才可再次尝试。 */
+  private readonly uncertain = new Set<string>()
 
   constructor(private readonly host: BuildHost, private readonly dialog: Dialog) {}
 
   mount(target: HTMLElement, id: string | null) {
-    this.rememberEventGroups()
+    if (this.runView?.target !== target || this.runView?.progress.runId !== id) this.leaveRun()
     this.target = target
     this.selected = id
-    if (!id) {
-      this.render()
-      return
-    }
-    if (this.details.has(id)) this.render()
-    else target.replaceChildren(node('div', 'wrap', loading('正在读取构建详情…')))
-    if (!this.streams.has(id)) void this.load(id)
+    this.render()
+    if (id && !this.streams.has(id)) void this.load(id)
   }
 
   unmount() {
-    this.rememberEventGroups()
+    this.leaveRun()
     this.target = null
   }
 
@@ -122,222 +131,73 @@ export class Builds {
     if (this.target && this.selected === null) this.render()
   }
 
-  choose(reuse?: string, retry?: RunDetail) {
+  upload(reuse?: string) {
+    this.choose(reuse, undefined, true)
+  }
+
+  choose(reuse?: string, retry?: RunDetail, pickImmediately = false) {
     if (this.submitting) return
-    const busy = this.host.runs().find(activeRun)
+    const library = this.host.library()
+    if (!library || library.archived) return
+    const id = library.library_id
+    const runs = this.host.runs().filter(run => library.run_ids.includes(run.run_id))
+    const busy = this.host.allRuns().find(activeRun)
     if (busy) {
-      this.host.showRun(busy.run_id)
+      if (runs.some(run => run.run_id === busy.run_id)) this.host.showRun(busy.run_id)
+      else this.dialog.show('已有构建正在运行', node('div', '',
+        node('p', '', '另一知识库正在构建。完成或取消后可以再上传。'),
+        button('查看构建进度', () => { this.dialog.close(); this.host.showRun(busy.run_id) }, 'primary')))
       return
     }
-    const previous = retry ? this.inputs.get(retry.run.run_id) : undefined
-    const base = previous?.base_run_id ?? reuse ?? ''
-    const selection: Selection = {
-      origin: base ? 'reuse' : previous?.files?.length ? 'upload' : 'sample',
-      sample: previous?.sample_id ?? '', base, documents: [],
-      kept: new Set(previous?.keep_ids), files: [...(previous?.files ?? [])],
+    const versions = runs.filter(run => run.status === 'ready')
+      .sort((a, b) => Date.parse(a.finished_at ?? a.created_at) - Date.parse(b.finished_at ?? b.created_at)
+        || (a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0))
+    const previous = retry && runs.some(run => run.run_id === retry.run.run_id)
+      ? this.inputs.get(retry.run.run_id) : undefined
+    const requested = previous ? previous.base_run_id : retry ? undefined : reuse ?? library.current_run_id
+    if (requested && !versions.some(run => run.run_id === requested)) {
+      this.dialog.show('无法读取基础版本', node('p', '', '请选择本库已发布的版本后重试。'))
+      return
     }
-    const form = node('form', 'build-form')
-    const origin = node('div', 'form-main')
-    const outbound = node('div', 'outbound')
-    const feedback = node('div')
-    const confirm = node('input')
-    confirm.type = 'checkbox'
-    confirm.disabled = !this.model.ready
-    const title = node('input')
-    title.placeholder = '输入版本名称（可选）'
-    title.value = previous?.version_name ?? ''
-    const submit = node('button', 'primary', '开始构建')
-    submit.type = 'submit'
-    submit.disabled = true
-    const versions = this.host.runs().filter(run => run.status === 'ready')
-    let samples: Sample[] | null = null
-    let revision = 0
-    let validFiles = true
-    let baseReady = false
-    let acknowledge: HTMLInputElement | undefined
-
-    const review = () => {
-      if (form.isConnected) {
-        const docs = selection.origin === 'sample' ? samples?.find(sample => sample.sample_id === selection.sample)?.documents ?? []
-          : selection.origin === 'reuse' ? selection.documents.filter(doc => selection.kept.has(doc.doc_id)) : []
-        const files = selection.origin === 'sample' ? [] : selection.files
-        const names = [...docs.map(doc => doc.name), ...files.map(file => file.name)]
-        outbound.replaceChildren(node('strong', '', '核对外发资料'),
-          node('p', this.model.ready ? 'muted' : 'notice', this.model.ready
-            ? `公开或合成资料的正文将发送至${this.model.destination}。` : modelUnavailable),
-          names.length ? node('ul', 'plain-list', ...names.map(name => node('li', '', name))) : node('p', 'muted', '请先选择资料。'),
-          node('label', 'check', confirm, '我确认清单内资料均可外发'),
-        )
-        submit.disabled = !this.model.ready || this.submitting || !confirm.checked || !names.length || !validFiles
-          || (selection.origin === 'reuse' && !baseReady) || Boolean(acknowledge && !acknowledge.checked)
-      }
+    const inTarget = () => {
+      const current = this.host.library()
+      return current?.library_id === id && !current.archived
     }
-
-    const chooseFiles = () => {
-      const file = node('input')
-      file.type = 'file'
-      file.multiple = true
-      file.accept = '.txt,.md,.csv'
-      file.addEventListener('change', () => {
-        selection.files.push(...Array.from(file.files ?? []))
-        confirm.checked = false
-        paint()
-      })
-      validFiles = selection.files.every(file => /\.(txt|md|csv)$/i.test(file.name))
-      return node('div', '', node('label', 'field', '添加中文资料', file), node('p', 'muted', '支持 TXT、Markdown 和 CSV。'),
-        ...selection.files.map((file, index) => {
-          const line = node('div', 'row file-row', node('span', '', file.name),
-            button('移除', () => {
-              selection.files.splice(index, 1)
-              confirm.checked = false
-              paint()
-            }, 'link'))
-          if (!/\.(txt|md|csv)$/i.test(file.name)) line.append(node('small', 'rust', '不支持此格式'))
-          return line
-        }),
-      )
-    }
-
-    const paint = (error?: unknown) => {
-      validFiles = true
-      const tabs = node('div', 'tabs')
-      for (const [id, label] of [['sample', '内置案例'], ['upload', '上传文件'], ['reuse', '复用版本']] as const) {
-        const tab = button(label, () => {
-          selection.origin = id
-          confirm.checked = false
-          void load()
-        }, selection.origin === id ? 'current' : '')
-        tab.setAttribute('aria-pressed', String(selection.origin === id))
-        tabs.append(tab)
-      }
-      origin.replaceChildren(tabs)
-      if (error) origin.append(problem(error, () => void load()))
-      if (selection.origin === 'sample' && samples) {
-        if (samples.length) {
-          origin.append(controlSelect('案例资料', [['', '请选择案例'], ...samples.map(sample => [sample.sample_id, sample.name] as [string, string])],
-            selection.sample, value => {
-              selection.sample = value
-              confirm.checked = false
-              review()
-            },
-          ))
-        } else origin.append(node('p', 'muted', '暂无已登记的内置案例。'))
-      }
-      if (selection.origin === 'reuse') {
-        origin.append(controlSelect('原版本', [['', '请选择原版本'], ...versions.map(run => [run.run_id, runName(run)] as [string, string])],
-          selection.base, value => {
-            selection.base = value
-            selection.kept.clear()
-            selection.documents = []
-            confirm.checked = false
-            void load(true)
-          },
-        ))
-        for (const doc of selection.documents) {
-          const keep = node('input')
-          keep.type = 'checkbox'
-          keep.checked = selection.kept.has(doc.doc_id)
-          keep.addEventListener('change', () => {
-            if (keep.checked) selection.kept.add(doc.doc_id)
-            else selection.kept.delete(doc.doc_id)
-            confirm.checked = false
-            review()
-          })
-          origin.append(node('label', 'check', keep, doc.name))
+    const upload = new BuildUpload({
+      library, versions, base: requested ?? '', model: this.model,
+      previous, original: retry && !previous ? retry.documents : undefined,
+      uncertain: this.uncertain.has(id),
+      showHistory: () => { if (inTarget()) this.mountList() },
+      submit: async (input, stillOpen) => {
+        if (this.submitting || !inTarget()) throw new Error('工作空间已变化，请重新打开上传弹窗。')
+        if (input.base_run_id && !this.host.runs().some(run =>
+          run.run_id === input.base_run_id && run.status === 'ready')) {
+          throw new Error('所选基础版本已不可用，请重新打开上传弹窗。')
         }
-      }
-      if (selection.origin !== 'sample') origin.append(chooseFiles())
-      review()
-    }
-
-    const load = async (replaceKept = false) => {
-      const request = ++revision
-      baseReady = selection.origin === 'reuse' && selection.documents.length > 0 && !replaceKept
-      paint()
-      try {
-        if (selection.origin === 'sample' && !samples) {
-          origin.append(loading('正在读取内置案例…'))
-          samples = await api.samples()
-        } else if (selection.origin === 'reuse' && selection.base && !baseReady) {
-          origin.append(loading('正在读取原版资料…'))
-          const data = await api.run(selection.base)
-          if (revision !== request) return
-          selection.documents = data.documents
-          if (replaceKept || !previous) selection.kept = new Set(data.documents.map(doc => doc.doc_id))
-          baseReady = data.run.status === 'ready'
-        }
-        if (revision === request) paint()
-      } catch (error) {
-        if (revision === request) paint(error)
-      }
-    }
-
-    if (retry && !previous && !reuse) {
-      form.append(node('div', 'notice', node('p', '', '请按原任务清单重新选择资料。'), documentList(retry.documents)))
-    }
-    if (this.uncertain) {
-      acknowledge = node('input')
-      acknowledge.type = 'checkbox'
-      acknowledge.addEventListener('change', review)
-      form.append(node('div', 'notice',
-        node('p', '', '上次提交未取得回执。请先核对构建记录，再决定是否发起新任务。'),
-        node('label', 'check', acknowledge, '我已核对构建记录，确认发起新任务'),
-      ))
-    }
-    form.append(origin, node('label', 'field', '版本名称', title), outbound, feedback,
-      node('div', 'row end', button('取消', () => this.dialog.close()), submit))
-    confirm.addEventListener('change', () => {
-      submit.disabled = !this.model.ready || this.submitting || !confirm.checked || !validFiles
-        || Boolean(acknowledge && !acknowledge.checked)
-        || (selection.origin === 'sample' && !samples?.some(sample => sample.sample_id === selection.sample))
-        || (selection.origin === 'upload' && !selection.files.length)
-        || (selection.origin === 'reuse' && (!baseReady || !(selection.kept.size || selection.files.length)))
-    })
-    form.addEventListener('submit', async event => {
-      event.preventDefault()
-      if (!this.model.ready || submit.disabled || this.submitting || !confirm.checked) return
-      const input: Build = { confirmed: true }
-      if (title.value.trim()) input.version_name = title.value.trim()
-      if (selection.origin === 'sample') input.sample_id = selection.sample
-      else {
-        if (selection.files.length) input.files = [...selection.files]
-        if (selection.origin === 'reuse') {
-          input.base_run_id = selection.base
-          input.keep_ids = [...selection.kept]
-        }
-      }
-      this.submitting = true
-      submit.disabled = true
-      feedback.replaceChildren(loading('正在提交构建任务…'))
-      try {
-        const response = await api.build(input, actionKey())
-        this.uncertain = false
-        this.inputs.set(response.run_id, input)
-        this.host.update(response)
-        if (form.isConnected) this.dialog.close()
-        this.host.showRun(response.run_id)
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 409) void this.host.refresh()
-        if (error instanceof ApiError && error.receiptUncertain) {
-          this.uncertain = true
-          void this.host.refresh()
-          feedback.replaceChildren(problem(error), node('p', 'notice', '回执待核实。请查看构建记录。'),
-            button('查看构建记录', () => {
-              this.dialog.close()
-              this.mountList()
-            }, 'chip'),
-          )
-        } else {
-          feedback.replaceChildren(problem(error))
+        this.submitting = true
+        let response: Run
+        try {
+          response = await api.build(input, actionKey(), id)
+        } catch (error) {
+          if (error instanceof ApiError && error.receiptUncertain) this.uncertain.add(id)
+          if (error instanceof ApiError && (error.status === 409 || error.receiptUncertain)) void this.host.refresh()
+          throw error
+        } finally {
           this.submitting = false
-          review()
         }
-      } finally {
-        this.submitting = false
-      }
-    })
-    this.dialog.show('新建构建任务', form)
-    void load()
+        this.uncertain.delete(id)
+        this.inputs.set(response.run_id, input)
+        this.host.update(response, id)
+        if (stillOpen() && inTarget()) {
+          this.dialog.close()
+          this.host.showRun(response.run_id)
+        } else {
+          // 弹窗已关闭或用户已离开该库，仍跟踪终态，不抢走当前页面。
+          void this.load(response.run_id)
+        }
+      },
+    }, this.dialog)
+    upload.open(pickImmediately && reuse ? '添加文档' : '上传文档', pickImmediately)
   }
 
   private mountList() {
@@ -364,8 +224,17 @@ export class Builds {
       const detail = await this.readDetail(id)
       if (this.terminalReloads.has(id)) return
       const known = this.details.get(id)
-      if (known && (known.last_seq > detail.last_seq || (!activeRun(known.run) && activeRun(detail.run)))) return
+      if (known && !activeRun(known.run) && (known.last_seq > detail.last_seq || activeRun(detail.run))) {
+        throw new Error('读取的终态详情较旧，请重试。')
+      }
+      // 主动读取时在途的快照可能早于已经显示的事件。
+      if (known && known.last_seq > detail.last_seq) return
       this.details.set(id, detail)
+      this.detailErrors.delete(id)
+      if (!activeRun(detail.run)) {
+        this.streams.get(id)?.()
+        this.streams.delete(id)
+      }
       if (!this.streams.has(id)) {
         this.blocked.delete(id)
         this.streamState.delete(id)
@@ -374,9 +243,13 @@ export class Builds {
       this.renderIf(id)
       if (activeRun(detail.run) && !this.streams.has(id)) this.watch(id, detail.last_seq)
     } catch (error) {
-      if (!this.terminalReloads.has(id) && this.target && this.selected === id) {
-        this.target.replaceChildren(node('div', 'wrap', this.back(), node('h1', '', '构建详情'),
-          problem(error, () => void this.load(id))))
+      if (!this.terminalReloads.has(id)) {
+        this.detailErrors.set(id, error)
+        if (error instanceof ApiError && error.status === 409 && error.problem?.code === 'STATE_CHANGED') {
+          this.details.delete(id)
+          if (this.target && this.selected === id) void this.host.refresh()
+        }
+        this.renderIf(id)
       }
     } finally {
       this.loadingRuns.delete(id)
@@ -404,6 +277,7 @@ export class Builds {
         if (!activeRun(detail.run)) {
           this.streams.delete(id)
           this.streamState.delete(id)
+          this.host.update(detail.run)
           this.renderIf(id)
           void this.load(id, true)
           return 'finish'
@@ -415,12 +289,15 @@ export class Builds {
       },
       snapshot: async (cursor, rejected) => {
         const detail = await this.readDetail(id)
+        // 如果另一条读取路径先确认终态，已关闭连接的恢复结果不能覆盖它。
+        if (this.streams.get(id) !== stop) return null
         const known = this.details.get(id)
         // 普通断线不回退。服务端拒绝订阅时，允许按权威详情复位越界游标。
         if (!rejected && detail.last_seq < Math.max(cursor, known?.last_seq ?? 0)) {
           throw new Error('恢复时读到的构建详情较旧，正在等待最新状态。')
         }
         this.details.set(id, detail)
+        this.detailErrors.delete(id)
         this.host.update(detail.run)
         if (activeRun(detail.run)) {
           this.renderIf(id)
@@ -490,7 +367,7 @@ export class Builds {
         this.stopping.delete(id)
         this.renderIf(id)
       }
-    }, 'primary')
+    }, 'danger')
     this.dialog.show('取消构建', node('div', '', node('p', '', '任务将在下一处安全边界停止。'),
       feedback, node('div', 'row end', button('返回', () => this.dialog.close()), control)))
   }
@@ -505,43 +382,133 @@ export class Builds {
     return back
   }
 
-  private rememberEventGroups() {
-    for (const group of this.target?.querySelectorAll<HTMLDetailsElement>('.build-event-group') ?? []) {
-      const { eventGroup, runId } = group.dataset
-      if (eventGroup === undefined || runId === undefined) continue
-      const choices = this.eventExpanded.get(runId) ?? new Map<string, boolean>()
-      choices.set(eventGroup, group.open)
-      this.eventExpanded.set(runId, choices)
+  private leaveRun() {
+    this.runView?.progress.dispose()
+    this.runView?.trace.dispose()
+    this.runView = undefined
+  }
+
+  private getRunView(target: HTMLElement, id: string) {
+    const previous = this.runView
+    if (previous?.progress.runId === id && previous.target === target) return previous
+    this.leaveRun()
+    const groups = this.eventExpanded.get(id) ?? new Map<string, boolean>()
+    const pager = this.materialPages.get(id) ?? new Pager('份', 5)
+    this.eventExpanded.set(id, groups)
+    this.materialPages.set(id, pager)
+    const progress = new BuildProgress(id, groups, doc =>
+      this.dialog.show('资料详情', documentReader({ version: id, document: doc })))
+    const head = node('div', 'build-run-head')
+    const metrics = node('div', 'build-run-metrics')
+    const trace = new BuildTrace(id, available => {
+      progress.setTraceAvailable(available)
+      const preceding = available ? trace.element : head
+      if (preceding.nextElementSibling === metrics) return
+      const focused = metrics.querySelector<HTMLElement>(':focus')
+      preceding.after(metrics)
+      focused?.focus({ preventScroll: true })
+    })
+    const report = node('div')
+    const materials = new BuildMaterials(pager, doc => progress.selectDocument(doc.doc_id, true))
+    this.runView = { target, head, metrics, progress, trace, report, materials }
+    target.replaceChildren(node('div', 'wrap build-run-wrap', head, metrics, progress.element, trace.element, report, materials.element))
+    return this.runView
+  }
+
+  private renderRunList(wrap: HTMLElement) {
+    const runs = this.host.runs()
+    const library = this.host.library?.()
+    wrap.append(node('div', 'row', node('h1', '', library?.name ?? '构建记录'),
+      node('div', 'libgroup', library && button('添加文档', () => this.upload(), 'primary upload-action'),
+        button('刷新', () => void this.host.refresh(), 'chip'))))
+    if (!library) {
+      wrap.append(node('p', 'muted', '所有版本的构建任务，包含失败、取消和未发布记录。'))
+      for (const run of runs) wrap.append(this.runLine(run))
+      if (!runs.length) wrap.append(node('div', 'panel muted', '暂无构建记录。'))
+      return
     }
+    wrap.className = 'lib'
+    if (library.description) wrap.append(node('p', 'libintro', library.description))
+    const versions = runs.filter(run => run.status === 'ready').length
+    const tab = button(`构建记录　${runs.length}`, () => this.mountList(), 'active')
+    tab.setAttribute('aria-current', 'page')
+    wrap.append(node('nav', 'library-tabs', button(`版本管理　${versions}`, () => this.host.showVersions()), tab))
+    const current: RunListFilter = this.runListFilters.get(library.library_id) ?? {
+      query: '', status: '', oldest: false, pager: new Pager('条', 5),
+    }
+    this.runListFilters.set(library.library_id, current)
+    const search = node('input')
+    search.type = 'search'
+    search.placeholder = '搜索构建序号、版本或日期'
+    search.setAttribute('aria-label', search.placeholder)
+    const status = node('select')
+    status.setAttribute('aria-label', '筛选构建状态')
+    for (const [value, label] of [['', '全部状态'], ['ready', '已发布'], ['failed', '失败'],
+      ['cancelled', '已取消'], ['active', '构建中']] as const) {
+      const item = node('option', '', label)
+      item.value = value
+      status.append(item)
+    }
+    const order = node('select')
+    order.setAttribute('aria-label', '构建排序')
+    order.append(node('option', '', '最新优先'), node('option', '', '最早优先'))
+    const rows = node('div')
+    const draw = () => {
+      search.value = current.query
+      status.value = current.status
+      order.selectedIndex = current.oldest ? 1 : 0
+      const query = current.query.trim().toLocaleLowerCase()
+      const matching = runs.map((run, index) => ({ run, number: runs.length - index }))
+        .filter(({ run, number }) => {
+          const text = `第 ${number} 次构建 ${run.run_id} ${run.version_name ?? ''} ${run.created_at} ${dateTime(run.created_at)}`
+          return text.toLocaleLowerCase().includes(query) && (!current.status || (current.status === 'active'
+            ? activeRun(run) : current.status === run.status || current.status === 'failed' && run.status === 'incomplete'))
+        })
+      if (current.oldest) matching.reverse()
+      const shown = current.pager.slice(matching)
+      rows.replaceChildren(...shown.map(({ run, number }) => this.runLine(run, number)))
+      if (!shown.length) rows.append(node('div', 'libempty', runs.length ? '没有匹配记录' : '暂无构建记录。', runs.length > 0 &&
+        button('重置筛选', () => { current.query = ''; current.status = ''; current.oldest = false; current.pager.reset(); draw() }, 'chip')))
+      rows.append(current.pager.controls(matching.length, draw))
+    }
+    search.addEventListener('input', () => { current.query = search.value; current.pager.reset(); draw() })
+    status.addEventListener('change', () => { current.status = status.value as RunListFilter['status']; current.pager.reset(); draw() })
+    order.addEventListener('change', () => { current.oldest = order.selectedIndex === 1; current.pager.reset(); draw() })
+    wrap.append(node('div', 'libbar', search, status, order), rows)
+    draw()
+  }
+
+  private runLine(run: Run, number?: number) {
+    const line = button('', () => this.host.showRun(run.run_id), 'line')
+    line.append(icon('runs'), node('strong', '', number ? `第 ${number} 次构建` : `构建 #${run.run_id}`),
+      node('span', '', run.version_name ?? ''), node('small', 'line-end', dateTime(run.created_at)), runBadge(run))
+    if (uncheckedRanges(run)) line.append(node('span', 'tag', uncheckedLabel))
+    line.append('›')
+    return line
   }
 
   private render() {
     if (!this.target) return
-    this.rememberEventGroups()
     const id = this.selected
     const focusedToggle = this.target.querySelector<HTMLButtonElement>('.usage-role-toggle:focus')
-    const focusedGroup = this.target.querySelector<HTMLElement>('.build-event-group > summary:focus')?.parentElement?.dataset
-    const detail = id ? this.details.get(id) : undefined
+    const readError = id ? this.detailErrors.get(id) : undefined
+    const denied = readError instanceof ApiError && [403, 404].includes(readError.status)
+    const detail = id && !denied ? this.details.get(id) : undefined
     const wrap = node('div', 'wrap')
     if (!id) {
-      wrap.append(node('div', 'row', node('h1', '', '构建记录'), button('刷新', () => void this.host.refresh(), 'chip')),
-        node('p', 'muted', '所有版本的构建任务，包含失败、取消和未发布记录。'))
-      for (const run of this.host.runs()) {
-        const line = button('', () => this.host.showRun(run.run_id), 'line')
-        line.append(icon('runs'), node('strong', '', `构建 #${run.run_id}`),
-          node('span', '', run.version_name ?? ''), node('small', 'line-end', dateTime(run.created_at)), runBadge(run))
-        if (uncheckedRanges(run)) line.append(node('span', 'tag', uncheckedLabel))
-        line.append('›')
-        wrap.append(line)
-      }
-      if (!this.host.runs().length) wrap.append(node('div', 'panel muted', '暂无构建记录。'))
+      this.leaveRun()
+      this.renderRunList(wrap)
     } else if (detail) {
+      const view = this.getRunView(this.target, id)
       const run = detail.run
       const unchecked = uncheckedRanges(run)
       const latest = detail.events.at(-1)
       const actions = node('div', 'row')
+      let release: HTMLParagraphElement | undefined
       if (run.status === 'ready') {
-        actions.append(button('查看新版本', () => this.host.showVersion(id), 'primary'),
+        const current = this.host.library?.()?.current_run_id
+        if (current && current !== id) release = node('p', 'notice', '此版本已发布。可手动切换，已有对话仍使用各自绑定的版本。')
+        actions.append(button(release ? '切换至此版本' : '查看新版本', () => this.host.showVersion(id), 'primary'),
           button('复用资料清单', () => this.choose(id), 'chip'))
       } else if (activeRun(run)) {
         const cancel = button(run.cancel_requested ? '取消处理中' : '取消构建', () => this.cancel(detail), 'chip')
@@ -554,15 +521,17 @@ export class Builds {
         if (!this.model.ready) actions.append(node('p', 'notice', modelUnavailable))
       }
       const status = this.streamState.get(id)
-      wrap.append(this.back(), node('div', 'row', node('h1', '', `构建 #${id}`), runBadge(run),
+      const heading: HTMLElement[] = [this.back(), node('div', 'row', node('h1', '', `构建 #${id}`), runBadge(run),
         unchecked && node('span', 'tag', uncheckedLabel)),
         node('p', 'muted', [run.version_name, dateTime(run.created_at), run.phase].filter(Boolean).join(' · ')),
-        actions)
-      if (status) wrap.append(node('div', 'row notice', node('span', '', status),
+        actions]
+      if (release) heading.push(release)
+      if (this.detailErrors.has(id)) heading.push(problem(readError, () => void this.load(id)))
+      if (status) heading.push(node('div', 'row notice', node('span', '', status),
         this.blocked.has(id) && button('重新读取构建状态', () => void this.load(id), 'chip')))
       if (['failed', 'incomplete'].includes(run.status) && latest) {
         const phase = [...detail.events].reverse().find(event => event.phase)?.phase
-        wrap.append(node('div', 'notice error', node('strong', '', phase ? `失败阶段 · ${phase}` : '构建未发布'),
+        heading.push(node('div', 'notice error', node('strong', '', phase ? `最后记录阶段 · ${phase}` : '构建未发布'),
           node('p', '', latest.message)))
       }
       const plan = node('section', 'panel', node('h2', '', '构建计划'))
@@ -571,11 +540,10 @@ export class Builds {
         for (const step of detail.plan.steps) {
           steps.append(node('li', '', node('strong', '', roleName(step.agent)), node('p', '', step.task),
             step.inputs.length > 0 && node('small', '', `批次分派顺序 · ${step.inputs.join('、')}`),
-            step.depends_on.length > 0 && node('small', '', `前置步骤 · ${step.depends_on.join('、')}`)))
+            step.depends_on.length > 0 && node('small', '', `前置步骤 · ${step.depends_on.map(roleName).join('、')}`)))
         }
         plan.append(steps)
       } else plan.append(node('p', 'muted', activeRun(run) ? '等待服务端生成并校验计划。' : '本次任务没有可展示的计划。'))
-      const progress = buildProgress(detail, key => this.eventExpanded.get(id)?.get(key))
       const report = node('section', 'panel', node('h2', '', '构建报告'))
       const reportRanges = run.status === 'ready' ? run.unchecked ?? detail.report?.unchecked : detail.report?.unchecked
       if (reportRanges?.length) report.append(uncheckedNotice(reportRanges, this.dialog))
@@ -588,20 +556,24 @@ export class Builds {
           if (items.length) report.append(node('h3', '', title), node('ul', '', ...items.map(item => node('li', '', item))))
         }
       } else report.append(node('p', 'muted', '暂无报告。'))
-      const docs = node('details', 'panel', node('summary', '', `输入资料 · ${detail.documents.length} 份`),
-        documentList(detail.documents))
       const expanded = this.usageExpanded.get(id) ?? window.matchMedia('(min-width: 721px)').matches
       const usage = modelUsagePanel(run, detail.usage, expanded, next => this.usageExpanded.set(id, next))
-      wrap.append(usage, plan, progress, report, docs)
+      view.head.replaceChildren(...heading)
+      view.metrics.replaceChildren(usage, plan)
+      view.progress.update(detail)
+      view.trace.update(run.status)
+      view.report.replaceChildren(report)
+      view.materials.update(detail.documents)
+      if (focusedToggle?.dataset.runId === id) {
+        view.metrics.querySelector<HTMLButtonElement>('.usage-role-toggle')?.focus({ preventScroll: true })
+      }
+      return
+    } else {
+      this.leaveRun()
+      if (this.detailErrors.has(id)) {
+        wrap.append(this.back(), node('h1', '', '构建详情'), problem(readError, () => void this.load(id)))
+      } else wrap.append(loading('正在读取构建详情…'))
     }
     this.target.replaceChildren(wrap)
-    if (focusedToggle?.dataset.runId === id) {
-      wrap.querySelector<HTMLButtonElement>('.usage-role-toggle')?.focus({ preventScroll: true })
-    }
-    if (focusedGroup?.eventGroup !== undefined && focusedGroup.runId === id) {
-      const group = [...wrap.querySelectorAll<HTMLDetailsElement>('.build-event-group')]
-        .find(item => item.dataset.eventGroup === focusedGroup.eventGroup)
-      group?.querySelector('summary')?.focus({ preventScroll: true })
-    }
   }
 }

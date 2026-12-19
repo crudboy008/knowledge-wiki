@@ -14,19 +14,42 @@ function moduleUrl(path, replacements = {}) {
 const clientUrl = moduleUrl('../src/api/client.ts')
 const domUrl = moduleUrl('../src/dom.ts', { './api/client': clientUrl })
 const usageUrl = moduleUrl('../src/build-usage.ts', { './dom': domUrl })
-const { api } = await import(clientUrl)
+const pagerUrl = moduleUrl('../src/pager.ts')
+const moduleCode = script => 'data:text/javascript;base64,' + Buffer.from(script).toString('base64')
+const motionUrl = moduleCode(`
+  export function setOrb(element, state, startedAt) {
+    element.dataset.motion = state
+    element.dataset.motionAnimated = String(Boolean(startedAt))
+  }
+  export function orb(state) {
+    const element = document.createElement('span')
+    element.className = 'orb'
+    setOrb(element, state)
+    return element
+  }
+`)
+const { api, ApiError } = await import(clientUrl)
 const { isBuildUsage, summarizeBuildUsage, budgetRatio, modelUsagePanel } = await import(usageUrl)
 const { Builds } = await import(moduleUrl('../src/builds.ts', {
   './api/client': clientUrl,
   './api/stream': moduleUrl('../src/api/stream.ts', { './client': clientUrl }),
-  './build-progress': moduleUrl('../src/build-progress.ts', { './dom': domUrl }),
+  './build-progress': moduleUrl('../src/build-progress.ts', { './dom': domUrl, './motion': motionUrl }),
+  './build-progress.css': moduleCode(''),
+  './build-trace': moduleCode('export class BuildTrace { update() {} dispose() {} }'),
+  './build-upload': moduleUrl('../src/build-upload.ts', {
+    './api/client': clientUrl, './dom': domUrl,
+    './model-route': moduleUrl('../src/model-route.ts'), './build-upload.css': moduleCode(''),
+  }),
+  './build-materials': moduleUrl('../src/build-materials.ts', { './dom': domUrl, './pager': pagerUrl }),
   './build-usage': usageUrl,
   './dom': domUrl,
   './model-route': moduleUrl('../src/model-route.ts'),
+  './pager': pagerUrl,
+  './reading': moduleCode('export const documentReader = ({ document: doc }) => doc.name'),
   './unchecked': moduleUrl('../src/unchecked.ts', { './dom': domUrl }),
 }))
 
-const samples = JSON.parse(readFileSync(new URL('../../docs/04-契约样例.json', import.meta.url), 'utf8'))
+const samples = JSON.parse(readFileSync(new URL('../../contracts/examples/接口契约样例.json', import.meta.url), 'utf8'))
 const partial = samples.build_usage_partial.payload.usage
 const complete = samples.build_usage_complete.payload
 const cumulative = {
@@ -110,12 +133,23 @@ class Element {
   style = {}
 
   constructor(tag) { this.tag = tag }
-  append(...children) { this.children.push(...children) }
+  get tagName() { return this.tag.toUpperCase() }
+  get classList() {
+    return { add: name => { this.className += ` ${name}` } }
+  }
+  get childElementCount() { return this.children.filter(child => child instanceof Element).length }
+  append(...children) {
+    for (const child of children) if (child instanceof Element) child.parentElement = this
+    this.children.push(...children)
+  }
+  add(option) { this.append(option) }
+  scrollIntoView() {}
   prepend(...children) { this.children.unshift(...children) }
-  replaceChildren(...children) { this.children = children }
+  replaceChildren(...children) { this.children = []; this.append(...children) }
   setAttribute(name, value) { this.attributes[name] = value }
   addEventListener(name, callback) { this.callbacks[name] = callback }
   focus() { globalThis.document.activeElement = this }
+  set textContent(value) { this.children = [value] }
   get textContent() { return this.children.map(child => typeof child === 'string' ? child : child.textContent).join('') }
   get descendants() {
     return this.children.flatMap(child => child instanceof Element ? [child, ...child.descendants] : [])
@@ -136,6 +170,12 @@ class Element {
 function browser(context, desktop = true) {
   const connections = []
   const timers = new Map()
+  const motionListeners = new Set()
+  const quiet = {
+    matches: false,
+    addEventListener: (_, listener) => motionListeners.add(listener),
+    removeEventListener: (_, listener) => motionListeners.delete(listener),
+  }
   let nextTimer = 0
   class EventSource {
     static CLOSED = 2
@@ -147,9 +187,15 @@ function browser(context, desktop = true) {
   }
   const globals = {
     EventSource, navigator: { onLine: true },
+    Option: function (label, value) {
+      const option = new Element('option')
+      option.textContent = label
+      option.value = value
+      return option
+    },
     document: { createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag) },
     window: {
-      matchMedia: () => ({ matches: desktop }),
+      matchMedia: query => query.includes('prefers-reduced-motion') ? quiet : { matches: query.includes('min-width') && desktop },
       setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer },
       clearTimeout: id => { timers.delete(id) },
     },
@@ -162,7 +208,10 @@ function browser(context, desktop = true) {
       else delete globalThis[name]
     })
   }
-  return { connections, async timer() {
+  return { connections, timers, motionListeners, reduceMotion(value) {
+    quiet.matches = value
+    for (const listener of motionListeners) listener({ matches: value })
+  }, async timer() {
     const [id, callback] = timers.entries().next().value
     timers.delete(id)
     callback()
@@ -242,7 +291,7 @@ test('构建外发提示采用页面配置，缺少密钥时选材仍可读且�
   const sample = { sample_id: 'trial', name: '合成案例', documents: [{ name: '合成公告' }] }
   context.mock.method(api, 'samples', async () => [sample])
   const builds = context.mock.method(api, 'build', async () => run('new', 'queued'))
-  const host = { runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }
+  const host = uploadHost(() => [])
   let form
   const dialog = { show: (_, content) => { form = content; form.isConnected = true }, close() {} }
 
@@ -257,9 +306,10 @@ test('构建外发提示采用页面配置，缺少密钥时选材仍可读且�
       return content ? { content } : null
     }
     new Builds(host, dialog).choose()
+    clickUpload(form, '添加示例资料')
     await settled()
     assert.ok(form.textContent.includes(wording))
-    const selection = form.querySelector('select')
+    const selection = form.querySelectorAll('select').at(-1)
     selection.value = sample.sample_id
     selection.callbacks.change()
     assert.ok(form.textContent.includes('合成公告'))
@@ -516,8 +566,14 @@ test('并行批次独立更新，重连保留补跑和报告，非法终态启�
   view.mount(target, 'a')
   await settled()
   assert.equal(fold(b1).open, false)
+  const rail = target.querySelector('.build-stage-path')
+  const progress = target.querySelector('.build-process-status')
+  assert.equal(rail.dataset.spinning, 'true')
+  assert.match(progress.textContent, /已完成 0 \/ 4 批/)
   fold(b1).open = true
   for (const event of events.slice(1, 5)) connections[0].emit(event)
+  assert.match(progress.textContent, /已完成 1 \/ 4 批/)
+  assert.equal(target.querySelector('.build-stage-orb').style.left, '24%')
   assert.match(fold(b1).textContent, /批次 b1 · 执行中/)
   assert.match(fold(b2).textContent, /批次 b2 · 已完成/)
   assert.match(fold(b3).textContent, /批次 b3 · 执行中/)
@@ -527,6 +583,8 @@ test('并行批次独立更新，重连保留补跑和报告，非法终态启�
   latest = snapshot(9)
   connections[0].emit(events[8])
   await settled()
+  assert.match(progress.textContent, /已完成 2 \/ 4 批/)
+  assert.equal(target.querySelector('.build-live-event').textContent, '读取修订公告')
   assert.match(fold(b1).textContent, /第 1 次尝试 · 本次失败.*第 2 次尝试 · 执行中.*读取修订公告/)
   assert.match(fold(b4).textContent, /批次 b4 · 已完成/)
   await timer()
@@ -537,6 +595,7 @@ test('并行批次独立更新，重连保留补跑和报告，非法终态启�
   }))
   await settled()
   assert.equal(connections[1].readyState, 2)
+  assert.equal(rail.dataset.spinning, 'false')
   assert.equal(fold(JSON.stringify(['提取', 'b5'])), undefined)
   assert.match(fold(b1).textContent, /第 1 次尝试 · 本次失败.*第 2 次尝试 · 已完成/)
   assert.match(fold(b3).textContent, /第 1 次尝试 · 已中断/)
@@ -560,8 +619,867 @@ test('历史事件即使登记批次，仍按原序只展示已知轨迹', async
   const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
   view.mount(target, 'old')
   await settled()
-  const history = target.querySelector('.timeline')
-  assert.match(history.textContent, /#1.*读取首个资料.*b1.*#2.*读取另一份资料.*b2.*#3.*旧版本已发布/)
-  assert.equal(target.querySelector('.build-event-group'), null)
+  const history = target.querySelector('.build-history').querySelector('.build-event-group')
+  history.open = true
+  history.callbacks.toggle()
+  assert.match(history.querySelector('.timeline').textContent, /#1.*读取首个资料.*b1.*#2.*读取另一份资料.*b2.*#3.*旧版本已发布/)
+  assert.equal(target.querySelector('.build-batches'), null)
   assert.equal(connections.length, 0)
+})
+
+test('构建加工按事件移动，按资料筛查批次，并将解疑和整理保留为全库范围', async context => {
+  const { connections, timer } = browser(context)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const documents = Array.from({ length: 6 }, (_, i) => ({
+    doc_id: 'd' + (i + 1), name: '示例文档 ' + (i + 1), date: null,
+    synthetic: true, has_original: false, sha256: '',
+  }))
+  const first = legacyEvent('scope', 1, { phase: '规划', message: '计划已校验' })
+  const batch = (seq, id, ids) => legacyEvent('scope', seq, {
+    phase: '提取', agent: 'extractor', batch: id, tool: null,
+    attempt: 1, batch_state: 'started', doc_ids: ids, message: '实际批次启动',
+  })
+  context.mock.method(api, 'run', async () => ({
+    run: { ...run('scope', 'running'), phase: '规划' }, documents, plan: { steps: [] }, report: null,
+    events: [first], last_seq: 1,
+  }))
+  const path = () => target.querySelector('.build-stage-path')
+  const orb = () => path().querySelector('.orb')
+  const clickPin = index => path().querySelectorAll('.build-stage-pin')[index].callbacks.click()
+  const pane = () => target.querySelector('.build-phase-panel')
+  const choose = id => {
+    const select = target.querySelector('.build-process-source')
+    select.value = id
+    select.callbacks.change()
+  }
+
+  view.mount(target, 'scope')
+  await settled()
+  const liveOrb = orb()
+  assert.equal(orb().style.left, '0%')
+  assert.equal(target.querySelector('.build-replay-toggle').hidden, true)
+  connections[0].emit(batch(2, 'b1', ['d1', 'd2']))
+  connections[0].emit(batch(3, 'b2', ['d3']))
+  assert.equal(orb(), liveOrb)
+  assert.equal(orb().style.left, '20%')
+  assert.equal(orb().dataset.motion, 'idle')
+  await timer()
+  assert.equal(orb().dataset.motion, 'success')
+  assert.equal(orb().dataset.motionAnimated, 'true')
+  assert.match(pane().textContent, /批次 b1 · 执行中.*批次 b2 · 执行中/)
+  choose('d1')
+  assert.match(pane().textContent, /适用于整个批次.*批次 b1 · 执行中/)
+  assert.doesNotMatch(pane().textContent, /批次 b2/)
+  choose('d6')
+  assert.match(pane().textContent, /这份资料暂无可关联的阶段记录/)
+
+  connections[0].emit(legacyEvent('scope', 4, {
+    phase: '解疑', agent: 'resolver', doc_ids: [], message: '真正的全库解疑记录',
+  }))
+  assert.match(pane().textContent, /全库共享.*真正的全库解疑记录/)
+  const current = orb().style.left
+  clickPin(1)
+  assert.match(pane().textContent, /示例文档 6.*这份资料暂无可关联的阶段记录/)
+  assert.equal(orb().style.left, current)
+
+  const material = target.querySelector('.build-materials')
+  const materialRows = () => material.querySelector('.build-material-list').querySelectorAll('li')
+  assert.equal(materialRows().length, 5)
+  find(material, el => el.attributes['aria-label'] === '下一页').onclick()
+  assert.equal(materialRows().length, 1)
+  assert.match(material.textContent, /示例文档 6/)
+  materialRows()[0].querySelector('button').callbacks.click()
+  assert.equal(target.querySelector('.build-process-source').value, 'd6')
+  assert.equal(document.activeElement, target.querySelector('.build-process-source'))
+  view.unmount()
+  view.mount(target, 'scope')
+  assert.match(target.querySelector('.build-materials').textContent, /示例文档 6/)
+  assert.doesNotMatch(target.querySelector('.build-materials').textContent, /示例文档 1/)
+})
+
+test('长回放按阶段、拖动和序号定位，暂停后从目标继续，退出恢复终态', async context => {
+  const { connections, timer, timers } = browser(context)
+  let now = 100
+  context.mock.method(performance, 'now', () => now)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const id = 'long-replay'
+  const events = Array.from({ length: 5541 }, (_, i) => legacyEvent(id, i + 1, {
+    phase: i === 0 ? '规划' : i < 2099 ? '提取' : i < 5297 ? '核查' : i < 5540 ? '整理' : null,
+    status: i === 5540 ? 'ready' : 'running', message: `公开事件 ${i + 1}`,
+  }))
+  context.mock.method(api, 'run', async () => ({ run: { ...run(id, 'ready'), phase: null },
+    documents: [], plan: null, report: null, events, last_seq: events.length }))
+  view.mount(target, id)
+  await settled()
+  const panel = target.querySelector('.build-progress')
+  const click = label => find(panel, el => el.tag === 'button' && el.textContent === label).callbacks.click()
+  const slider = panel.querySelector('.build-replay-slider')
+  const number = panel.querySelector('.build-replay-number')
+  const pins = panel.querySelectorAll('.build-stage-pin')
+  click('回放过程')
+  assert.equal(slider.max, '5541')
+  assert.equal(pins[2].disabled, true)
+  pins[4].callbacks.click()
+  assert.equal(number.value, '5298')
+  assert.equal(panel.querySelector('.orb').style.left, '80%')
+  assert.equal(timers.size, 0)
+  slider.value = '2100'
+  slider.callbacks.input()
+  assert.match(panel.querySelector('.build-replay-event').textContent, /公开事件 2100$/)
+  slider.callbacks.change()
+  assert.equal(panel.querySelector('.orb').style.left, '60%')
+  click('继续')
+  now += 1500
+  await timer()
+  assert.equal(number.value, '3699')
+  assert.equal(panel.querySelector('.orb').style.left, '70%')
+  assert.equal(panel.querySelector('.build-stage-path').dataset.spinning, 'true')
+  number.reportValidity = () => Number(number.value) <= events.length
+  number.value = '5542'
+  click('跳转')
+  assert.equal(slider.value, '3699')
+  number.value = '5540'
+  click('跳转')
+  const beforePublish = parseFloat(panel.querySelector('.orb').style.left)
+  assert.ok(beforePublish > 80 && beforePublish < 95)
+  assert.equal(panel.querySelector('.build-finish').dataset.stageState, 'pending')
+  number.value = '5541'
+  number.callbacks.keydown({ key: 'Enter', preventDefault() {} })
+  assert.equal(slider.value, '5541')
+  assert.equal(timers.size, 0)
+  click('上一步')
+  assert.equal(number.value, '5540')
+  click('结束回放')
+  assert.equal(pins[2].disabled, false)
+  assert.equal(panel.querySelector('.build-replay-actions').hidden, true)
+  click('回放过程')
+  now += 12000
+  await timer()
+  assert.equal(number.value, '5541')
+  assert.equal(panel.querySelector('.build-stage-path').dataset.spinning, 'false')
+  assert.equal(connections.length, 0)
+})
+
+test('历史回放只消费已保存事件，失败到终项才动、取消全程不警示', async context => {
+  const { connections } = browser(context)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const history = (id, terminal) => [
+    legacyEvent(id, 1, { phase: '规划', message: '起始记录' }),
+    legacyEvent(id, 2, { phase: '核查', message: '实际核查，没有提取记录' }),
+    legacyEvent(id, 3, { status: terminal, phase: null, message: '终态回执' }),
+  ]
+  context.mock.method(api, 'run', async id => {
+    const status = id === 'failed-run' ? 'failed' : 'cancelled'
+    return { run: { ...run(id, status), phase: null }, documents: [], plan: null, report: null,
+      events: history(id, status), last_seq: 3 }
+  })
+  const process = () => target.querySelector('.build-progress')
+  const orb = () => process().querySelector('.orb')
+  const click = label => find(process(), el => el.tag === 'button' && el.textContent === label).callbacks.click()
+  const records = () => process().querySelector('.build-history').textContent
+
+  view.mount(target, 'failed-run')
+  await settled()
+  assert.equal(orb().dataset.motion, 'failed')
+  assert.equal(orb().dataset.motionAnimated, 'false')
+  click('回放过程')
+  assert.equal(orb().dataset.motion, 'idle')
+  assert.equal(orb().style.left, '0%')
+  assert.match(records(), /1 条/)
+  click('下一步')
+  assert.equal(orb().style.left, '60%')
+  assert.match(records(), /2 条/)
+  assert.equal(process().querySelectorAll('.build-stage-pin')[1].dataset.stageState, 'pending')
+  click('下一步')
+  assert.match(records(), /3 条/)
+  assert.equal(orb().dataset.motion, 'failed')
+  assert.equal(orb().dataset.motionAnimated, 'true')
+
+  view.mount(target, 'cancelled-run')
+  await settled()
+  assert.equal(orb().dataset.motion, 'stopped')
+  click('回放过程')
+  click('下一步')
+  click('下一步')
+  assert.equal(orb().dataset.motion, 'stopped')
+  assert.equal(orb().dataset.motionAnimated, 'false')
+  assert.equal(connections.length, 0)
+})
+
+test('终态补读失败保留已知构建详情，重试鲜活快照后恢复报告', async context => {
+  const { connections } = browser(context)
+  const target = new Element('main')
+  const observed = []
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update: item => observed.push(item.status),
+    showRun() {}, showVersion() {} }, {})
+  const id = 'terminal-retry'
+  const live = { run: { ...run(id, 'running'), phase: '整理' }, documents: [], plan: null, report: null,
+    last_seq: 1, events: [legacyEvent(id, 1, { phase: '整理', message: '实际整理记录' })] }
+  const terminalEvent = legacyEvent(id, 2, { status: 'ready', phase: null, message: '已确认发布' })
+  const terminal = {
+    ...live, run: { ...run(id, 'ready'), phase: null }, last_seq: 2, events: [...live.events, terminalEvent],
+    report: { expected: 3, covered: 3, failures: [], issues: [], checks: ['重试取回最终构建报告'] },
+  }
+  let reads = 0
+  context.mock.method(api, 'run', async () => {
+    reads += 1
+    if (reads === 2) throw new Error('终态详情暂时不可读')
+    return structuredClone(reads < 4 ? live : terminal)
+  })
+  const retry = () => find(target, el => el.tag === 'button' && el.textContent === '重试').callbacks.click()
+
+  view.mount(target, id)
+  await settled()
+  const process = target.querySelector('.build-progress')
+  connections[0].emit(terminalEvent)
+  await settled()
+  assert.match(target.textContent, /已发布.*终态详情暂时不可读/)
+  assert.equal(target.querySelector('.build-progress'), process)
+  assert.deepEqual(observed, ['running', 'ready'])
+
+  retry()
+  await settled()
+  assert.match(target.textContent, /读取的终态详情较旧/)
+  assert.equal(target.querySelector('.build-progress'), process)
+  retry()
+  await settled()
+  assert.match(target.textContent, /重试取回最终构建报告/)
+  assert.doesNotMatch(target.textContent, /终态详情暂时不可读|读取的终态详情较旧/)
+  assert.equal(target.querySelector('.build-progress'), process)
+  assert.equal(connections.length, 1)
+})
+
+test('手动读取取得终态后关闭旧连接并忽略在途恢复快照', async context => {
+  const { connections } = browser(context)
+  const target = new Element('main')
+  let dialogBody
+  const dialog = { show: (_, body) => { dialogBody = body }, close() {} }
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, dialog)
+  const id = 'snapshot-terminal'
+  const recovering = Promise.withResolvers()
+  const live = { run: { ...run(id, 'running'), phase: '核查' }, documents: [], plan: null, report: null,
+    last_seq: 1, events: [legacyEvent(id, 1, { phase: '核查', message: '核查中' })] }
+  const terminal = { ...live, last_seq: 2, run: { ...run(id, 'cancelled'), cancel_requested: true, phase: null },
+    events: [...live.events, legacyEvent(id, 2, { status: 'cancelled', phase: null, message: '已取消' })],
+    report: { expected: 2, covered: 1, failures: [], issues: [], checks: ['保留终态详情'] } }
+  let reads = 0
+  context.mock.method(api, 'run', async () => {
+    reads += 1
+    if (reads === 2) return recovering.promise
+    return structuredClone(reads === 1 ? live : terminal)
+  })
+  context.mock.method(api, 'cancel', async () => ({ ...live.run, cancel_requested: true }))
+
+  view.mount(target, id)
+  await settled()
+  const connection = connections[0]
+  connection.onerror()
+  await settled()
+  assert.match(target.textContent, /正在恢复构建连接/)
+
+  find(target, el => el.tag === 'button' && el.textContent === '取消构建').callbacks.click()
+  await find(dialogBody, el => el.tag === 'button' && el.textContent === '确认取消').callbacks.click()
+  assert.match(target.textContent, /已取消.*保留终态详情/)
+  assert.doesNotMatch(target.textContent, /正在恢复构建连接/)
+
+  recovering.resolve(structuredClone(live))
+  await settled()
+  assert.match(target.textContent, /已取消.*保留终态详情/)
+  assert.doesNotMatch(target.textContent, /正在恢复构建连接|构建状态待核实/)
+  assert.equal(connection.readyState, 2)
+  assert.equal(connections.length, 1)
+})
+
+test('解疑、整理与发布检查时橙线跟随球心，久等或失败都不占终点', async context => {
+  const { connections, timer, timers } = browser(context)
+  let now = 0
+  context.mock.method(performance, 'now', () => now)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const id = 'shared-phases'
+  const events = [legacyEvent(id, 1, { phase: '解疑', status: 'running' })]
+  context.mock.method(api, 'run', async () => ({
+    run: { ...run(id, events.at(-1).status), phase: events.at(-1).phase },
+    documents: [], plan: null, report: null, events: structuredClone(events), last_seq: events.length,
+  }))
+  view.mount(target, id)
+  await settled()
+  const emit = (phase, status = 'running') => {
+    events.push(legacyEvent(id, events.length + 1, { phase, status }))
+    connections[0].emit(events.at(-1))
+  }
+  const orb = target.querySelector('.build-stage-orb')
+  const fill = target.querySelector('.build-stage-fill')
+  const path = target.querySelector('.build-stage-path')
+  assert.equal(target.querySelector('.build-stage-beam').parentElement, fill)
+  assert.equal(path.dataset.flowing, 'true')
+  const position = () => parseFloat(orb.style.left)
+  const start = position()
+  now += 15 * 60 * 1000
+  await timer()
+  assert.ok(start < position() && position() < 60)
+  assert.equal(fill.style.width, orb.style.left)
+  emit('整理')
+  await timer()
+  await timer()
+  const entering = position()
+  now += 90 * 60 * 1000
+  await timer()
+  assert.ok(80 <= entering && entering < position() && position() < 100)
+  assert.equal(fill.style.width, orb.style.left)
+  emit('发布检查')
+  await timer()
+  assert.ok(position() > 80 && position() < 100)
+  assert.equal(fill.style.width, orb.style.left)
+  assert.equal(target.querySelector('.build-finish').dataset.stageState, 'pending')
+  emit(null, 'failed')
+  await settled()
+  assert.equal(orb.dataset.motion, 'failed')
+  assert.equal(fill.style.width, '80%')
+  assert.equal(fill.style.width, orb.style.left)
+  assert.equal(target.querySelector('.build-finish').dataset.stageState, 'pending')
+  assert.equal(path.dataset.flowing, 'false')
+  assert.equal(timers.size, 0)
+  view.unmount()
+})
+
+for (const status of ['ready', 'failed', 'cancelled']) {
+  test('整理槽位在途时按终态处理到达光效 · ' + status, async context => {
+    const { connections, timer } = browser(context)
+    const target = new Element('main')
+    const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+    const id = 'during-arrival'
+    const events = [
+      legacyEvent(id, 1, { phase: '核查', message: '已进入核查' }),
+      legacyEvent(id, 2, { phase: '整理', message: '已进入整理' }),
+      legacyEvent(id, 3, { status, phase: null, message: '终态回执' }),
+    ]
+    const snapshot = (terminal = false) => ({
+      run: { ...run(id, terminal ? status : 'running'), phase: terminal ? null : '核查' },
+      documents: [], plan: null, report: null, events: events.slice(0, terminal ? 3 : 1), last_seq: terminal ? 3 : 1,
+    })
+    let terminal = false
+    context.mock.method(api, 'run', async () => structuredClone(snapshot(terminal)))
+
+    view.mount(target, id)
+    await settled()
+    const orb = target.querySelector('.build-stage-orb')
+    const stagePath = target.querySelector('.build-stage-path')
+    connections[0].emit(events[1])
+    assert.equal(stagePath.dataset.rolling, 'true')
+    assert.equal(orb.style.left, '80%')
+    assert.equal(orb.dataset.motion, 'idle')
+    assert.equal(stagePath.dataset.flowing, 'true')
+
+    terminal = true
+    connections[0].emit(events[2])
+    await settled()
+    assert.equal(stagePath.dataset.flowing, 'false')
+    if (status === 'ready') {
+      assert.equal(stagePath.dataset.rolling, 'true')
+      assert.equal(orb.dataset.motion, 'idle')
+      await timer()
+      assert.equal(orb.dataset.motion, 'success')
+      assert.equal(orb.dataset.motionAnimated, 'true')
+      await timer()
+      assert.equal(orb.style.left, '100%')
+      assert.equal(target.querySelector('.build-finish').dataset.stageState, 'current')
+    } else {
+      assert.equal(orb.style.left, '80%')
+      assert.equal(stagePath.dataset.rolling, 'false')
+      assert.equal(orb.dataset.motion, status === 'failed' ? 'failed' : 'stopped')
+      assert.equal(orb.dataset.motionAnimated, String(status === 'failed'))
+    }
+  })
+}
+
+for (const mode of ['逐条订阅', '终态恢复快照']) {
+  test('连续真实阶段按序到达并各反光一次，跳过没有事件的槽位 · ' + mode, async context => {
+    const { connections, timers, timer } = browser(context)
+    const target = new Element('main')
+    const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+    const id = 'burst-stages'
+    const events = ['规划', '提取', '解疑', '整理'].map((phase, index) => legacyEvent(id, index + 1, {
+      status: 'running', phase, message: phase + '真实事件',
+    }))
+    const terminal = legacyEvent(id, 5, { status: 'ready', phase: null, message: '已发布' })
+    let ready = false
+    context.mock.method(api, 'run', async () => ({
+      run: { ...run(id, ready ? 'ready' : 'running'), phase: ready ? null : '规划' },
+      documents: [], plan: null, report: null, events: ready ? [...events, terminal] : [events[0]], last_seq: ready ? 5 : 1,
+    }))
+    view.mount(target, id)
+    await settled()
+    const orb = target.querySelector('.build-stage-orb')
+    assert.equal(orb.style.left, '0%')
+    assert.equal(timers.size, 0)
+    ready = true
+    if (mode === '逐条订阅') {
+      events.slice(1).forEach(event => connections[0].emit(event))
+      connections[0].emit(terminal)
+    } else connections[0].onerror()
+    await settled()
+
+    assert.equal(orb.style.left, '20%')
+    assert.equal(orb.dataset.motion, 'idle')
+    assert.equal(target.querySelector('.build-process-status').textContent, '构建已发布')
+    for (const [index, position] of ['20%', '40%', '80%', '100%'].entries()) {
+      await timer()
+      assert.equal(orb.style.left, position)
+      assert.equal(orb.dataset.motion, 'success')
+      assert.equal(orb.dataset.motionAnimated, 'true')
+      await timer()
+      if (index < 3) assert.equal(orb.dataset.motion, 'idle')
+    }
+    assert.equal(target.querySelectorAll('.build-stage-pin')[3].dataset.stageState, 'pending')
+    assert.equal(timers.size, 0)
+  })
+}
+
+test('减少动效与销毁会清理待播放轨迹，偏好恢复时从当前阶段继续', async context => {
+  const { connections, timers, motionListeners, reduceMotion } = browser(context)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const id = 'reduce-motion'
+  const event = (seq, phase) => legacyEvent(id, seq, { phase, message: phase + '事件' })
+  const starting = event(1, '规划')
+  context.mock.method(api, 'run', async () => ({
+    run: { ...run(id, 'running'), phase: '规划' }, documents: [], plan: null, report: null, events: [starting], last_seq: 1,
+  }))
+  view.mount(target, id)
+  await settled()
+  const orb = target.querySelector('.build-stage-orb')
+  const path = target.querySelector('.build-stage-path')
+  connections[0].emit(event(2, '提取'))
+  connections[0].emit(event(3, '解疑'))
+  assert.equal(timers.size, 1)
+  reduceMotion(true)
+  assert.equal(path.dataset.flowing, 'false')
+  assert.equal(timers.size, 0)
+  assert.equal(orb.style.left, '40%')
+  assert.equal(orb.dataset.motion, 'idle')
+  connections[0].emit(event(4, '核查'))
+  assert.equal(orb.style.left, '60%')
+  assert.equal(orb.dataset.motionAnimated, 'false')
+  reduceMotion(false)
+  assert.equal(path.dataset.flowing, 'true')
+  assert.equal(timers.size, 0)
+  connections[0].emit(event(5, '整理'))
+  assert.equal(timers.size, 1)
+  view.unmount()
+  assert.equal(path.dataset.flowing, 'false')
+  assert.equal(timers.size, 0)
+  assert.equal(motionListeners.size, 0)
+  assert.equal(orb.dataset.motion, 'idle')
+})
+
+test('历史逐条进退和阶段跳转即时定位，退出清理播放并恢复静止快照', async context => {
+  const { timers } = browser(context)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const id = 'replay-switch'
+  const events = ['规划', '提取', '解疑', '整理'].map((phase, index) => legacyEvent(id, index + 1, {
+    status: 'running', phase, message: phase + '真实事件',
+  }))
+  events.push(legacyEvent(id, 5, { status: 'ready', phase: null, message: '已发布' }))
+  context.mock.method(api, 'run', async () => ({
+    run: { ...run(id, 'ready'), phase: null }, documents: [], plan: null, report: null, events, last_seq: events.length,
+  }))
+  view.mount(target, id)
+  await settled()
+  const orb = target.querySelector('.build-stage-orb')
+  const path = target.querySelector('.build-stage-path')
+  const click = label => find(target, el => el.tag === 'button' && el.textContent === label).callbacks.click()
+  assert.equal(orb.style.left, '100%')
+  assert.equal(path.dataset.flowing, 'false')
+  assert.equal(timers.size, 0)
+  click('回放过程')
+  assert.equal(orb.style.left, '0%')
+  assert.equal(path.dataset.flowing, 'true')
+  click('下一步')
+  click('下一步')
+  assert.equal(timers.size, 0)
+  assert.equal(orb.style.left, '40%')
+  assert.equal(path.dataset.flowing, 'false')
+  click('上一步')
+  assert.equal(timers.size, 0)
+  assert.equal(orb.style.left, '20%')
+  path.querySelectorAll('.build-stage-pin')[2].callbacks.click()
+  assert.equal(orb.style.left, '40%')
+  click('继续')
+  assert.equal(timers.size, 1)
+  assert.equal(path.dataset.flowing, 'true')
+  click('结束回放')
+  assert.equal(timers.size, 0)
+  assert.equal(orb.style.left, '100%')
+  assert.equal(orb.dataset.motion, 'idle')
+  assert.equal(path.dataset.flowing, 'false')
+})
+
+test('解疑和整理回放按真实等待与工具权重推进，发布回执前保留距离', async context => {
+  const { timer, timers } = browser(context)
+  let now = 10
+  context.mock.method(performance, 'now', () => now)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const id = 'timed-replay'
+  const anchor = Date.UTC(2026, 11, 18)
+  const events = [
+    ['解疑', 0, null], ['解疑', 0, 'read_lines'], ['解疑', 0, 'edit_page'],
+    ['解疑', 0, 'write_page'], ['解疑', 0, 'finish'], ['解疑', 800_000, 'resolve_issue'],
+    ['整理', 1_000_000, null], ['整理', 1_000_000, 'edit_page'],
+    ['整理', 1_000_000, 'write_page'], ['发布检查', 1_800_000, null], [null, 2_000_000, null],
+  ].map(([phase, offset, tool], index) => legacyEvent(id, index + 1, {
+    status: phase === null ? 'ready' : 'running', phase, tool, at: new Date(anchor + offset).toISOString(),
+  }))
+  context.mock.method(api, 'run', async () => ({
+    run: { ...run(id, 'ready'), phase: null }, documents: [], plan: null, report: null, events, last_seq: events.length,
+  }))
+  view.mount(target, id)
+  await settled()
+  const panel = target.querySelector('.build-progress')
+  const path = panel.querySelector('.build-stage-path')
+  const fill = panel.querySelector('.build-stage-fill')
+  const orb = panel.querySelector('.build-stage-orb')
+  const slider = panel.querySelector('.build-replay-slider')
+  const position = () => parseFloat(orb.style.left)
+  const click = label => find(panel, el => el.tag === 'button' && el.textContent === label).callbacks.click()
+  const seek = seq => {
+    slider.value = String(seq)
+    slider.callbacks.change()
+  }
+
+  click('回放过程')
+  seek(3)
+  assert.equal(position(), 40)
+  click('下一步')
+  const afterTool = position()
+  assert.ok(afterTool > 40 && afterTool < 41)
+  seek(4)
+  assert.equal(position(), afterTool)
+  click('下一步')
+  assert.equal(position(), afterTool)
+  click('继续')
+  now += 750
+  await timer()
+  assert.equal(slider.value, '5')
+  const afterWait = position()
+  assert.ok(afterWait > afterTool && afterWait < 55)
+  now += 750
+  await timer()
+  assert.equal(slider.value, '5')
+  assert.ok(position() > afterWait && position() < 55)
+  const stopped = position()
+  click('暂停')
+  assert.equal(path.dataset.flowing, 'false')
+  assert.equal(position(), stopped)
+  assert.equal(timers.size, 0)
+
+  seek(8)
+  assert.equal(position(), 80)
+  click('下一步')
+  assert.ok(position() > 80 && position() < 81)
+  seek(10)
+  assert.ok(Math.abs(position() - 94.8) < 0.000001)
+  assert.equal(fill.style.width, orb.style.left)
+  assert.equal(panel.querySelector('.build-finish').dataset.stageState, 'pending')
+  click('继续')
+  now += 610
+  await timer()
+  assert.equal(slider.value, '11')
+  assert.equal(position(), 100)
+  assert.equal(path.dataset.flowing, 'false')
+  assert.equal(panel.querySelector('.build-finish').dataset.stageState, 'current')
+  view.unmount()
+  assert.equal(timers.size, 0)
+})
+
+test('历史提取和核查按计划内的成功回执去重，失败、未知批次和工具记录不推进批次', async context => {
+  const { timer } = browser(context)
+  let now = 0
+  context.mock.method(performance, 'now', () => now)
+  const target = new Element('main')
+  const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
+  const id = 'batch-replay'
+  const anchor = Date.UTC(2026, 11, 18)
+  const events = [
+    ['提取', 'extractor', 'b1', 'started', 0],
+    ['提取', 'extractor', 'b1', 'failed', 10],
+    ['提取', 'extractor', 'b1', 'succeeded', 20],
+    ['提取', 'extractor', 'b1', 'succeeded', 30],
+    ['提取', 'extractor', 'unknown', 'succeeded', 40],
+    ['核查', 'analyzer', 'b2', 'started', 100],
+    ['核查', 'analyzer', 'b2', undefined, 110],
+    ['核查', 'analyzer', 'b2', 'succeeded', 120],
+    ['整理', null, null, undefined, 200],
+    [null, null, null, undefined, 250],
+  ].map(([phase, agent, batch, batch_state, offset], index) => legacyEvent(id, index + 1, {
+    phase, agent, batch, batch_state, attempt: batch ? index + 1 : undefined,
+    tool: index === 6 ? 'read_lines' : null, status: phase === null ? 'ready' : 'running',
+    at: new Date(anchor + offset * 1000).toISOString(),
+  }))
+  const plan = {
+    steps: ['extractor', 'analyzer'].map(agent => ({ agent, task: '批次处理', inputs: ['b1', 'b2', 'b3'], depends_on: [] })),
+  }
+  context.mock.method(api, 'run', async () => ({
+    run: { ...run(id, 'ready'), phase: null }, documents: [], plan, report: null, events, last_seq: events.length,
+  }))
+  view.mount(target, id)
+  await settled()
+  const panel = target.querySelector('.build-progress')
+  const orb = panel.querySelector('.build-stage-orb')
+  const slider = panel.querySelector('.build-replay-slider')
+  const summary = panel.querySelector('.build-process-status')
+  const click = label => find(panel, el => el.tag === 'button' && el.textContent === label).callbacks.click()
+  click('回放过程')
+  assert.equal(orb.style.left, '20%')
+  now += 450
+  await timer()
+  assert.equal(slider.value, '2')
+  assert.equal(orb.style.left, '20%')
+  now += 900
+  await timer()
+  assert.equal(slider.value, '5')
+  assert.equal(orb.style.left, '25%')
+  assert.match(summary.textContent, /已完成 1 \/ 3 批/)
+  now += 2000
+  await timer()
+  assert.equal(slider.value, '7')
+  assert.equal(orb.style.left, '60%')
+  now += 600
+  await timer()
+  assert.equal(slider.value, '8')
+  assert.equal(orb.style.left, '65%')
+  assert.match(summary.textContent, /已完成 1 \/ 3 批/)
+  view.unmount()
+})
+
+function uploadHost(runs, current = null) {
+  return { runs, allRuns: runs, library: () => ({ library_id: 'book', name: '合成知识库', archived: false,
+    current_run_id: current, run_ids: runs().map(item => item.run_id) }), refresh: async () => {},
+  update() {}, showRun() {}, showVersion() {} }
+}
+
+function clickUpload(form, label) {
+  return find(form, element => element.tag === 'button' && element.textContent === label).callbacks.click()
+}
+
+function uploadDialog() {
+  return {
+    clicks: 0,
+    show(title, form) {
+      this.close()
+      this.title = title
+      this.form = form
+      form.isConnected = true
+      const file = find(form, element => element.type === 'file')
+      if (file) file.click = () => { this.clicks++ }
+    },
+    close() { if (this.form) this.form.isConnected = false },
+    files(...files) {
+      const picker = find(this.form, element => element.type === 'file')
+      picker.files = files
+      picker.callbacks.change()
+      assert.equal(picker.value, '')
+    },
+    confirm() {
+      const confirm = find(this.form.querySelector('.outbound'), element => element.type === 'checkbox')
+      assert.equal(Boolean(confirm.checked), false)
+      confirm.checked = true
+      confirm.callbacks.change()
+    },
+    send() { return this.form.callbacks.submit({ preventDefault() {} }) },
+  }
+}
+
+test('上传入口锁定当前库，取消文件对话框可重选，案例与上传清单各自保留', async context => {
+  browser(context)
+  const builds = context.mock.method(api, 'build', async () => run('accepted-upload', 'queued'))
+  const cases = context.mock.method(api, 'samples', async () => [{ sample_id: 'trial', name: '合成案例',
+    documents: [{ name: '案例资料.txt' }] }])
+  const dialog = uploadDialog()
+  const view = new Builds(uploadHost(() => []), dialog)
+  view.upload()
+  const { form } = dialog
+  assert.equal(dialog.title, '上传文档')
+  assert.equal(dialog.clicks, 1)
+  assert.equal(form.querySelector('.build-upload-target').disabled, true)
+  assert.match(form.querySelector('.build-upload-target').textContent, /合成知识库/)
+  const input = find(form, element => element.type === 'file')
+  assert.equal(input.hidden, true)
+  assert.equal(input.multiple, true)
+  assert.equal(input.accept, '.txt,.md,.csv')
+  clickUpload(form, '选择文件')
+  assert.equal(dialog.clicks, 2)
+
+  const first = new File(['甲'], '同名公告.txt')
+  const second = new File(['乙'], '同名公告.TXT')
+  dialog.files(first, second)
+  assert.match(form.textContent, /同名公告.TXT 已在新增清单中/)
+  assert.match(form.querySelector('.outbound').textContent, /1 份新增文件/)
+  assert.doesNotMatch(form.querySelector('.outbound').textContent, /同名公告/)
+  clickUpload(form, '添加示例资料')
+  await settled()
+  assert.equal(cases.mock.callCount(), 1)
+  const sample = form.querySelectorAll('select').at(-1)
+  sample.value = 'trial'
+  sample.callbacks.change()
+  assert.match(form.querySelector('.build-upload-list').textContent, /案例资料/)
+  clickUpload(form, '返回上传文档')
+  assert.match(form.querySelector('.build-upload-list').textContent, /同名公告.txt/)
+  await dialog.send()
+  assert.equal(builds.mock.callCount(), 0)
+  dialog.confirm()
+  await dialog.send()
+  assert.deepEqual(builds.mock.calls[0].arguments[0], { confirmed: true, files: [first] })
+  assert.equal(builds.mock.calls[0].arguments[2], 'book')
+})
+
+test('当前基础版本全量保留，删后再选同名仍须确认替换，撤销后整单重新确认', async context => {
+  browser(context)
+  const previous = run('base', 'ready')
+  const receipt = Promise.withResolvers()
+  const lookup = context.mock.method(api, 'run', () => receipt.promise)
+  const builds = context.mock.method(api, 'build', async () => run('accepted-append', 'queued'))
+  let list = [previous]
+  const shown = []
+  const host = { ...uploadHost(() => list, previous.run_id), showRun: id => shown.push(id) }
+  const dialog = uploadDialog()
+  const view = new Builds(host, dialog)
+  view.upload(previous.run_id)
+  const { form } = dialog
+  assert.equal(dialog.title, '添加文档')
+  assert.equal(dialog.clicks, 1)
+  assert.deepEqual(lookup.mock.calls[0].arguments, ['base'])
+  const added = new File(['模拟'], '新增.csv')
+  dialog.files(added)
+  const confirm = find(form.querySelector('.outbound'), el => el.type === 'checkbox')
+  assert.equal(confirm.disabled, true)
+  const documents = [{ doc_id: 'd1', name: '公告甲.txt' }, { doc_id: 'd2', name: '公告乙.txt' }]
+  receipt.resolve({ run: previous, documents })
+  await settled()
+  assert.equal(confirm.disabled, false)
+  assert.equal(confirm.checked, false)
+  const remove = name => find(form, item => item.attributes['aria-label'] === '移除 ' + name).callbacks.click()
+  remove('公告甲.txt')
+  assert.match(form.textContent, /移除 1/)
+  const replacement = new File(['替换正文'], '公告甲.TXT')
+  dialog.files(replacement)
+  assert.match(form.textContent, /替换仅影响新版本/)
+  assert.equal(confirm.disabled, true)
+  await dialog.send()
+  assert.equal(builds.mock.callCount(), 0)
+  clickUpload(form, '跳过')
+  assert.match(form.textContent, /移除 1/)
+  dialog.files(replacement)
+  clickUpload(form, '确认替换')
+  dialog.confirm()
+  clickUpload(form, '撤销替换')
+  assert.equal(confirm.checked, false)
+  assert.match(form.textContent, /保留 2/)
+  dialog.files(replacement)
+  clickUpload(form, '确认替换')
+  dialog.confirm()
+  await dialog.send()
+  assert.deepEqual(builds.mock.calls[0].arguments[0], {
+    confirmed: true, base_run_id: 'base', keep_ids: ['d2'], files: [added, replacement],
+  })
+  assert.equal(await builds.mock.calls[0].arguments[0].files[1].text(), '替换正文')
+  assert.deepEqual(documents.map(doc => doc.doc_id), ['d1', 'd2'])
+
+  list = [previous, run('current', 'running')]
+  view.upload(previous.run_id)
+  assert.deepEqual(shown, ['accepted-append', 'current'])
+  assert.equal(dialog.clicks, 1)
+})
+
+test('不同基础版本保留独立草稿，延迟返回只加载其归属版本，关闭后丢弃', async context => {
+  browser(context)
+  const old = { ...run('old', 'ready'), created_at: '2026-01-01' }
+  const latest = { ...run('latest', 'ready'), created_at: '2026-02-01' }
+  const delayed = Promise.withResolvers()
+  context.mock.method(api, 'run', async id => id === 'old' ? delayed.promise : ({ run: latest,
+    documents: [{ doc_id: 'd1', name: '最新资料.txt' }] }))
+  const dialog = uploadDialog()
+  const view = new Builds(uploadHost(() => [old, latest], latest.run_id), dialog)
+  view.upload()
+  await settled()
+  const { form } = dialog
+  const base = form.querySelectorAll('select')[1]
+  const switchTo = id => { base.value = id; base.callbacks.change() }
+  dialog.files(new File(['仅新版'], '新版追加.txt'))
+  dialog.confirm()
+  switchTo('old')
+  assert.match(form.textContent, /之后版本的资料变更不会自动带入/)
+  dialog.files(new File(['仅历史版'], '历史版追加.txt'))
+  switchTo('latest')
+  delayed.resolve({ run: old, documents: [{ doc_id: 'd2', name: '历史资料.txt' }] })
+  await settled()
+  assert.match(form.querySelector('.build-upload-list').textContent, /新版追加.txt/)
+  assert.doesNotMatch(form.querySelector('.build-upload-list').textContent, /历史/)
+  assert.equal(find(form.querySelector('.outbound'), el => el.type === 'checkbox').checked, false)
+  switchTo('old')
+  assert.match(form.querySelector('.build-upload-list').textContent, /历史版追加.txt.*历史资料.txt/)
+  assert.doesNotMatch(form.querySelector('.build-upload-list').textContent, /新版追加.txt/)
+  dialog.close()
+  view.upload()
+  await settled()
+  assert.doesNotMatch(dialog.form.querySelector('.build-upload-list').textContent, /追加.txt/)
+})
+
+test('回执不明锁定原弹窗，只有在同库重新核对历史后才允许发起新动作', async context => {
+  browser(context)
+  const builds = context.mock.method(api, 'build', async () => { throw new ApiError(0, null) })
+  const show = []
+  const host = { ...uploadHost(() => []), showRun: id => show.push(id) }
+  const dialog = uploadDialog()
+  const view = new Builds(host, dialog)
+  view.upload()
+  const file = new File(['合成资料'], '样例.txt')
+  dialog.files(file)
+  dialog.confirm()
+  await dialog.send()
+  assert.match(dialog.form.textContent, /回执待核实/)
+  await dialog.send()
+  assert.equal(builds.mock.callCount(), 1)
+  clickUpload(dialog.form, '查看构建记录')
+  assert.deepEqual(show, [''])
+  view.upload()
+  dialog.files(file)
+  dialog.confirm()
+  await dialog.send()
+  assert.equal(builds.mock.callCount(), 1)
+  const acknowledge = find(dialog.form, element => element.type === 'checkbox')
+  acknowledge.checked = true
+  acknowledge.callbacks.change()
+  await dialog.send()
+  assert.equal(builds.mock.callCount(), 2)
+  assert.notEqual(builds.mock.calls[1].arguments[1], builds.mock.calls[0].arguments[1])
+})
+test('构建受理前关闭弹窗仍取得真实终态，且不抢回工作空间', async context => {
+  browser(context)
+  const receipt = Promise.withResolvers()
+  context.mock.method(api, 'build', () => receipt.promise)
+  const observed = []
+  const host = { ...uploadHost(() => []), update: value => observed.push(value.status),
+    showRun: () => assert.fail('用户已离开弹窗') }
+  const dialog = uploadDialog()
+  const view = new Builds(host, dialog)
+  const id = 'accepted-after-close'
+  const read = context.mock.method(api, 'run', async () => ({
+    run: run(id, 'ready'), events: [], last_seq: 0, documents: [],
+  }))
+  view.upload()
+  dialog.files(new File(['合成正文'], '制度.txt'))
+  dialog.confirm()
+  const pending = dialog.send()
+  dialog.close()
+  receipt.resolve(run(id, 'queued'))
+  await pending
+  await settled()
+  assert.equal(read.mock.callCount(), 1)
+  assert.deepEqual(observed, ['queued', 'ready'])
 })

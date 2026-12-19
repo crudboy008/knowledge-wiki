@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass
-from typing import Literal, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 from ..domain.materials import BuildError
 
@@ -18,6 +18,8 @@ class PublishedPage:
     markdown: str  # 通过发布摘要核对的中文正文。
     links: tuple[str, ...]  # 本版已登记的关联页编号。
     citations: tuple[str, ...]  # 本版与正文相符的引用编号，保持出现顺序。
+    description: str | None = None  # 版本原有的页面用途，不推测摘要。
+    split_pages: tuple[str, ...] = ()  # 已登记的拆分来源或去向。
 
 
 class PageLink(TypedDict):
@@ -25,12 +27,16 @@ class PageLink(TypedDict):
     title: str  # 页面中文标题。
     category: str  # 页面中文分类。
     snippet: str | None  # 搜索命中附近的中文片段，目录与详情为空。
+    description: NotRequired[str]  # 页面用途说明，旧档未登记时省略。
 
 
 class Page(TypedDict):
     page: PageLink  # 当前页面信息。
     markdown: str  # 知识正文，渲染前须净化。
     links: list[PageLink]  # 同版本的交叉跳转入口。
+    aliases: list[str]  # 当前知识页已登记的别名。
+    backlinks: list[PageLink]  # 同版本的实际入链。
+    split_pages: list[PageLink]  # 同版本的已知拆分关系。
     citations: list[str]  # 可回查的同版本引用编号。
 
 
@@ -74,7 +80,10 @@ class PublishedReading(Protocol):
 
 
 def _link(page: PublishedPage, snippet: str | None = None) -> PageLink:
-    return {"page_id": page.page_id, "title": page.title, "category": page.category, "snippet": snippet}
+    item: PageLink = {"page_id": page.page_id, "title": page.title, "category": page.category, "snippet": snippet}
+    if page.description:
+        item["description"] = page.description
+    return item
 
 
 def _snippet(page: PublishedPage, keyword: re.Pattern[str]) -> str | None:
@@ -113,6 +122,10 @@ class ReadingService:
         return {
             "page": _link(page), "markdown": page.markdown,
             "links": [_link(by_id[target]) for target in page.links], "citations": list(page.citations),
+            "aliases": list(page.aliases),
+            "backlinks": [_link(other) for other in by_id.values()
+                          if other.page_id != page_id and page_id in other.links],
+            "split_pages": [_link(by_id[target]) for target in page.split_pages if target in by_id and target != page_id],
         }
 
     def citation(self, run_id: str, cid: str) -> Evidence:

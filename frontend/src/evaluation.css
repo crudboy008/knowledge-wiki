@@ -1,0 +1,64 @@
+#app .exam .pack{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:19px 4px;text-align:left;border-bottom:1px solid var(--line);border-radius:0;flex-wrap:wrap}
+#app .exam .pack small{display:block;margin-top:5px}
+#app .exam .pack b{font-size:17px;font-weight:500}
+#app .exam .pack .tag{white-space:nowrap}
+#app .exam nav{margin:16px 0 10px}
+#app .exam .entry-link{display:block;text-decoration:none;color:inherit;overflow-wrap:anywhere;border-bottom:1px solid var(--line);padding:13px 0}
+#app .exam .entry-link:hover{color:var(--rust)}
+#app .exam .split{display:grid;grid-template-columns:minmax(185px,36%) minmax(0,1fr);gap:24px;margin-top:14px}
+#app .exam .question-list{max-height:62vh;overflow:auto;padding-right:6px}
+#app .exam .question-list button{display:block;width:100%;text-align:left;font-size:14px;padding:10px;border-bottom:1px solid var(--line)}
+#app .exam .question-list button small{display:block;margin:0 0 4px}
+#app .exam .question-list button span{display:block;white-space:normal;overflow-wrap:anywhere}
+#app .exam .panel{margin:0;padding:17px 19px;overflow-wrap:anywhere;align-self:start}
+#app .exam .pre{white-space:pre-wrap;font-size:14px}
+#app .exam h3{font-size:14px;margin:16px 0 5px}
+#app .exam .filters{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 8px}
+#app .exam details{margin:10px 0}
+#app .exam .muted{margin:4px 0}
+#app .exam .criteria{margin:22px 0}
+#app .exam .criteria summary{font-size:15px}
+#app .exam .criteria p{line-height:1.8}
+#app .exam .tabnum{font-variant-numeric:tabular-nums}
+#app .exam .letters{font-size:12px;letter-spacing:.4px;color:#716c65}
+#app .exam .qcount{font-size:13px;color:var(--rust)}
+#app .exam .pack-logo{display:inline-flex;align-items:center;gap:12px;flex:1;min-width:min(245px,100%)}
+#app .exam .pack-logo svg{margin:0;color:var(--rust);height:22px;width:22px;flex:none}
+#app .exam .reports-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:28px 0 6px}
+#app .exam .reports-title h2{margin:0}
+#app .exam .entry-link .row{justify-content:space-between;font-size:15px;flex-wrap:wrap;gap:4px 12px}
+#app .exam .entry-link small{display:block;margin-top:4px}
+#app .exam .entry-link .rust{font-size:14px}
+#app .exam .standards{border-block:1px solid var(--line);padding:12px 0}
+#app .exam .standards ol{padding-left:22px;margin:6px 0}
+#app .exam .standards li{font-size:14px;margin-bottom:10px}
+#app .exam .standards .link{padding:2px 7px 0 0;font-size:13px}
+#app .exam .standards p{margin:7px 0;font-size:14px}
+@media(max-width:420px){#app .exam .entry-link .row{font-size:14px}#app .exam .entry-link .rust{font-size:12px}}
+#app .exam summary{cursor:pointer;color:var(--rust);font-size:14px}
+#app .exam nav {display:flex;flex-wrap:wrap;gap:6px;padding:4px 2px 10px;border-bottom:1px solid var(--line)}
+#app .exam nav button{font-size:14px;color:var(--muted);padding:8px 16px;border-radius:10px;min-height:40px;border:0}
+#app .exam nav button.active{background:var(--accent-soft);color:var(--accent-hover);font-weight:600;border-radius:10px}
+#app .exam .question-list .chosen{color:var(--accent-hover);background:var(--accent-soft)}
+#app .exam .line span{min-width:0;overflow-wrap:anywhere}
+#app .exam .filters select{font-size:14px;min-height:40px;height:auto;line-height:1.5;padding:6px 30px 6px 10px;border:1px solid #dbd8ce;border-radius:9px;background-color:var(--paper)}
+#app .exam .filters input{min-width:0;flex:1}
+#app .exam .step{margin-top:18px}
+#app .exam .pills{display:flex;flex-wrap:wrap;gap:5px;margin:9px 0 12px}
+#app .exam a.link:not(.entry-link){display:inline-block;margin:4px 12px 4px 0;font-size:14px;text-decoration:none}
+#app .exam a.link:hover{text-decoration:underline;text-underline-offset:4px}
+#app .exam .ok{color:#426649;background:#e9efe6}
+#case-view{scroll-margin-top:12px}
+dialog .exam h3{font-size:15px;margin-bottom:3px}
+dialog .pre{white-space:pre-wrap;overflow-wrap:anywhere}
+dialog .exam .link{font-size:14px;margin-right:5px}
+
+@media(max-width:720px){
+#app .exam .split{grid-template-columns:1fr;gap:13px}
+#app .question-list{max-height:195px}
+#app .exam .panel{padding:13px}
+#app .exam .filters input[type=search]{flex-basis:220px}
+#app .exam .filters select{flex:1 0 140px}
+}
+
+.topbar .evaluation-scope { max-width: none; }

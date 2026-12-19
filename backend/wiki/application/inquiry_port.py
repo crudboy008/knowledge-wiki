@@ -1,9 +1,9 @@
 """一次只读问答的边界。模型执行只接收本侧可见信息，服务统一提交终态。"""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, TypeAlias
+from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict
 from uuid import uuid4
 
 from .reader import Evidence
@@ -12,6 +12,8 @@ Mode = Literal["wiki", "raw"]  # 知识侧、原文侧。
 InquiryObserver: TypeAlias = Callable[[str, dict[str, object]], None]  # 单次执行的只读诊断事件出口。
 # 新回答只报告引文是否可核验，保留旧版的五种证据判定以便读取旧结果。
 Judgment = Literal["cited", "unverified", "supported", "partial", "conflict", "missing", "clarify"]
+HISTORY_TURNS = 3  # 当前会话允许供知识侧补全指代的最近用户提问数。
+_HISTORY_CHARS = 1600  # 历史用户提问的总字符数，不含本轮用户问题。
 
 
 @dataclass(frozen=True)
@@ -21,7 +23,7 @@ class InquiryIdentity:
     run_id: str  # 已发布知识版本编号。
     chat_id: str  # 本次提问所在的会话编号。
     turn_no: int  # 会话内的轮次，从一开始。
-    mode: Mode  # 执行侧，独立银行评测只观察知识侧。
+    mode: Mode  # 本次实际发起的执行侧。
     stream_id: str  # 单次执行流编号。
     request_id: str  # 与终态错误共用的追踪号。
 
@@ -29,9 +31,28 @@ class InquiryIdentity:
 ObserverFactory: TypeAlias = Callable[[InquiryIdentity], InquiryObserver | None]  # 仅隔离评测进程注入。
 
 
+class RetrievalEvent(TypedDict):
+    title: str  # 本次实际发生的查读动作或回执。
+    detail: str  # 已脱敏纯文本，按实际记录呈现。
+    call_id: NotRequired[str]  # 可安全展示的上游工具调用编号。
+
+
 @dataclass(frozen=True)
 class HistoryTurn:
     question: str  # 同会话已有明确知识回答的用户原始提问，只用于补全指代。
+
+
+def bounded_history(turns: Sequence[HistoryTurn]) -> tuple[HistoryTurn, ...]:
+    """按从旧到新的顺序保留预算内连续的近期原句，完整长度计入预算。"""
+    selected: list[HistoryTurn] = []
+    remaining = _HISTORY_CHARS
+    for turn in reversed(turns[-HISTORY_TURNS:]):
+        size = len(turn.question)
+        if size > remaining or not turn.question.strip():
+            break
+        selected.append(turn)
+        remaining -= size
+    return tuple(reversed(selected))
 
 
 @dataclass

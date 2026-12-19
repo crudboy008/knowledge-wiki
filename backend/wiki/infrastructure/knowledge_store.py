@@ -10,7 +10,10 @@ from threading import RLock
 
 from ..application.build_ports import ReleaseEvidence
 from ..model_route import ROUTE_LABEL
-from ..domain.materials import BuildError, PreparedRun, RunRecord, SourceInput, UncheckedRange, digest, doc_summary
+from ..domain.materials import (
+    DEFAULT_LIBRARY_ID, BuildError, PreparedRun, RunRecord, SourceInput, UncheckedRange, digest, doc_summary,
+)
+from .library_repository import require_active_library, require_active_run, run_library
 from .page_manifest import verify_release
 from .material_files import (
     SourceManifest, json_bytes, published_digest, read_source, read_verified, run_directory,
@@ -183,23 +186,61 @@ class KnowledgeStore:
         with self._lock:
             return self.find_run(self._connection, run_id)
 
+    def require_active_run(self, run_id: str) -> None:
+        with self._lock:
+            require_active_run(self._connection, run_id)
+
+    def trace_package(self, run_id: str) -> tuple[RunRecord, dict[str, str]]:
+        """以同一连接的只读查询取得构建状态和三个追溯清单的登记摘要。"""
+        with self._lock:
+            require_active_run(self._connection, run_id)
+            run = self.find_run(self._connection, run_id)
+            row = self._connection.execute(
+                "SELECT sources_sha256,batches_sha256 FROM run_packages WHERE run_id=?", (run_id,),
+            ).fetchone()
+            if run.finished_at is None or row is None or not all(row):
+                return run, {}
+            files: dict[str, str] = {"sources.json": row[0], "batches.json": row[1]}
+            if run.status == "ready":
+                published = self._connection.execute(
+                    "SELECT sha256 FROM published_files WHERE run_id=? AND relative_path='pages.json'", (run_id,),
+                ).fetchone()
+                if published is not None:
+                    files["pages.json"] = published[0]
+            return run, files
+
+    def trace_page_digests(self, run_id: str) -> dict[str, str]:
+        """追溯索引首次读取时取得冻结的发布页摘要。"""
+        with self._lock:
+            return dict(self._connection.execute(
+                "SELECT relative_path,sha256 FROM published_files WHERE run_id=? AND relative_path LIKE 'wiki/%'", (run_id,),
+            ))
+
     def list_runs(self) -> tuple[RunRecord, ...]:
         with self._lock:
             query = "SELECT * FROM runs ORDER BY created_at DESC, run_id DESC"
             return tuple(_run_record(row, self._unchecked.get(row["run_id"], ()))
                          for row in self._connection.execute(query))
 
+    def require_active_library(self, library_id: str) -> None:
+        with self._lock:
+            require_active_library(self._connection, library_id)
+
     def reserve(
         self, run_id: str, version_name: str | None,
         prepare: Callable[[Callable[[str], dict[str, SourceInput]]], PreparedRun],
+        *, library_id: str = DEFAULT_LIBRARY_ID,
     ) -> tuple[RunRecord, PreparedRun]:
         """在串行写事务中复用已发布资料并登记排队任务和输入快照。"""
         try:
             with self.transaction() as connection:
+                require_active_library(connection, library_id)
                 if connection.execute("SELECT 1 FROM runs WHERE status IN ('queued','running')").fetchone():
                     raise BuildError(409, "BUSY", "已有构建占用执行名额。")
 
                 def lookup(base_run_id: str) -> dict[str, SourceInput]:
+                    if run_library(connection, base_run_id) != library_id:
+                        raise BuildError(409, "STATE_CHANGED", "构建只能复用本知识库的版本。")
                     manifest, sources = self.published_sources(connection, base_run_id)
                     return {entry.doc_id: source for entry, source in zip(manifest.documents, sources, strict=True)}
 
@@ -209,6 +250,7 @@ class KnowledgeStore:
                     "INSERT INTO runs (run_id,status,version_name,created_at) VALUES (?,'queued',?,?)",
                     (run_id, version_name, created_at),
                 )
+                connection.execute("INSERT INTO library_run_membership VALUES (?,?)", (run_id, library_id))
                 run = self.find_run(connection, run_id)
                 connection.execute(
                     "INSERT INTO run_packages (run_id,confirmed_at,destination) VALUES (?,?,?)",
@@ -374,5 +416,9 @@ class KnowledgeStore:
             if row is None:
                 raise BuildError(409, "STATE_CHANGED", "构建状态已经改变，无法提交发布。")
             self._register_keys(connection, run_id)
+            connection.execute(
+                "UPDATE libraries SET current_run_id=? WHERE library_id=? AND current_run_id IS NULL",
+                (run_id, run_library(connection, run_id)),
+            )
             self._unchecked[run_id] = unchecked
             return _run_record(row, unchecked)

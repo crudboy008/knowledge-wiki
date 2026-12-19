@@ -1,0 +1,37 @@
+.answer-logo { display: inline-flex; flex: 0 0 24px; width: 24px; height: 24px; }
+.answer-label .orb { flex: 0 0 24px; width: 24px; height: 24px; }
+.answer-clock {
+  display: flex;
+  gap: clamp(4px, 1.5vw, 14px);
+  align-items: baseline;
+  white-space: nowrap;
+  font-size: clamp(10px, 2.6vw, 12px);
+  font-variant-numeric: tabular-nums;
+}
+.answer-usage { overflow: hidden; text-overflow: ellipsis; }
+.answer-trace { margin: 5px 0 9px; font-size: 13px; }
+.answer-trace > summary { color: var(--muted); cursor: pointer; }
+.answer-trace-nodes {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 5px;
+  max-height: min(28vh, 12rem);
+  margin: 8px 0 4px;
+  padding: 3px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.answer-trace-nodes .chip {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.answer-trace-nodes .chip[aria-expanded="true"] { background: #efe9e0; color: #79432e; }
+.answer-trace-events { margin-block: 7px; }
+.answer-trace-events summary { cursor: pointer; }
+.answer-trace-events li { padding-block: 4px; }
+.answer-trace-events li::before { top: 11px; }
+.retrieval-call { display: block; margin: 3px 0; }
+.chat-question { white-space: pre-wrap; overflow-wrap: anywhere; }

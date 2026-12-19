@@ -640,7 +640,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self._configure_route(LEGACY_MODEL)
 
         async def handle(request: httpx.Request) -> httpx.Response:
-            self.assertEqual(str(request.url), "http://127.0.0.1:3425/v1/chat/completions")
+            self.assertEqual(str(request.url), "http://127.0.0.1:9427/v1/chat/completions")
             self.assertNotIn("Authorization", request.headers)
             body = json.loads(request.content)
             self.assertEqual(body["model"], LEGACY_MODEL)

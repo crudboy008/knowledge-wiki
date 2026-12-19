@@ -1,4 +1,6 @@
-"""按银行制度评测交接约定，通过独立服务执行一次构建和逐题知识问答。"""
+"""从评测包读取正文和题目，通过独立服务执行逐题知识问答。"""
+
+from __future__ import annotations
 
 import json
 import os
@@ -12,15 +14,20 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import sleep
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 
+from scripts.bank_evidence import require_evidence, source_version
+
 from backend.wiki.domain.materials import digest
 from backend.wiki.domain.preparation import normalize, text_lines
 from backend.wiki.infrastructure.material_files import SourceManifest, read_source, run_directory
+
+if TYPE_CHECKING:
+    from scripts.bank_pack import EvaluationPack
 
 if sys.platform == "win32":
     import msvcrt
@@ -28,9 +35,6 @@ else:
     import fcntl
 
 
-_BENCHMARK = Path(__file__).resolve().parents[1] / "benchmarks" / "银行制度14份81题"
-_SOURCE_COUNT = 14  # 本组正文份数，按选材清单。
-_QUESTION_COUNT = 81  # 本组题数，按裁判手册。
 _BUILD_ACTIVE = {"queued", "running"}  # 排队、执行中。
 _BUILD_TERMINAL = {"ready", "failed", "incomplete", "cancelled"}  # 已发布、失败、未完成、已取消。
 _ANSWER_ACTIVE = {"queued", "running"}  # 排队、执行中。
@@ -140,28 +144,13 @@ def _identifier(value: Any) -> str:
     return value
 
 
-def _inputs() -> tuple[list[_InputDocument], list[_Question]]:
-    source_dir = _BENCHMARK / "仅正文-Markdown-14份"
-    documents = []
-    for path in sorted(source_dir.glob("*.md")):
-        code, _, _ = path.name.partition("_")
-        if not re.fullmatch(r"A[0-9]{2}", code) or not path.is_file() or path.is_symlink():
-            raise EvaluationPaused("正文目录包含不可核对的制度文件。")
-        documents.append(_InputDocument(code, path.name, path.read_bytes()))
-    if len(documents) != _SOURCE_COUNT or len({item.source_code for item in documents}) != _SOURCE_COUNT:
-        raise EvaluationPaused("正文件数或唯一制度号与选材清单不一致。")
-
-    questions = []
-    for line in (_BENCHMARK / "盲测问题.jsonl").read_text(encoding="utf-8").splitlines():
-        item = _object(json.loads(line))
-        case_id, question = item.get("案例编号"), item.get("测试问题")
-        if not (isinstance(case_id, str) and re.fullmatch(r"[A-Z]+-[0-9]{3}", case_id)
-                and isinstance(question, str) and question.strip() and item.keys() == {"案例编号", "测试问题"}):
-            raise EvaluationPaused("盲测题记录与输入契约不一致。")
-        questions.append(_Question(case_id, question))
-    if len(questions) != _QUESTION_COUNT or len({item.case_id for item in questions}) != _QUESTION_COUNT:
-        raise EvaluationPaused("题量或唯一案例编号与评测交接不一致。")
-    return documents, questions
+def _inputs(suite: EvaluationPack) -> tuple[list[_InputDocument], list[_Question]]:
+    """只取被测应用允许接收的正文和原题。"""
+    documents = [
+        _InputDocument(name.split("_", 1)[0], name, content)
+        for name, content in sorted(suite.documents.items())
+    ]
+    return documents, [_Question(case_id, question) for case_id, question in suite.questions.items()]
 
 
 @contextmanager
@@ -216,16 +205,17 @@ def _document_rows(detail: dict[str, Any], documents: list[_InputDocument]) -> d
             raise EvaluationPaused("发布版本的资料文件名或摘要无效。")
         key = (name, checksum)
         if key not in submitted or key in identified or doc_id in mapping:
-            raise EvaluationPaused("服务登记的资料集合与本轮上传集合不一致。")
+            raise EvaluationPaused("服务登记的资料集合与本轮评测正文不一致。")
         identified.add(key)
         mapping[doc_id] = submitted[key]
     if identified != submitted.keys():
-        raise EvaluationPaused("服务登记缺少本轮上传的资料。")
+        raise EvaluationPaused("服务登记缺少本轮评测正文。")
     return mapping
 
 
 def _build(
     client: httpx.Client, root: Path, documents: list[_InputDocument], *, resume: bool,
+    version_label: str = "银行制度评测首轮",
 ) -> tuple[str, dict[str, _InputDocument]]:
     journal = root / "构建提交.json"
     listed = [_object(row) for row in _array(_api(client, "GET", "/runs"))]
@@ -245,7 +235,7 @@ def _build(
             "记录状态": "提交前已留痕",
             "尝试时间": _now(),
             "动作去重键": action_key,
-            "版本名": f"银行制度评测首轮 {action_key[:12]}",
+            "版本名": f"{version_label} {action_key[:12]}",
             "正文清单": fingerprint,
         }
         _write(journal, record)
@@ -305,6 +295,39 @@ def _build(
     return run_id, _document_rows(detail, documents)
 
 
+def _published(
+    client: httpx.Client, root: Path, run_id: str, documents: list[_InputDocument],
+) -> dict[str, _InputDocument]:
+    """读取已发布的评测库，并留下与新建库路径同格式的资料核对记录。"""
+    journal = root / "构建提交.json"
+    fingerprint = [doc.summary() for doc in documents]
+    if journal.exists():
+        record = _read(journal)
+        if (record.get("记录状态") != "复用已发布版本" or record.get("版本编号") != run_id
+                or record.get("正文清单") != fingerprint):
+            raise EvaluationPaused("指定已发布版本或评测正文与已有构建记录不一致。")
+
+    detail = _object(_api(client, "GET", f"/runs/{run_id}"))
+    status = _object(detail.get("run"))
+    if status.get("run_id") != run_id:
+        raise EvaluationPaused("服务返回的版本与指定已发布版本不一致。")
+    _write(root / "构建状态.json", status)
+    _write(root / "构建详情.json", detail)
+    if status.get("status") != "ready":
+        raise EvaluationPaused("指定版本未确认发布，详见构建详情.json。")
+    mapping = _document_rows(detail, documents)
+    _write(journal, {
+        "记录状态": "复用已发布版本",
+        "版本编号": run_id,
+        "版本名": status.get("version_name"),
+        "正文清单": fingerprint,
+        "构建终态": status["status"],
+        "应用耗时毫秒": _reported_build_time(status),
+        "观测耗时毫秒": None,  # 本轮没有观测原构建过程。
+    })
+    return mapping
+
+
 def _source_map(
     root: Path, run_id: str, documents: dict[str, _InputDocument],
 ) -> dict[str, dict[str, Any]]:
@@ -318,9 +341,12 @@ def _source_map(
         doc = documents[entry.doc_id]
         snapshot = read_source(directory, entry)
         if snapshot.display_name != doc.name or snapshot.zh_bytes != doc.content:
-            raise EvaluationPaused("独立评测库的来源字节与原始上传不一致。")
+            raise EvaluationPaused("独立评测库的来源字节与本轮评测正文不一致。")
+        # 制度正文的版本可能不同于文件名后缀，按正文表头核对编号后保留原值。
+        version = source_version(doc.source_code, doc.content.decode("utf-8-sig"))
         sources[entry.doc_id] = {
             **doc.summary(),
+            "版本": version,
             "库内资料编号": entry.doc_id,
             "快照路径": (directory / entry.snapshot.path).relative_to(root).as_posix(),
             "原文行数": len(text_lines(normalize(snapshot.zh_bytes))),
@@ -451,7 +477,7 @@ def _ask(
         try:
             turn = _turn(_api(
                 client, "POST", f"{chat_path}/turns", expected=202,
-                json={"question": question.text, "confirmed": True}, headers={"Idempotency-Key": key},
+                json={"question": question.text}, headers={"Idempotency-Key": key},
             ), chat_id, question)
         except EvaluationPaused as error:
             problem = error.record() if isinstance(error, _ApiProblem) else str(error)
@@ -520,34 +546,58 @@ def _summarize(
     })
 
 
-def run(base_url: str, root: Path, *, resume: bool = False) -> None:
-    """执行一次构建和每题一次问答。续接只恢复已有记录或提交从未发送的题目。"""
+def run(
+    base_url: str, root: Path, *, resume: bool = False, suite: EvaluationPack | None = None,
+    published_id: str | None = None,
+) -> None:
+    """按指定评测包执行问答，支持新建或复用已发布版本，以及安全续接。"""
+    if suite is None:
+        raise ValueError("必须显式指定评测包。")
+    require_evidence(suite.scores)
+    root = root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    with _lock(root):
+        _run_locked(base_url, root, suite, resume=resume, published_id=published_id)
+
+
+def _run_locked(
+    base_url: str, root: Path, suite: EvaluationPack, *, resume: bool, published_id: str | None,
+) -> None:
+    """调用方已持有本批次执行锁。服务模式必须从开库前持锁到关库后。"""
+    if published_id is not None:
+        _identifier(published_id)
     url = urlsplit(base_url)
     if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"} or url.port is None
             or url.username is not None or url.password is not None or url.path not in {"", "/"}
             or url.query or url.fragment):
         raise ValueError("评测服务地址必须是包含端口的本机 HTTP 根地址。")
-    root = root.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    with _lock(root):
-        documents, questions = _inputs()
-        if not resume and (root / "构建提交.json").exists():
-            raise EvaluationPaused("已存在本轮构建提交记录，需明确使用续接。")
-        if resume and not (root / "构建提交.json").exists():
-            raise EvaluationPaused("当前目录无可续接的构建提交记录。")
-        (root / "逐题").mkdir(exist_ok=True)
-        run_id = None
-        try:
-            with httpx.Client(base_url=base_url, timeout=30.0, trust_env=False, follow_redirects=False) as client:
-                run_id, mapping = _build(client, root, documents, resume=resume)
-                sources = _source_map(root, run_id, mapping)
-                for question in questions:
-                    _ask(client, root, run_id, question, sources)
-        except KeyboardInterrupt:
-            _summarize(root, questions, "中断", run_id, "执行人员中断客户端。")
-            raise
-        except (EvaluationPaused, OSError, ValueError) as error:
-            _summarize(root, questions, "停止", run_id, str(error))
-            raise
-        else:
-            _summarize(root, questions, "遍历完成", run_id)
+    lockfile = root / "评测包锁定.json"
+    identity = {"评测包指纹": suite.fingerprint, "指定已发布版本": published_id}
+    if resume:
+        if not lockfile.is_file() or _read(lockfile) != identity:
+            raise EvaluationPaused("评测包指纹或指定版本与续接记录不一致，或缺少评测包锁定记录。")
+    else:
+        if any((root / name).exists() for name in (lockfile.name, "构建提交.json", "逐题")):
+            raise EvaluationPaused("已存在本轮执行记录，需明确使用续接。")
+        _write(lockfile, identity)
+    documents, questions = _inputs(suite)
+    (root / "逐题").mkdir(exist_ok=True)
+    run_id = None
+    try:
+        with httpx.Client(base_url=base_url, timeout=30.0, trust_env=False, follow_redirects=False) as client:
+            if published_id is None:
+                run_id, mapping = _build(client, root, documents, resume=resume, version_label="知识库评测")
+            else:
+                run_id = published_id
+                mapping = _published(client, root, run_id, documents)
+            sources = _source_map(root, run_id, mapping)
+            for question in questions:
+                _ask(client, root, run_id, question, sources)
+    except KeyboardInterrupt:
+        _summarize(root, questions, "中断", run_id, "执行人员中断客户端。")
+        raise
+    except (EvaluationPaused, OSError, ValueError) as error:
+        _summarize(root, questions, "停止", run_id, str(error))
+        raise
+    else:
+        _summarize(root, questions, "遍历完成", run_id)

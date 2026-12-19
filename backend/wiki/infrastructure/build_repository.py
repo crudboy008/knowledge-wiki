@@ -17,6 +17,7 @@ from ..application.build_service import BuildFailure, BuildReport, EventBatch, E
 from ..domain.build_usage import BuildUsage
 from ..domain.materials import BuildError, PreparedRun, RunRecord, digest, doc_summary
 from .knowledge_store import KnowledgeStore, now, unavailable
+from .library_repository import require_active_run
 from .build_records import LocalRecords
 from .material_files import _safe_path, json_bytes
 
@@ -136,6 +137,10 @@ class BuildRepository:
             return self._store.get_run(run_id)
         raise AssertionError("无法取得构建状态。")
 
+    def require_access(self, run_id: str) -> None:
+        with _local_storage():
+            self._store.require_active_run(run_id)
+
     def _snapshot_events(self, run: RunRecord, usage: BuildUsage | None = None) -> tuple[EventData, ...]:
         if run.status in _TERMINAL:
             self._store._reconcile_terminal_event(run)
@@ -147,6 +152,7 @@ class BuildRepository:
 
     def detail(self, run_id: str) -> dict[str, object]:
         with _local_storage(), self._store.transaction() as connection:
+            require_active_run(connection, run_id)
             run = self._store.find_run(connection, run_id)
             root = self._store.path(run_id)
             usage = _read_usage(connection, run_id)
@@ -185,6 +191,7 @@ class BuildRepository:
         if not name:
             raise BuildError(422, "INVALID_INPUT", "新名称不能为空。")
         with _local_storage(), self._store.transaction() as connection:
+            require_active_run(connection, run_id)
             state = self._store.find_run(connection, run_id)
             if state.status != "ready":
                 raise BuildError(409, "RUN_NOT_READY", "只有已发布版本可以修改名称。")
@@ -194,6 +201,7 @@ class BuildRepository:
 
     def request_cancel(self, run_id: str) -> RunRecord:
         with _local_storage(), self._store.transaction() as connection:
+            require_active_run(connection, run_id)
             state = self._store.find_run(connection, run_id)
             if state.status not in _ACTIVE or state.cancel_requested:
                 raise BuildError(409, "STATE_CHANGED", "当前任务已进入取消处理或已经结束。")
@@ -210,6 +218,7 @@ class BuildRepository:
 
     def events(self, run_id: str, after: int) -> EventBatch:
         with _local_storage(), self._store.transaction() as connection:
+            require_active_run(connection, run_id)
             run = self._store.find_run(connection, run_id)
             terminal = run.status in _TERMINAL
             usage = _read_usage(connection, run_id) if terminal else None
