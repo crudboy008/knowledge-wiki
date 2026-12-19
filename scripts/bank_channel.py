@@ -7,6 +7,7 @@ import json
 import secrets
 import subprocess
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,7 +23,9 @@ CONFIG = Path.home() / ".config/magpie"
 SHORT = BANK_MODEL.split("/", 1)[1]
 LOG = CONFIG / "usage.jsonl"
 PROVIDER = CONFIG / "providers.json"
-PROXY_502_COOLDOWN = 30  # 从发现暂态起等待已发请求的最终回执，单位秒。
+PROXY_RETRY_COOLDOWN = 30  # 本地读取结束后，等待已发请求的最终回执，单位秒。
+_TRANSIENT_HTTP_STATUS = (500, 502, 503, 504)
+RECEIPT_TIMEOUT = 8  # 已拿到模型响应后，等待可关联回执的秒数。
 RECEIPT_POLL_INTERVAL = 0.1  # 代理用量日志的轮询间隔，单位秒。
 
 
@@ -112,12 +115,22 @@ def local_loop(row: dict[str, Any]) -> bool:
             and error.endswith("; answered by magpie, sent nowhere"))
 
 
-@dataclass(frozen=True)
-class _Pending502:
+@dataclass
+class _PendingRetry:
     row: dict[str, Any]  # 已脱敏的暂态代理回执，超时后写入失败档。
-    session: str | None  # 代理记录的会话编号，可空，只在内存中使用。
-    response: str | None  # 代理记录的响应编号，可空，只在内存中使用。
-    deadline: float  # 等待最终回执的单调时间上限，单位秒。
+    session: str | None  # 代理记录的会话编号，只在内存中使用。
+    response: str | None  # 代理记录的响应编号，只在内存中使用。
+    endpoint: str | None  # 已知的代理请求端点，只在内存中比较。
+    provider_key_id: str | None  # 密钥标识，只在内存中比较，不是密钥正文。
+    deadline: float | None  # 请求仍在传输或核验时为空，异常退出后按单调时间计秒。
+
+    def matches(self, row: dict[str, Any], session: str | None, response: str | None) -> bool:
+        return (
+            (not self.session or not session or self.session == session)
+            and (not self.response or not response or self.response == response)
+            and (self.endpoint is None or self.endpoint == row.get("ep"))
+            and (self.provider_key_id is None or self.provider_key_id == row.get("providerKeyId"))
+        )
 
 
 class _AwaitProxyRecovery(Exception):
@@ -135,10 +148,11 @@ class Channel(ApplicationModel):
         self.quota_lock = asyncio.Lock()
         self.offset = LOG.stat().st_size
         self.receipts: list[dict[str, Any]] = []
-        self.pending_502: dict[int | str, _Pending502] = {}  # 按代理路由编号等待同笔请求完成。
+        self.pending_retries: dict[int | str, _PendingRetry] = {}  # 按代理路由编号等待同笔请求完成。
         self.stop_file = path / "停止.json"
         self.stop_code: ErrorCode = "CHANNEL_STOPPED"  # 共用首次停止原因，队列内请求不得重新归因。
         self.sessions: set[str] = set()  # 本进程通过代理提交的会话，用于隔离同机无关的失败日志。
+        self.active_sessions: Counter[str] = Counter()  # 相同会话可能同时有多笔应用请求。
 
     def halt(self, reason: str, *, exhausted: bool = False) -> None:
         if not self.stop_file.exists():
@@ -168,10 +182,10 @@ class Channel(ApplicationModel):
         await self._wait_for_recovery()
 
     async def _wait_for_recovery(self) -> None:
-        while self.pending_502:
+        while self.pending_retries:
             self.collect()
             self.check_running()
-            if self.pending_502:
+            if self.pending_retries:
                 await asyncio.sleep(RECEIPT_POLL_INTERVAL)
 
     def collect(self) -> None:
@@ -183,39 +197,47 @@ class Channel(ApplicationModel):
                 self.offset += len(line)
                 row = json.loads(line)
                 route_id = row.get("route_id")
-                pending = self.pending_502.get(route_id) if type(route_id) in (int, str) else None
+                pending = self.pending_retries.get(route_id) if type(route_id) in (int, str) else None
                 if pending and row.get("req") != MODEL:
-                    self.halt("代理 HTTP 502 后的请求模型不符")
+                    self.halt("代理重试后的请求模型不符")
+                    continue
                 if row.get("req") == MODEL:
                     session = row.get("native_session") or row.get("session")
                     response = row.get("response_id")
                     if row.get("status") != 200:
                         if pending is None and session and self.sessions and session not in self.sessions:
                             continue
-                        if (row.get("status") == 502 and _approved_route(row)
+                        if pending and not pending.matches(row, session, response):
+                            self.halt("代理重试的会话、响应、端点或密钥标识不符")
+                            continue
+                        if (row.get("status") in _TRANSIENT_HTTP_STATUS and _approved_route(row)
                                 and row.get("served") in (None, SHORT, BANK_MODEL)
-                                and type(route_id) in (int, str) and route_id):
-                            if pending is None:
-                                self.pending_502[route_id] = _Pending502(
-                                    official_receipt(row), session, response, time.monotonic() + PROXY_502_COOLDOWN,
-                                )
-                            elif ((pending.session and session and pending.session != session)
-                                  or (pending.response and response and pending.response != response)):
-                                self.halt("代理 HTTP 502 暂态的会话或响应归属冲突")
-                            append(self.path / "代理暂态.jsonl", official_receipt(row))
+                                and not row.get("rejected") and type(route_id) in (int, str) and route_id):
+                            if row.get("handed_on"):
+                                if pending is None:
+                                    deadline = (None if session and self.active_sessions[session]
+                                                else time.monotonic() + PROXY_RETRY_COOLDOWN)
+                                    self.pending_retries[route_id] = _PendingRetry(
+                                        official_receipt(row), session, response,
+                                        row.get("ep"), row.get("providerKeyId"), deadline,
+                                    )
+                                append(self.path / "代理暂态.jsonl", official_receipt(row))
+                            else:
+                                # Magpie 已报告同渠道最终失败，调用者处理当笔错误。
+                                self.pending_retries.pop(route_id, None)
+                                append(self.path / "代理失败.jsonl", official_receipt(row))
                             continue
                         append(self.path / "代理失败.jsonl", official_receipt(row))
-                        if row.get("status") in (401, 402, 403, 429, 502) or row.get("swapped") or row.get("handed_on"):
+                        if (row.get("status") in (401, 402, 403, 429, *_TRANSIENT_HTTP_STATUS)
+                                or row.get("swapped") or row.get("handed_on") or row.get("rejected")):
                             status = row.get("status")
                             if row.get("handed_on") and type(status) is int:
                                 self.halt(f"代理返回 HTTP {status} 并标注请求转交")
                             else:
                                 self.halt("代理拒绝、配额或渠道异常")
                         continue
-                    if pending and (not routed(row)
-                                    or (pending.session and session and pending.session != session)
-                                    or (pending.response and response and pending.response != response)):
-                        self.halt("代理 HTTP 502 后的回执路由、档位或归属不符")
+                    if pending and (not routed(row) or not pending.matches(row, session, response)):
+                        self.halt("代理重试后的回执路由、档位或归属不符")
                     safe = official_receipt(row)
                     if local_loop(row):
                         safe["本机拦截"] = True
@@ -224,21 +246,21 @@ class Channel(ApplicationModel):
                     safe["_session"] = row.get("native_session")
                     self.receipts.append(safe)
         if not self.stop_file.exists():
-            for pending in self.pending_502.values():
-                if time.monotonic() >= pending.deadline:
+            for pending in self.pending_retries.values():
+                if pending.deadline is not None and time.monotonic() >= pending.deadline:
                     append(self.path / "代理失败.jsonl", pending.row)
-                    self.halt("代理 HTTP 502 冷却结束，未核对到同一路由的成功响应")
+                    self.halt("代理冷却结束，未核对到同一路由的最终回执")
                     break
 
     async def receipt(self, reply: ModelReply | RejectedModelReply, request: ModelRequest | None = None) -> dict[str, Any]:
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + RECEIPT_TIMEOUT
         session = _opencode_session(request) if request is not None else None
         while True:
             self.collect()
             self.check_running()
             for i, row in enumerate(self.receipts):
                 route_id = row["route_id"]
-                pending = self.pending_502.get(route_id) if type(route_id) in (int, str) else None
+                pending = self.pending_retries.get(route_id) if type(route_id) in (int, str) else None
                 if pending and (session is None or (pending.session and pending.session != session)
                                 or (pending.response and reply.response_id and pending.response != reply.response_id)):
                     continue
@@ -261,9 +283,9 @@ class Channel(ApplicationModel):
                         raise RuntimeFailure("FORBIDDEN")
                     self.receipts.pop(i)
                     if pending:
-                        del self.pending_502[route_id]
+                        del self.pending_retries[route_id]
                     return official_receipt(row)
-            if time.monotonic() >= deadline and not self.pending_502:
+            if time.monotonic() >= deadline:
                 self.halt("代理回执未能关联")
                 raise RuntimeFailure(self.stop_code)
             await asyncio.sleep(RECEIPT_POLL_INTERVAL)
@@ -278,19 +300,38 @@ class Channel(ApplicationModel):
             self.halt("原文对照未授权")
             raise RuntimeFailure("FORBIDDEN")
 
+        session = _opencode_session(request)
+        sent = False
+
+        def end_transport() -> None:
+            nonlocal sent
+            if not sent:
+                return
+            sent = False
+            self.active_sessions[session] -= 1
+            if self.active_sessions[session]:
+                return
+            del self.active_sessions[session]
+            for pending in self.pending_retries.values():
+                if pending.session == session and pending.deadline is None:
+                    pending.deadline = time.monotonic() + PROXY_RETRY_COOLDOWN
+
         def sending() -> None:
+            nonlocal sent
             if self.sessions:
                 self.collect()
             self.check_running()
             if audit_provider() != self.digest:
                 self.halt("发送前代理配置已变更")
                 raise RuntimeFailure(self.stop_code)
-            if self.pending_502:
+            if self.pending_retries:
                 raise _AwaitProxyRecovery
             if on_send:
                 on_send()
-            self.sessions.add(_opencode_session(request))
             append(self.path / "模型请求.jsonl", info)
+            self.sessions.add(session)
+            self.active_sessions[session] += 1
+            sent = True
 
         while True:
             await self.gate()
@@ -313,6 +354,7 @@ class Channel(ApplicationModel):
                        "推理": exc.usage.reasoning_tokens})
                 raise
             except Exception as exc:
+                end_transport()
                 self.collect()
                 append(self.path / "渠道异常.jsonl", {**info, "类别": type(exc).__name__,
                        "待核对": [official_receipt(item) for item in self.receipts[-3:]]})
@@ -333,6 +375,8 @@ class Channel(ApplicationModel):
                         self.halt("传输异常后无法确认订阅")
                 self.check_running()
                 raise
+            finally:
+                end_transport()
 
 
 async def probe(path: Path) -> None:

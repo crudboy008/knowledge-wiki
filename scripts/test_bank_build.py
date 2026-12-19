@@ -105,7 +105,7 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
         wait_for_recovery = channel._wait_for_recovery
 
         async def observe_wait() -> None:
-            if channel.pending_502:
+            if channel.pending_retries:
                 waiting.set()
             await wait_for_recovery()
 
@@ -129,6 +129,88 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", (log.parent / "代理暂态.jsonl").read_text("utf8"))
         self.assertFalse((log.parent / "代理失败.jsonl").exists())
 
+    async def test_same_channel_transient_waits_while_the_request_is_live(self) -> None:
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                channel, log = self.channel_fixture()
+                request = ModelRequest("extractor", ())
+                calls: list[str] = []
+
+                async def simulate(
+                    _model: ApplicationModel, ask: ModelRequest, on_send: Callable[[], None],
+                ) -> AsyncIterator[ModelReply]:
+                    on_send()
+                    calls.append(ask.role)
+                    session = _opencode_session(ask)
+                    bc.append(log, self.proxy_row(11, status=status, served=None, handed_on=True,
+                                                  native_session=session))
+                    channel.collect()
+                    await asyncio.sleep(0.02)
+                    channel.collect()
+                    self.assertFalse(channel.stop_file.exists())
+                    bc.append(log, self.proxy_row(11, native_session=session, response_id="one", tries=2))
+                    yield ModelReply(usage=Usage(68558, 91), response_id="one")
+
+                with patch.object(ApplicationModel, "receive_with_send", simulate), patch.object(
+                    bc, "PROXY_RETRY_COOLDOWN", 0.005,
+                ):
+                    parts = [part async for part in channel.receive_with_send(request, None)]
+                self.assertEqual(calls, ["extractor"])
+                self.assertEqual(cast(ModelReply, parts[0]).response_id, "one")
+
+    async def test_confirmed_retry_exhaustion_only_fails_the_request(self) -> None:
+        channel, log = self.channel_fixture()
+        calls: list[str] = []
+        request = ModelRequest("extractor", ())
+
+        async def simulate(
+            _model: ApplicationModel, ask: ModelRequest, on_send: Callable[[], None],
+        ) -> AsyncIterator[ModelReply]:
+            on_send()
+            calls.append(ask.role)
+            session = _opencode_session(ask)
+            if len(calls) == 1:
+                bc.append(log, self.proxy_row(11, status=502, served=None, handed_on=True,
+                                              native_session=session))
+                bc.append(log, self.proxy_row(11, status=502, served=None, tries=2,
+                                              native_session=session))
+                raise RuntimeFailure("UPSTREAM_ERROR")
+            bc.append(log, self.proxy_row(12, native_session=session, response_id="two"))
+            yield ModelReply(usage=Usage(68558, 91), response_id="two")
+
+        with patch.object(ApplicationModel, "receive_with_send", simulate), patch.object(
+            bc, "PROXY_RETRY_COOLDOWN", 0.01,
+        ), patch.object(bc, "quota"):
+            with self.assertRaises(RuntimeFailure) as failed:
+                await anext(channel.receive_with_send(request, None))
+            self.assertEqual(failed.exception.code, "UPSTREAM_ERROR")
+            self.assertFalse(channel.stop_file.exists())
+            self.assertEqual(calls, ["extractor"])
+            parts = [part async for part in channel.receive_with_send(request, None)]
+        self.assertEqual(cast(ModelReply, parts[0]).response_id, "two")
+        self.assertEqual(calls, ["extractor", "extractor"])
+
+    async def test_completed_transport_still_bounds_wait_for_missing_receipt(self) -> None:
+        channel, log = self.channel_fixture()
+        request = ModelRequest("extractor", ())
+
+        async def simulate(
+            _model: ApplicationModel, ask: ModelRequest, on_send: Callable[[], None],
+        ) -> AsyncIterator[ModelReply]:
+            on_send()
+            bc.append(log, self.proxy_row(11, status=502, served=None, handed_on=True,
+                                          native_session=_opencode_session(ask)))
+            channel.collect()
+            yield ModelReply(usage=Usage(68558, 91), response_id="one")
+
+        with patch.object(ApplicationModel, "receive_with_send", simulate), patch.object(
+            bc, "RECEIPT_TIMEOUT", 0.01,
+        ):
+            with self.assertRaises(RuntimeFailure) as failed:
+                await asyncio.wait_for(anext(channel.receive_with_send(request, None)), timeout=2)
+        self.assertEqual(failed.exception.code, "CHANNEL_STOPPED")
+        self.assertIn("代理回执未能关联", channel.stop_file.read_text("utf8"))
+
     async def test_502_does_not_reuse_equal_usage_from_another_route_or_session(self) -> None:
         channel, log = self.channel_fixture()
         one = ModelRequest("extractor", ({"role": "user", "content": "一"},))
@@ -140,10 +222,10 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
         bc.append(log, self.proxy_row(11, native_session=session_one, response_id="one", tries=2))
         other = await channel.receipt(ModelReply(usage=Usage(68558, 91)), two)
         self.assertEqual(other["route_id"], 12)
-        self.assertIn(11, channel.pending_502)
+        self.assertIn(11, channel.pending_retries)
         recovered = await channel.receipt(ModelReply(usage=Usage(68558, 91), response_id="one"), one)
         self.assertEqual(recovered["route_id"], 11)
-        self.assertFalse(channel.pending_502)
+        self.assertFalse(channel.pending_retries)
 
     async def test_terminal_502_cools_down_and_stops_without_resending(self) -> None:
         channel, log = self.channel_fixture()
@@ -162,7 +244,7 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeFailure("UPSTREAM_ERROR")
 
         with patch.object(ApplicationModel, "receive_with_send", simulate), patch.object(
-            bc, "PROXY_502_COOLDOWN", 0.01,
+            bc, "PROXY_RETRY_COOLDOWN", 0.01,
         ):
             parts = channel.receive_with_send(request, None)
             self.assertIsNone(await anext(parts))
@@ -182,13 +264,16 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
             {"host": "other.test"}, {"provider": "fallback"}, {"model": "other-model"},
             {"served": "other-model"}, {"req": "other-model"}, {"effort": "low"}, {"swapped": True},
             {"handed_on": True}, {"native_session": "other"}, {"response_id": "other"},
+            {"ep": "/other"}, {"providerKeyId": "other"},
         ):
             with self.subTest(mismatch=mismatch):
                 channel, log = self.channel_fixture()
                 channel.sessions.add(session)
                 bc.append(log, self.proxy_row(11, status=502, served=None, handed_on=True,
-                                              native_session=session, response_id="one"))
-                fields = {"native_session": session, "response_id": "one", "tries": 2, **mismatch}
+                                              native_session=session, response_id="one",
+                                              ep="/chat/completions", providerKeyId="synthetic"))
+                fields = {"native_session": session, "response_id": "one", "tries": 2,
+                          "ep": "/chat/completions", "providerKeyId": "synthetic", **mismatch}
                 bc.append(log, self.proxy_row(11, **fields))
                 with self.assertRaises(RuntimeFailure) as failure:
                     await channel.receipt(ModelReply(usage=Usage(68558, 91), response_id="one"), request)
