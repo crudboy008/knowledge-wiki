@@ -16,6 +16,8 @@ from .knowledge_editor import (
     safe_label,
 )
 from .prompts.knowledge import SCHEMA
+from ..domain.wiki_layout import fact_key
+from .knowledge_editor import frontmatter_end
 from .protocol import RuntimeFailure
 
 _GENERATED_START = "<!-- 系统维护区开始 -->"
@@ -60,7 +62,9 @@ def _contents(page: PageSnapshot) -> tuple[tuple[str, ...], tuple[str, ...]]:
     body: list[str] = []
     generated: list[str] = []
     inside = False
-    for line in page.lines[len(header(page.info)):]:
+    prefix = header(page.info)
+    start = len(prefix) if page.lines[:len(prefix)] == prefix else frontmatter_end(page.lines)
+    for line in page.lines[start:]:
         if line == _GENERATED_START and not inside:
             inside = True
         elif line == _GENERATED_END and inside:
@@ -259,6 +263,7 @@ class _ResolutionLocation:
 
 def _resolution_locations(
     pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue],
+    baseline: Mapping[str, PageSnapshot] | None = None,
 ) -> tuple[dict[str, _ResolutionLocation], tuple[str, ...]]:
     challenged = challenged_issues(issues)
     resolved = tuple(issue for issue in issues.values() if issue.outcome == "resolved" and issue.id not in challenged)
@@ -271,12 +276,16 @@ def _resolution_locations(
         if page.info.category not in _BUSINESS:
             continue
         body, generated = _contents(page)
-        bodies[key] = set(body)
+        bodies[key] = {fact_key(line) for line in body}
         citations[key] = {cid for line in body for cid in CITATION.findall(markup_view(line))}
         for adjacent in _continuation_links(generated):
             if adjacent in pages and pages[adjacent].info.category == page.info.category:
                 continuations[key].add(adjacent)
                 continuations[adjacent].add(key)
+    if baseline:
+        for origin, targets in observed_splits(baseline, pages).items():
+            if origin in bodies:
+                continuations[origin].update(targets & bodies.keys())
     for root, parts in _source_parts(pages).items():
         continuations[root].update(parts)
         for key in parts:
@@ -297,7 +306,7 @@ def _resolution_locations(
             ((key, tuple(CITATION.findall(markup_view(pages[key].lines[row - 1])))) for key in family
              if anchor and (row := _fact_line(pages[key], anchor)) is not None), (None, ()),
         )
-        if not anchor and any(not any(line in bodies[key] for key in family) for line in issue.resolution_facts):
+        if not anchor and any(not any(fact_key(line) in bodies[key] for key in family) for line in issue.resolution_facts):
             return None
         known = _resolution_citations(issue)
         if not known and anchor_page:
@@ -310,7 +319,7 @@ def _resolution_locations(
                 # 旧格式有明确锚点，不能将已消失的锚点重绑到另一行。
                 targets = [anchor_page] if anchor_page is not None and cid in anchor_citations else []
             elif issue.resolution_facts:
-                saved = {line for line in issue.resolution_facts if cid in CITATION.findall(markup_view(line))}
+                saved = {fact_key(line) for line in issue.resolution_facts if cid in CITATION.findall(markup_view(line))}
                 targets = [key for key in family if saved.intersection(bodies[key])]
             else:
                 # 无历史行快照的旧版本只可按原处置登记的页号与引用回查。
@@ -334,9 +343,10 @@ def _resolution_locations(
     return located, tuple(missing)
 
 
-def unlocatable_resolutions(pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue]) -> tuple[str, ...]:
+def unlocatable_resolutions(pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue],
+                            baseline: Mapping[str, PageSnapshot] | None = None) -> tuple[str, ...]:
     """返回未能按已选引用或历史锚点定位、且仍标记已解决的疑问编号。"""
-    return _resolution_locations(pages, issues)[1]
+    return _resolution_locations(pages, issues, baseline)[1]
 
 
 def issue_status(issue: Issue, selected: frozenset[str], challenged: tuple[str, ...] = ()) -> tuple[str, str]:
@@ -366,14 +376,17 @@ def issue_summaries(issues: Mapping[str, Issue], selected: frozenset[str]) -> tu
 def _issue_pages(
     pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue], selected: frozenset[str],
     source_names: Mapping[str, str], located: Mapping[str, _ResolutionLocation],
+    *, public: bool = False,
 ) -> tuple[PageSnapshot, ...]:
     grouped: defaultdict[str, list[Issue]] = defaultdict(list)
     challenged = challenged_issues(issues)
     for issue in issues.values():
-        grouped[issue.doc_id].append(issue)
+        grouped[issue.question_part or issue.doc_id].append(issue)
     issue_pages: list[PageSnapshot] = []
-    for doc_id, group in grouped.items():
-        info = PageInfo(f"questions-{doc_id}", "open_questions", f"构建疑问 · {safe_label(source_names[doc_id])}")
+    for part, group in grouped.items():
+        doc_id = group[0].doc_id
+        suffix = f" · {part[len(doc_id)+1:]}" if part != doc_id else ""
+        info = PageInfo(f"questions-{part}", "open_questions", f"构建疑问 · {safe_label(source_names[doc_id])}{suffix}")
         lines: list[str] = []
         for issue in group:
             status, reason = issue_status(issue, selected, challenged.get(issue.id, ()))
@@ -385,9 +398,11 @@ def _issue_pages(
                 f"- 发现证据：{_citation_list(issue.citations) or '登记时未取得可引用证据'}",
                 f"- {status}：{safe_label(reason)}",
             ))
+            if public and issue.outcome == "unresolvable" and issue.resolution_citations:
+                lines.append(f"- 查证依据：{_citation_list(issue.resolution_citations)}")
             if issue.resolution_trace:
                 lines.append(f"- 处置时实际回查：{safe_label(issue.resolution_trace)}。")
-            if issue.resolution_calls:
+            if issue.resolution_calls and not public:
                 lines.append("- 处置采用的上游调用编号：" + "、".join(map(safe_label, issue.resolution_calls)))
             if issue.related_issue is not None:
                 lines.append(f"- 核查反证关联疑问：{issue.related_issue}")
@@ -482,7 +497,7 @@ def _index_view(
     return _page(page.info, (*_generated(front), *body, *_generated(catalog)))
 
 
-def render_pages(
+def legacy_render_pages(
     pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue], selected: frozenset[str],
     source_names: Mapping[str, str], *, organized: bool = False,
 ) -> dict[str, PageSnapshot]:
@@ -544,19 +559,70 @@ def render_pages(
     return output
 
 
+def render_pages(
+    pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue], selected: frozenset[str],
+    source_names: Mapping[str, str], *, organized: bool = False,
+    baseline: Mapping[str, PageSnapshot] | None = None,
+) -> dict[str, PageSnapshot]:
+    """保留模型文件，只从结构化处置生成疑问视图。内部调用编号留在构建档案。"""
+    output = {key: page for key, page in pages.items() if page.info.category != "open_questions"}
+    located, missing = _resolution_locations(pages, issues, baseline) if organized else ({}, ())
+    if any(not issues[key].review_required or not issues[key].resolution_trace or not issues[key].resolution_calls
+           or not issues[key].resolution_citations for key in missing):
+        raise RuntimeFailure("INVALID_RESULT")
+    for item in _issue_pages(output, issues, selected, source_names, located, public=True):
+        output[item.info.id] = item
+    return output
+
+
+def observed_splits(
+    before: Mapping[str, PageSnapshot], after: Mapping[str, PageSnapshot],
+) -> dict[str, set[str]]:
+    """只登记整理时从仍存在的旧页移到新页的完整有据事实，不用文件名猜拆分。"""
+    destinations: defaultdict[str, set[str]] = defaultdict(set)
+    for key in after.keys() - before.keys():
+        page = after[key]
+        if page.info.category in (*_BUSINESS, "risks"):
+            for proof in page.evidence:
+                destinations[fact_key(page.lines[proof.span.start - 1])].add(key)
+    result: defaultdict[str, set[str]] = defaultdict(set)
+    for key in before.keys() & after.keys():
+        origin, current = before[key], after[key]
+        if origin.info.category not in (*_BUSINESS, "risks"):
+            continue
+        remaining = {fact_key(line) for line in current.lines}
+        for proof in origin.evidence:
+            fact = fact_key(origin.lines[proof.span.start - 1])
+            if fact not in remaining and len(destinations.get(fact, ())) == 1:
+                for other in destinations[fact]:
+                    result[key].add(other)
+                    result[other].add(key)
+    for key in after.keys() - before.keys():
+        page = after[key]
+        if page.info.category == "open_questions" and page.source_doc_id:
+            root = f"questions-{page.source_doc_id}"
+            if root in before and root in after:
+                result[root].add(key)
+                result[key].add(root)
+    return dict(result)
+
+
 def pending_links(pages: Mapping[str, PageSnapshot]) -> tuple[tuple[str, str], ...]:
     """返回实际缺少目标页的（来源页编号，目标裸名），保持正文不变。"""
     return tuple((key, name) for key, page in pages.items() if page.info.category != "schema" for name in links_for(page.lines)
                  if link_page_id(name) not in pages and is_deferred_link_name(name))
 
 
-def manifest(pages: Mapping[str, PageSnapshot], run_id: str, evidence_docs: Mapping[str, str]) -> bytes:
+def manifest(
+    pages: Mapping[str, PageSnapshot], run_id: str, evidence_docs: Mapping[str, str],
+    splits: Mapping[str, set[str]] | None = None, *, model_catalog: bool = False,
+) -> bytes:
     entries: list[dict[str, object]] = []
     paths: set[Path] = set()
     for key, page in pages.items():
         if key != page.info.id or not IDENTIFIER.fullmatch(key):
             raise RuntimeFailure("INVALID_RESULT")
-        if page.info.category in _BUSINESS and len(snapshot_bytes(page)) > _MAX_PAGE_BYTES:
+        if (model_catalog or page.info.category in _BUSINESS) and len(snapshot_bytes(page)) > _MAX_PAGE_BYTES:
             raise RuntimeFailure("INVALID_RESULT")
         path = path_for(page.info, page.source_doc_id)
         schema_page = page.info.category == "schema"
@@ -571,9 +637,12 @@ def manifest(pages: Mapping[str, PageSnapshot], run_id: str, evidence_docs: Mapp
             raise RuntimeFailure("INVALID_RESULT")
         entries.append({
             "page_id": key, "title": page.info.title, "category": CATEGORIES[page.info.category],
+            "description": page.info.description, "split_pages": sorted((splits or {}).get(key, ())),
             "aliases": list(page.info.aliases), "path": (Path("wiki") / path).as_posix(),
             "source_doc_id": page.source_doc_id, "links": links,
             "evidence": [{"cid": entry.id, "start": entry.span.start, "end": entry.span.end} for entry in page.evidence],
         })
     data = {"run_id": run_id, "url_marker_version": 2, "pages": entries}
+    if model_catalog:
+        data["layout_version"] = 21
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

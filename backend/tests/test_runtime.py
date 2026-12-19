@@ -167,7 +167,7 @@ class FileAuthorizationTests(unittest.TestCase):
         for page_number in range(13):
             query = schema.ListPages(category="entities", cursor=cursor)
             result = tools.execute(query, lambda: None)
-            self.assertEqual(result.progress, page_number > 0)
+            self.assertTrue(result.progress)
             if page_number == 1:
                 self.assertFalse(tools.execute(query, lambda: None).progress)
                 with self.assertRaises(RuntimeFailure) as invalid:
@@ -294,7 +294,11 @@ class FileAuthorizationTests(unittest.TestCase):
         first = tools.execute(schema.RegisterIssue(fragment_id="f1", question="交割  时间？", citations=[], needed="公告"), lambda: None)
         repeat = tools.execute(schema.RegisterIssue(fragment_id="f1", question="交割 时间？", citations=[], needed="原件"), lambda: None)
         self.assertEqual(first.data["issue_id"], repeat.data["issue_id"])
-        self.assertFalse(repeat.progress)
+        self.assertTrue(repeat.progress)
+        self.assertTrue(repeat.data["updated"])
+        unchanged = tools.execute(schema.RegisterIssue(fragment_id="f1", question="交割 时间？",
+                                                       citations=[], needed="原件"), lambda: None)
+        self.assertFalse(unchanged.progress)
         with self.assertRaisesRegex(RuntimeFailure, "授权"):
             tools.execute(schema.RegisterIssue(fragment_id="f2", question="交割时间？", citations=[], needed="公告"), lambda: None)
 
@@ -487,13 +491,13 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
         model = ScriptedModel(
             ModelReply(calls=(listing,)),
             ModelReply(calls=(_call("search", "search", scope="raw", query="合成无匹配", cursor=None),)),
-            ModelReply(calls=(listing,)),
+            *(ModelReply(calls=(listing,)) for _ in range(3)),
         )
         with self.assertLogs("backend.wiki.runtime.loop", level="INFO") as logs, self.assertRaises(RuntimeFailure) as raised:
             await ToolLoop(model).run_tools(self.files.tools("baseline"), system="角色", task="任务")
         self.assertEqual(raised.exception.code, "NO_PROGRESS")
-        self.assertEqual(len(model.requests), 3)
-        self.assertIn("连续多轮没有新增证据或写入", "\n".join(logs.output))
+        self.assertEqual(len(model.requests), 5)
+        self.assertIn("连续多轮重复相同操作且无进展", "\n".join(logs.output))
 
     async def test_new_read_resets_whole_round_streak(self) -> None:
         listing = _call("list", "list_docs")

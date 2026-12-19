@@ -1,6 +1,8 @@
 const km=(()=>{
  const initial=['A01','A02','A05','A21','A22','A24','A26','A27','A28','A30','A41','A42','A43','A44']
- const books=[],docs=[...initial,...Object.keys(catalog.docs).filter(a=>!initial.includes(a)).sort()],b=(label,fn,cls='chip')=>btn(label,'km.'+fn,cls)
+ const books=[],docs=[...initial,...Object.keys(catalog.docs).filter(a=>!initial.includes(a)).sort()]
+ const b=(label,fn,cls='chip')=>btn(label,'km.'+fn,cls)
+ const plus=(label,fn,cls='chip')=>b(label,fn,cls+' km-add')
  const titles=['并购尽调','银行制度','信用卡业务','公司授信','贸易融资','支付结算','反洗钱合规','零售贷款','票据业务','跨境业务','风险计量','内控审计']
  const subtitles=['Squarespace 私有化交易公告、财务报告与合同修订','对公开户、工程款专户与支付限额管理制度','信用卡申请、授信及账单争议处理规范']
  let active=0,selected=0,tab='all',workspace=-1,working=null,clock,seq=100,upload,form,quickPage=1
@@ -81,7 +83,7 @@ const km=(()=>{
   app.classList.toggle('folded',!globalPage()&&collapsed)
   if(globalPage()){
    aside.innerHTML=''
-   head.innerHTML=brand+b('＋　新建对话','newChat()','chip')
+   head.innerHTML=brand+plus('新建对话','newChat()','chip')
    return
   }
   const area=page===2?'history':page===6&&workspace<0?tab:null
@@ -92,7 +94,7 @@ const km=(()=>{
   const nav=(i,name)=>`<button ${!r?'disabled':''} class="${i===view?'libon':''}" onclick="km.route(${i})">${icon(i)+name}</button>`
   aside.innerHTML='<button class="wkBack" title="返回全部知识库" aria-label="宁波银行知识库，返回全部知识库" onclick="km.list()">'+brand+'</button>'+
     b(`<span>${esc(x.name)}<small>${r?'V'+r.v+' · '+(r===latest(x)?'最新版本':'历史版本'):'暂无已发布版本'}</small></span>⌄`,'quick()','libswitch')+
-    b(localRun?'查看构建进度':'＋　上传文档',localRun?`record(${active},${localRun.id})`:`add(${active},${r?.id||0},true)`,'primary upload-action')+
+    (localRun?b:plus)(localRun?'查看构建进度':'上传文档',localRun?`record(${active},${localRun.id})`:`add(${active},${r?.id||0},true)`,'primary upload-action')+
     '<div class="sidebarTitle">工作空间</div>'+nav(0,'知识概览')+nav(1,'原始资料')+nav(3,'知识页面')+nav(4,'智能问答')+
     '<div class="sidebarTitle">本库管理</div>'+b(icon(0)+'版本管理',`open(${active})`,area==='versions'?'libon':'')+b(icon(2)+'构建记录',`open(${active},'history')`,area==='history'?'libon':'')+
     b(icon(5)+'评测中心','route(5)',page===5?'libon':'')+(r?historyMenu():'')+foot
@@ -105,7 +107,7 @@ const km=(()=>{
  function overview(){
   const x=focus(),r=used(x),n=x.id
   const cards=[['原始资料',r.docs.length,'route(1)'],['知识页面',r.count,'route(3)'],['已发布版本',publishedIn(x).length,`open(${n})`],['构建记录',x.list.length,`open(${n},'history')`]]
-  return `<div class="lib wkSummary"><div class="row"><div class="libgroup">${iconBox(n)}<h1>${esc(x.name)}</h1></div>${b('＋　新建对话','newChat()','primary upload-action')}</div>
+  return `<div class="lib wkSummary"><div class="row"><div class="libgroup">${iconBox(n)}<h1>${esc(x.name)}</h1></div>${plus('新建对话','newChat()','primary upload-action')}</div>
    <p class="libintro">${esc(x.desc)}</p>
    <div class="wkStats">${cards.map(([name,count,fn])=>b(`<span>${name} <i>↗</i></span><strong>${count}</strong>`,fn,'wkStat')).join('')}</div>
    <div class="wkSection row"><h2>当前版本</h2>${b('管理版本　›',`open(${n})`,'plain')}</div>
@@ -153,7 +155,7 @@ const km=(()=>{
  function landing(){
   const recent=state().category==='已下架'?[]:byRecent().slice(0,3)
   const s=state()
-  return `<div class="lib lobby"><div class="row"><h1>我的知识库</h1>${b('＋　新建知识库','edit()','primary upload-action')}</div>
+  return `<div class="lib lobby"><div class="row"><h1>我的知识库</h1>${plus('新建知识库','edit()','primary upload-action')}</div>
   ${recent.length?`<h2>最近访问</h2><div class="recentGrid">${recent.map(x=>{
     const r=used(x)
     return b(`${iconBox(x.id)}<span><b>${esc(x.name)}</b><small>${r?'V'+r.v+' · '+r.docs.length+' 份资料':'暂无已发布版本'}</small></span><i>↗</i>`,`enter(${x.id})`,'recentBook')
@@ -246,7 +248,7 @@ const km=(()=>{
  }
  function historyMenu(){
   const all=[...sessions.filter(bound),...demoChats].filter(s=>(s.run?.owner??0)===active).sort((a,b)=>(b.last||0)-(a.last||0))
-  return b('＋　新建对话','newChat()','plus')+'<div class="sidebarTitle">最近对话</div><div class="localHistory">'+all.map(s=>{
+  return plus('新建对话','newChat()','plus')+'<div class="sidebarTitle">最近对话</div><div class="localHistory">'+all.map(s=>{
    const x=books[s.run?.owner??0]
    const label=esc(s.name||s.m[0]?.text||'新对话')
    const on=chatting()&&(page===4?current:chat)===s
@@ -336,8 +338,8 @@ const km=(()=>{
   if(globalPage())return landing()
   if(workspace>=0)return space()
   const x=lib()
-  const top=tab==='all'?`<div class="row"><h1>知识库管理</h1>${b('＋　新建知识库','edit()','primary upload-action')}</div><div class="libintro">进入独立工作空间，查看本库资料、知识与对话。</div>`:
-   `<div class="row"><h1>${esc(x.name)}</h1><div class="libgroup">${x.arch?b('重新上架',`archive(${x.id})`):b('＋　添加文档',`add(${x.id},${(x===focus()?used(x):latest(x))?.id||0})`,'primary upload-action')}${b('···',`more(${x.id})`,'more')}</div></div><div class="libintro">${esc(x.desc)}</div><nav>${b('版本管理　'+publishedIn(x).length,`open(${x.id})`,tab==='versions'?'active':'')}${b('构建记录　'+x.list.length,`open(${x.id},'history')`,tab==='history'?'active':'')}</nav>`
+  const top=tab==='all'?`<div class="row"><h1>知识库管理</h1>${plus('新建知识库','edit()','primary upload-action')}</div><div class="libintro">进入独立工作空间，查看本库资料、知识与对话。</div>`:
+   `<div class="row"><h1>${esc(x.name)}</h1><div class="libgroup">${x.arch?b('重新上架',`archive(${x.id})`):plus('添加文档',`add(${x.id},${(x===focus()?used(x):latest(x))?.id||0})`,'primary upload-action')}${b('···',`more(${x.id})`,'more')}</div></div><div class="libintro">${esc(x.desc)}</div><nav>${b('版本管理　'+publishedIn(x).length,`open(${x.id})`,tab==='versions'?'active':'')}${b('构建记录　'+x.list.length,`open(${x.id},'history')`,tab==='history'?'active':'')}</nav>`
   return '<div class="lib">'+top+(tab!=='all'&&!publishedIn(x).length&&tab==='versions'?'<div class="libempty"><h2>还没有可用版本</h2>'+(x.list.length?b('查看构建记录',`open(${x.id},'history')`):'添加文档，开始首次构建。')+'</div>':bar())+'</div>'
  }
 
@@ -422,7 +424,7 @@ const km=(()=>{
    <div class="destHint">将在 <b>${esc(x.name)}</b> 创建 <b>V${(latest(x)?.v||0)+1}</b>　·　${versions.length?'保留历史版本，完成后手动切换':'首次构建，成功后可使用'}</div>
    ${r?.v&&r!==latest(x)?'<small class="rust">基于历史版本 V'+r.v+' 构建，之后版本的资料变更不会自动带入。</small>':''}
    <input type="file" id="pick" hidden multiple accept=".txt,.md,.csv" onchange="km.take(this)">
-   <div class="row"><div class="libgroup">${b('＋ 选择文件','pickFiles()','primary upload-action')}${b('添加示例资料','sample()')}</div><small>支持 TXT、Markdown、CSV</small></div>
+   <div class="row"><div class="libgroup">${plus('选择文件','pickFiles()','primary upload-action')}${b('添加示例资料','sample()')}</div><small>支持 TXT、Markdown、CSV</small></div>
    <div class="libfiles"></div>
    <label class="vfield">版本名称<input id="vname" maxlength="48" placeholder="选填，例如：补充开户规则" oninput="km.versionName(this.value)"></label>
    <small>本地演示只保留文件名，不读取正文、不外发。资料仅加入当前知识库。</small>
@@ -530,7 +532,7 @@ const km=(()=>{
   const x=focus(),r=used(x)
   const base=`<div class="lib">${b('‹　版本管理',`open(${x.id})`,'back')}<h1>${esc(x.name)}</h1><p class="muted">V${r.v} · ${esc(title(r))}　/　${r.docs.length} 份资料　/　${r.count} 个知识页面</p>`
   if(workspace===0)return overview()
-  if(workspace===1)return base+'<div class="row"><h2>原始资料</h2>'+b('＋ 添加文档',`add(${x.id},${r.id})`,'primary upload-action')+'</div>'+filesView(r)+'</div>'
+  if(workspace===1)return base+'<div class="row"><h2>原始资料</h2>'+plus('添加文档',`add(${x.id},${r.id})`,'primary upload-action')+'</div>'+filesView(r)+'</div>'
   if(workspace===4)return mockChat()
   return knowledge(x,r)
  }

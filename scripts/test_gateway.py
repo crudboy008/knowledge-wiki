@@ -45,7 +45,7 @@ class GatewayChecks(unittest.TestCase):
                 self.assertEqual(str(request.url), "https://api.deepseek.com/chat/completions")
             else:
                 self.assertNotIn("thinking", data)
-                self.assertEqual(str(request.url), "http://127.0.0.1:3425/v1/chat/completions")
+                self.assertEqual(str(request.url), "http://127.0.0.1:9427/v1/chat/completions")
             self.assertEqual(data["reasoning_effort"], "high")
             if calls == 1:
                 result = {"role": "assistant", "reasoning_content": "合成推理", "tool_calls": [{

@@ -57,8 +57,11 @@ def _source_detail(item: dict[str, Any]) -> str:
 
 
 def _search_scope(args: dict[str, Any]) -> str:
+    if args.get("directory"):
+        side = "原文" if args["scope"] == "raw" else "知识"
+        return f"{side}目录 {args['directory']}"
     if args["scope"] == "raw":
-        return "原文资料"
+        return f"原文资料 {target}" if (target := args.get("target")) else "原文资料"
     if target := args.get("target"):
         return f"知识页面 {target}"
     return "本版知识库"
@@ -67,10 +70,13 @@ def _search_scope(args: dict[str, Any]) -> str:
 def _tool_detail(name: str, args: dict[str, Any], output: dict[str, Any], observation: dict[str, Any]) -> list[str]:
     if name == "search":
         hits = output["hits"]
+        files = output.get("view") == "files"
+        label = "份匹配文件" if files else "条命中"
+        position = "首次命中第" if files else "第"
         return [
             f"搜索词：{args['query']}。范围：{_search_scope(args)}。{'续页' if args.get('cursor') else '首查'}。",
-            f"本次返回 {len(hits)} 条命中。{'还有下一页。' if output.get('cursor') else '查询结束。'}",
-            *(f"{hit['target']}（{hit.get('file_name', '文件名未报告')}）第 {hit['start']} 行，"
+            f"本次返回 {len(hits)} {label}。{'还有下一页。' if output.get('cursor') else '查询结束。'}",
+            *(f"{hit['target']}（{hit.get('file_name', '文件名未报告')}）{position} {hit['start']} 行，"
               f"可读范围 {hit['readable_start']}–{hit['readable_end']} 行"
               for hit in hits),
             *(f"{hit['资源编号']} 第 {hit['命中起行']} 行的已登记定位：{_source_detail(item)}"
@@ -92,8 +98,11 @@ def _tool_detail(name: str, args: dict[str, Any], output: dict[str, Any], observ
         f"{'续页' if args.get('cursor') else '首查'}。分类：{args.get('category') or '全部'}。返回 {len(items)} 项。"
         + ("还有下一页。" if output.get("cursor") else "目录查询结束。"),
     ]
+    if args.get("pattern"):
+        header.append(f"文件通配式为 {args['pattern']}。")
     if name == "list_pages":
         return [*header, *(f"{page['page_id']}　{page['title']}（{page['category']}），共 {page['line_count']} 行。"
+                           + (f"用途 {page['description']}" if page.get("description") else "")
                            for page in items)]
     details: list[str] = []
     for document in items:

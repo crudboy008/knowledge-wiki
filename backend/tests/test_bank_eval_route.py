@@ -82,7 +82,7 @@ class BankGatewayTest(IsolatedAsyncioTestCase):
 
         async def respond(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            self.assertEqual(str(request.url), "http://127.0.0.1:3425/v1/chat/completions")
+            self.assertEqual(str(request.url), "http://127.0.0.1:9427/v1/chat/completions")
             self.assertEqual(request.headers["User-Agent"], "KnowledgeWiki/1.0")
             self.assertNotIn("Authorization", request.headers)
             self.assertRegex(request.headers["x-opencode-session"], r"^[0-9a-f]{32}$")

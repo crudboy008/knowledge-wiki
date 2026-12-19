@@ -44,11 +44,11 @@
   background: transparent;
   border: 0;
 }
-.trace-global { display: block; padding: 7px; font-weight: 600; }
+.trace-global { display: block; padding: 8px 12px; font-weight: 600; }
 .trace-global small { display: block; font-weight: 400; }
 .trace-global[aria-pressed="true"] { color: var(--rust); background: var(--trace-selected); }
 .trace-batch-codes { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; }
-.trace-batch-code { font-size: 12px; padding: 3px 5px; border-radius: 5px; border: 0; background: transparent; }
+.trace-batch-code { font-size: 12px; padding: 3px 8px; border-radius: 6px; border: 0; background: transparent; max-width: 100%; overflow-wrap: anywhere; }
 .trace-batch-code.more { margin-left: auto; }
 .trace-batch-code:is(.hit,.more) { color: var(--rust); background: var(--trace-selected); }
 .trace-batches .trace-pagination [data-pager] { gap: 4px; padding: 6px 0; }
@@ -80,7 +80,7 @@
 .trace-quick span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .trace-all-files {
   flex: none;
-  padding: 5px 8px;
+  padding: 5px 12px;
   border-color: var(--trace-border);
   background: var(--trace-selected);
   color: var(--rust);
@@ -95,7 +95,8 @@
 }
 
 .trace-stages { border-bottom: 1px solid var(--line); padding: 0 0 6px; }
-.trace-choice { padding: 4px 8px; border: 1px solid transparent; border-radius: 7px; background: transparent; }
+.trace-choice { padding: 6px 12px; border: 1px solid transparent; border-radius: 8px; background: transparent; }
+.trace-stages .trace-choice { padding: 7px clamp(10px, 2.5%, 16px); }
 .trace-choice[aria-pressed="true"] { background: var(--trace-selected); color: var(--rust); border-color: var(--trace-border); }
 .trace-stage-categories:not(:empty), .trace-scopes { margin: 6px 0; }
 .trace-stage-note { font-size: 13px; margin: 7px 0; }
@@ -164,7 +165,7 @@
   border: 1px solid var(--line);
   border-radius: 8px;
   margin: 3px 0;
-  padding: 5px 7px;
+  padding: 7px 12px;
   background: transparent;
   text-align: left;
   overflow-wrap: anywhere;
@@ -191,7 +192,7 @@
 .trace-page-link { padding: 0; border: 0; background: transparent; color: var(--rust); text-align: left; overflow-wrap: anywhere; }
 .trace-evidence { margin: 5px 0; padding: 4px 8px; border-left: 2px solid var(--trace-border); white-space: pre-wrap; }
 .trace-evidence-actions .link { padding: 3px 0; }
-.trace-citation { padding: 1px 4px; margin: 1px 1px 0; border-radius: 4px; border: 0; background: var(--trace-selected); color: var(--rust); font-size: 12px; }
+.trace-citation { padding: 1px 8px; margin: 1px 1px 0; border-radius: 5px; border: 0; background: var(--trace-selected); color: var(--rust); font-size: 12px; }
 .trace-text-row { display: grid; grid-template-columns: 3ch minmax(0, 1fr); gap: 9px; border-bottom: 1px solid var(--line); padding: 4px 5px; white-space: pre-wrap; }
 .trace-text-row.located { background: var(--trace-selected); scroll-margin-top: 101px; }
 .trace-text, .trace-added, .trace-removed { padding: 5px 8px; white-space: pre-wrap; }

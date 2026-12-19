@@ -13,14 +13,14 @@ from time import monotonic
 import httpx
 import yaml
 
-from ..model_route import BANK_EVAL, MAGPIE_FLASH_MODEL, MODEL_CONFIG_PATH, OFFICIAL_MODEL, allowed_models
+from ..model_route import BANK_EVAL, MAGPIE_BASE_URL, MAGPIE_FLASH_MODEL, MODEL_CONFIG_PATH, OFFICIAL_MODEL, allowed_models
 from .protocol import (
     EFFORT, MODEL, ROLES, Json, JsonObject, ModelReply, ModelRequest, RejectedModelReply, Role, RuntimeFailure,
     TextDelta, ToolCall, Usage, encode, parse_object, request_body,
 )
 
 _DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-_MAGPIE_URL = "http://127.0.0.1:3425/v1/chat/completions"
+_MAGPIE_URL = MAGPIE_BASE_URL + "chat/completions"
 _CONFIG_PATH = MODEL_CONFIG_PATH
 _SESSION_SALT = token_bytes(32)  # 进程级随机密钥，只用于生成代理会话编号。
 _LINE_END = re.compile(rb"\r\n?|\n")

@@ -17,10 +17,20 @@ from backend.wiki.application.build_ports import Progress, StageTask
 from backend.wiki.domain.materials import SourceInput
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
 from backend.wiki.main import create_app
-from backend.wiki.runtime.batch_draft import ExistingFactError
 from backend.wiki.runtime.knowledge import KnowledgeWorker
 from backend.wiki.runtime.loop import ToolLoop
 from backend.wiki.runtime.protocol import ModelReply, ModelRequest, ToolCall, Usage
+
+
+def _directory(review: bool = False) -> list[tuple[str, dict[str, Any]]]:
+    path = "wiki/_index.md"
+    content = ("# 知识索引\n\n## 从哪里开始\n登记见 [[star]]。\n\n## 办理事项\n"
+               "- [[star]] — 登记条件\n- [[escalations]] — 风险\n- [[_schema]] — 规范")
+    if review:
+        content += "\n- [[questions-d0001]] — 待核事项"
+    return [("read", {"file_path": path}),
+            ("edit", {"file_path": path, "old_string": "# 知识索引", "new_string": content}),
+            ("read", {"file_path": path})]
 
 
 class _Model:
@@ -68,6 +78,7 @@ class _Model:
                     ("edit", {"file_path": "wiki/entities/star.md", "old_string": damaged, "new_string": self.old_fact}),
                     ("read", {"file_path": "wiki/entities/star.md"}),
                 ]
+            commands.extend(_directory(self.mode == "review"))
             commands.append(("finish", {"result": {"index_entries": 4 if self.mode == "review" else 3,
                                                    "changes": "核对索引和可回查证据。"}}))
         elif request.role == "resolver":
@@ -80,7 +91,7 @@ class _Model:
             ]
             if index >= 4:
                 raw = outputs[0]["data"]["lines"][0]
-                issue = json.loads(raw.removeprefix("- "))["issue_id"]
+                issue = raw.split("〔疑问 ")[1].split("〕")[0]
                 if (outputs[2]["data"]["search_path"] != "wiki" or not outputs[2]["data"]["hits"]
                         or any(not hit["file_path"].startswith("wiki/") for hit in outputs[2]["data"]["hits"])
                         or outputs[3]["data"]["search_path"] != "batches" or outputs[3]["data"]["hits"]):
@@ -126,7 +137,7 @@ class _Model:
                     if self.mode == "alias":
                         commands += [
                             ("edit", {"file_path": "wiki/entities/star.md", "old_string": "aliases: []",
-                                      "new_string": 'aliases: ["伪造别名"]'}),
+                                      "new_string": 'aliases: ["错误格式"'}),
                             ("edit", {"file_path": "wiki/entities/star.md", "old_string": "aliases: []",
                                       "new_string": 'aliases: ["星桥科技"]'}),
                             ("read", {"file_path": "wiki/entities/star.md"}),
@@ -157,7 +168,11 @@ class _Model:
                         ("read", {"file_path": "wiki/entities/star.md"}),
                         ("finish", {"result": {}}),
                     ]
-                review_result = {"invalid_existing": True, "notes": "原文与已写事实相反"} if self.mode == "conflict" else {}
+                if self.mode == "conflict":
+                    commands.extend([("edit", {"file_path": "wiki/entities/star.md", "old_string": self.fact,
+                                               "new_string": "- 登记期限为三年 [d0001-c0001]"}),
+                                     ("read", {"file_path": "wiki/entities/star.md"})])
+                review_result = {"notes": "已核对登记期限"} if self.mode == "conflict" else {}
                 commands.append(("finish", {"result": review_result}))
         expected_failure = ((request.role == "resolver" and index in (5, 7))
                             or (request.role == "analyzer" and self.mode == "review" and index == 7)
@@ -166,7 +181,7 @@ class _Model:
         if outputs and not outputs[-1]["ok"]:
             if not expected_failure:
                 raise AssertionError(outputs[-1])
-            if request.role == "organizer" and "迁移后缺失原有事实或别名" not in outputs[-1]["missing"]:
+            if request.role == "organizer" and "原事实与引证" not in str(outputs[-1]["missing"]):
                 raise AssertionError(outputs[-1])
         elif expected_failure:
             raise AssertionError("无效提交没有被拦截")
@@ -181,6 +196,8 @@ class _Model:
         expected = {"glob", "grep", "read", "write", "edit", "finish"}
         if request.role == "resolver":
             expected.add("resolve_issue")
+        if request.role == "analyzer":
+            assert "invalid_existing" not in json.dumps(request.tools)
         if offered != expected:
             raise AssertionError(offered)
 
@@ -195,14 +212,13 @@ class PublicBuildTests(unittest.IsolatedAsyncioTestCase):
     async def test_genuine_resolution_receipt_allows_broken_page_to_publish_as_review(self) -> None:
         await self._check_build(_Model("review"))
 
-    async def test_analyzer_can_stop_publication_for_an_unrepairable_existing_fact(self) -> None:
-        with self.assertRaises(ExistingFactError):
-            await self._check_build(_Model("conflict"))
+    async def test_analyzer_can_correct_existing_fact_and_finish(self) -> None:
+        await self._check_build(_Model("conflict"))
 
     async def test_fully_read_fragment_without_evidenced_facts_completes_and_is_observed(self) -> None:
         await self._check_build(_Model("no_fact"))
 
-    async def test_only_read_alias_is_accepted_and_entity_type_is_saved_in_yaml(self) -> None:
+    async def test_malformed_alias_is_rejected_and_entity_type_is_saved_in_yaml(self) -> None:
         await self._check_build(_Model("alias"))
 
     async def test_inline_replacement_preserves_atomic_read_permission_and_evidence(self) -> None:
@@ -223,9 +239,9 @@ class PublicBuildTests(unittest.IsolatedAsyncioTestCase):
                     ("edit", {**redirect, "old_string": "name: sta", "new_string": "name: oth"}, "页首"),
                     ("read", {"file_path": index}, None),
                     ("edit", {"file_path": index, "old_string": "系统维护区开始", "new_string": "另一正文",
-                              "replace_all": True}, "程序维护"),
+                              "replace_all": True}, "重新查看待改行"),
                     ("read", {"file_path": page, "view_range": [8, 8]}, None),
-                    ("edit", {**redirect, "old_string": "[d0001-c0001]", "new_string": ""}, "保留受影响事实"),
+                    ("edit", {**redirect, "old_string": "[d0001-c0001]", "new_string": "[d0001-c9999]"}, "引证"),
                     ("edit", {**redirect, "replace_all": True}, None),
                     ("finish", {"result": {"index_entries": 3}}, "缺口"),
                     ("read", {"file_path": page, "view_range": [7, 8]}, None),
@@ -235,6 +251,7 @@ class PublicBuildTests(unittest.IsolatedAsyncioTestCase):
                     ("finish", {"result": {"index_entries": 3}}, None),
                 ]
                 results = [json.loads(str(row["content"])) for row in request.messages if row["role"] == "tool"]
+                commands[-1:-1] = [(name, params, None) for name, params in _directory()]
                 for outcome, (_, _, error) in zip(results, commands):
                     if error is None:
                         assert outcome["ok"], outcome
@@ -347,12 +364,14 @@ class PublicBuildTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("待复核", audit.issues[0])
                 self.assertNotIn("已解决", audit.issues[0])
                 issue = (root / "wiki/open_questions/questions-d0001.md").read_text(encoding="utf8")
-                self.assertIn(model.call_ids[0], issue)
+                self.assertNotIn(model.call_ids[0], issue)
                 self.assertIn("d0001-c0001", issue)
+            if model.mode == "conflict":
+                self.assertIn("登记期限为三年", (root / "wiki/entities/star.md").read_text(encoding="utf8"))
             if model.mode == "alias":
                 page = (root / "wiki/entities/star.md").read_text(encoding="utf8")
                 self.assertIn('aliases: ["星桥科技"]', page)
-                self.assertIn('metadata: {"type": "company"}', page)
+                self.assertIn('metadata:\n  type: company', page)
                 self.assertNotIn("伪造别名", page)
 
 

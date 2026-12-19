@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 from backend.tests.release_fixture import prepare_release
@@ -13,12 +14,13 @@ from backend.wiki.application.inquiry_port import HistoryTurn, InquiryRequest, M
 from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import BilingualMap, BuildSelection, BuiltinSample, LineMapping, SourceInput, digest
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
+from backend.wiki.infrastructure.material_files import json_bytes
 from backend.wiki.infrastructure.version_reader import VersionReader
 from backend.wiki.runtime.inquiry import InquiryEngine
 from backend.wiki.runtime.inquiry_answer import InquiryAnswerFailure
 from backend.wiki.runtime.loop import Budget, ToolLoop
 from backend.wiki.runtime.protocol import (
-    Json, ModelReply, ModelRequest, RuntimeFailure, TextDelta, ToolCall, Usage, parse_object, tool_content,
+    Json, JsonObject, ModelReply, ModelRequest, RuntimeFailure, TextDelta, ToolCall, Usage, parse_object, tool_content,
 )
 
 
@@ -127,6 +129,57 @@ class InquiryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.citations, ())
         self.assertEqual(self.deltas, [f"声明价格为八十元 [{self.duplicate_cid}]（引用未核验）。"])
 
+    async def test_published_description_issue_and_merged_link_lead_to_delivered_citation(self) -> None:
+        accepted = self.intake.accept(BuildSelection(True, sample_id="demo"), "更新的合成知识版")
+        run = self.intake.start(accepted.run.run_id)
+        root = self.store.path(run.run_id)
+        proof = prepare_release(root, run)
+        cid = run.documents[0].citations[0].cid
+        purpose = "收录合成交易的原始金额与待核事项"
+        manifest = parse_object((root / "pages.json").read_text(encoding="utf-8"))
+        pages = cast(list[JsonObject], manifest["pages"])
+        entry = next(page for page in pages if page["page_id"] == "_index")
+        entry["links"] = ["example", "questions-d0001"]
+        example = next(page for page in pages if page["page_id"] == "example")
+        example.update(description=purpose, aliases=["old-example"], evidence=[{"cid": cid, "start": 7, "end": 7}])
+        issue_path = "wiki/open_questions/questions-d0001.md"
+        pages.append({"page_id": "questions-d0001", "title": "合成交易疑问", "category": "待解疑问", "aliases": [],
+                      "path": issue_path, "source_doc_id": "d0001", "links": ["example"], "evidence": []})
+        (root / "wiki/open_questions").mkdir()
+        files = {
+            "wiki/_index.md": "# 索引\n- 金额条款 [[example]]\n- 疑问 [[questions-d0001]]\n".encode(),
+            "wiki/entities/example.md": (f"---\nname: example\ntitle: 合成主体\ndescription: {purpose}\n---\n"
+                                         f"# 合成主体\n交易金额为八十元 [{cid}]\n").encode(),
+            issue_path: "# 合成交易疑问\n- 旧主题合并后的核对入口 [[example]]。\n".encode(),
+            "pages.json": json_bytes(manifest),
+        }
+        for path, content in files.items():
+            (root / path).write_bytes(content)
+            proof.digests[path] = digest(content)
+        self.store.publish(run.run_id, proof)
+
+        query = "成交对价几何？"
+        calls = (
+            _call(1, "search", scope="wiki", query=query, view="files"), _call(2, "list_pages", category=None),
+            _wiki_read(3, "_index"), _wiki_read(4, "questions-d0001"),
+            _call(5, "search", scope="wiki", query="交易金额", target="example", view="lines"),
+            _wiki_read(6, "example", 7, 7),
+        )
+        script = _Script(*((ModelReply(calls=(call,)),) for call in calls), _frames(f"合成交易对价为八十元 [{cid}]。"))
+        result = await InquiryEngine(ToolLoop(script), self.reader).answer(
+            InquiryRequest(run.run_id, "wiki", query), self._emit, asyncio.Event(),
+        )
+        receipts = [parse_object(str(message["content"])) for message in script.requests[-1].messages if message["role"] == "tool"]
+        self.assertEqual(receipts[0]["data"], {"hits": [], "cursor": None, "view": "files"})
+        self.assertIn(purpose, tool_content(receipts[1]))
+        self.assertIn("[[questions-d0001]]", tool_content(receipts[2]))
+        self.assertIn("[[example]]", tool_content(receipts[3]))
+        hits = cast(list[JsonObject], cast(JsonObject, receipts[4]["data"])["hits"])
+        self.assertEqual((hits[0]["target"], hits[0]["start"]), ("example", 7))
+        self.assertNotIn(cid, tool_content(receipts[4]))
+        self.assertEqual(result.citations[0]["cid"], cid)
+        self.assertEqual(self.deltas, ["合成交易对价为八十元 [1]。"])
+
     async def test_same_conversation_wiki_streams_real_frames_then_raw_uses_only_question(self) -> None:
         question = "那主体呢？"
         resolved = "合成交易的主体是谁？"
@@ -157,7 +210,7 @@ class InquiryRuntimeTest(unittest.IsolatedAsyncioTestCase):
         task = parse_object(str(last.messages[1]["content"]))
         self.assertEqual(task["本轮用户问题"], question)
         self.assertEqual(task["历史用户提问"], [unrelated, previous])
-        self.assertIn("只读交易知识库", str(task["只读挂载说明"]))
+        self.assertTrue(str(task["只读挂载说明"]).startswith("只读知识库。"))
         self.assertIn("escalations.md（重点风险）", str(task["只读挂载说明"]))
         wiki_prompt = str(script.requests[0].messages[0]["content"])
         for phrase in ("前 60 行", "在该文件中搜索", "CONFLICT（冲突）", "知识库中没有该信息", "几句话加上引用"):

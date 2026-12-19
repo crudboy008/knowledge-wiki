@@ -44,7 +44,7 @@ class DemoTransport:
                 assert str(request.url) == "https://api.deepseek.com/chat/completions"
                 assert request.headers["authorization"] == "Bearer synthetic-offline"
             else:
-                assert str(request.url) == "http://127.0.0.1:3425/v1/chat/completions"
+                assert str(request.url) == "http://127.0.0.1:9427/v1/chat/completions"
                 assert "authorization" not in request.headers
                 if MODEL == MAGPIE_FLASH_MODEL:
                     assert request.headers["User-Agent"] == "KnowledgeWiki/1.0"

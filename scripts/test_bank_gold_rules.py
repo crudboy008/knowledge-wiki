@@ -3,9 +3,22 @@ import hashlib
 import json
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, TypedDict
 
 from scripts.check_bank_gold import verify_rules
+
+
+class RuleMapping(TypedDict):
+    编号: str
+    规则编号: str
+    源编号: list[str]
+
+
+class CaseMapping(TypedDict):
+    案例编号: str
+    映射: list[RuleMapping]
 
 
 class GoldRulesTest(unittest.TestCase):
@@ -16,29 +29,33 @@ class GoldRulesTest(unittest.TestCase):
         self.folder.mkdir()
         source = self.folder.parent / "旧"
         source.mkdir()
-        self.records = [
+        self.records: list[dict[str, Any]] = [
             {"案例编号": case, "必要知识点": [
                 {"编号": f"K{i}", "用途": "必要结论", "依据": [f"A:{i}"]} for i in (1, 2)
             ]} for case in ("甲", "乙")
         ]
         old = source / "标准知识点.jsonl"
         old.write_text("".join(json.dumps(r) + "\n" for r in self.records), encoding="utf8")
-        self.freeze = {"源版本": "旧", "源知识点指纹": hashlib.sha256(old.read_bytes()).hexdigest(),
-                       "文件指纹": {}, "统计": {"共享规则总数": 2, "跨题复用规则数": 2}}
+        self.freeze: dict[str, Any] = {
+            "源版本": "旧", "源知识点指纹": hashlib.sha256(old.read_bytes()).hexdigest(),
+            "文件指纹": {}, "统计": {"共享规则总数": 2, "跨题复用规则数": 2},
+        }
         self.rules = [
             {"规则编号": f"R{i}", "适用对象": "账户", "适用条件": "支付", "判断项": item,
              "标准值": "限额", "引用题数": 2, "依据": [f"A:{i}"]}
             for i, item in enumerate(("单笔", "日累计"), 1)
         ]
-        self.mapping = [
+        self.mapping: list[CaseMapping] = [
             {"案例编号": case, "映射": [
                 {"编号": f"K{i}", "规则编号": f"R{i}", "源编号": [f"K{i}"]} for i in (1, 2)
             ]} for case in ("甲", "乙")
         ]
 
     def check(self) -> None:
-        for name, items in [("业务规则.jsonl", self.rules), ("逐题映射.jsonl", self.mapping),
-                            ("规则与变更说明.md", [])]:
+        fixtures: list[tuple[str, Sequence[object]]] = [
+            ("业务规则.jsonl", self.rules), ("逐题映射.jsonl", self.mapping), ("规则与变更说明.md", []),
+        ]
+        for name, items in fixtures:
             data = "".join(json.dumps(item) + "\n" for item in items).encode()
             (self.folder / name).write_bytes(data)
             self.freeze["文件指纹"][name] = hashlib.sha256(data).hexdigest()

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from backend.tests.test_public_build import _Model
+from backend.tests.test_public_build import _Model, _directory
 from backend.wiki.main import create_app
 from backend.wiki.runtime.protocol import ModelReply, ModelRequest, ToolCall, Usage
 
@@ -49,8 +49,13 @@ class _CorrectionModel(_Model):
             call = ToolCall("edit-fixed", "edit", json.dumps({
                 "file_path": _PATH, "old_string": old, "new_string": old.replace("方案 A", "方案 甲"),
             }, ensure_ascii=False))
-        elif len(replies) == 4:
-            assert "方案 甲" in str(replies[-1]["content"])
+        elif 4 <= len(replies) < 7:
+            if len(replies) == 4:
+                assert "方案 甲" in str(replies[-1]["content"])
+            name, args = _directory()[len(replies) - 4]
+            call = ToolCall(f"catalog-{len(replies)}", name, json.dumps(args, ensure_ascii=False))
+        elif len(replies) == 7:
+            assert "知识索引" in str(replies[-1]["content"])
             call = ToolCall("submit", "finish", '{"result":{"index_entries":3}}')
         else:
             assert len(replies) in (0, 3)

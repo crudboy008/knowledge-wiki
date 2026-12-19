@@ -63,11 +63,15 @@ class SharedEditAccessTest(TestCase):
         current = self.worker._pages[key]
         self.assertEqual(current.source_doc_id, "d1")
         self.assertEqual(current.lines[:-1], old_page.lines[:-1])
-        self.assertEqual(current.lines[-1], f"- 另份披露确认乙事项。 [{other}]")
+        self.assertEqual(current.lines[-1], f"另份披露确认乙事项。 [{other}]")
         self.assertEqual([item.id for item in current.evidence], [proof, other])
-        pages = render_pages(self.worker._pages, {}, frozenset(), self.worker._source_names, organized=True)
+        index = self.worker._pages["_index"]
+        catalog = ("## 规范与风险", "- [[_schema]] — 规范", "- [[escalations]] — 风险",
+                   "## 披露", f"- [[{key}]] — 主体披露")
+        pages = render_pages({**self.worker._pages, "_index": type(index)(index.info, index.lines + catalog, ())},
+                             {}, frozenset(), self.worker._source_names, organized=True)
         owners = {cid: source for cid, (source, _) in self.worker._evidence_text.items()}
-        content = manifest(pages, self.scenario.prepared.run_id, owners)
+        content = manifest(pages, self.scenario.prepared.run_id, owners, model_catalog=True)
         root = self.scenario.raw.parent / "release-check"
         root.mkdir()
         write_preparation(root, self.scenario.prepared)
@@ -157,8 +161,8 @@ class SharedEditAccessTest(TestCase):
         self.read_back(author, added)
         author.finish({"fragments": ["f0001"]})
         final = self.worker._pages[key].lines
-        self.assertEqual(final[start - 1:], (f"- 乙核查补正。 [{other}]", f"- 甲的另一事实。 [{own}]",
-                                             f"- 甲重读后补充背景。 [{own}]"))
+        self.assertEqual(final[start - 1:], (f"乙核查补正。 [{other}]", f"甲的另一事实。 [{own}]",
+                                             f"甲重读后补充背景。 [{own}]"))
 
     def test_concurrent_edit_before_pending_rows_only_shifts_original_readback(self) -> None:
         _, author = self.open("extractor", "b0001")
@@ -184,7 +188,7 @@ class SharedEditAccessTest(TestCase):
         self.assertEqual((blocked.exception.start, blocked.exception.end), (actual, actual))
         self.assertIn("待回读事实", self.read(author, key, actual, actual)["lines"][0])
         self.read_back(author, self.tool(author, more))
-        self.assertIn(f"- 乙补正第二行。 [{other}]", self.worker._pages[key].lines)
+        self.assertIn(f"乙补正第二行。 [{other}]", self.worker._pages[key].lines)
 
     def test_organizer_has_source_names_for_writing_and_only_wiki_evidence(self) -> None:
         _, author = self.open("extractor", "b0002")

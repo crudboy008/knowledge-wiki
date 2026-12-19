@@ -10,7 +10,8 @@
 .build-process-status { display: block; margin-top: 6px; color: var(--muted); font-size: 13px; }
 .build-stage-path {
   --build-axis: 25px;
-  --build-roll: 460ms cubic-bezier(.25,.65,.37,1);
+  --build-diameter: 32px;
+  --build-roll: 1600ms cubic-bezier(.3,.45,.4,1);
   position: relative;
   height: 75px;
   margin: 8px 24px;
@@ -28,8 +29,60 @@
   transform: translateY(-50%);
   border-radius: 999px;
   background: #e8e4db;
+  container-type: inline-size;
 }
-.build-stage-fill { width: 0; height: 100%; border-radius: inherit; background: var(--accent); }
+@property --build-slot-width {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+.build-stage-fill {
+  /* 外轨五段等宽，在填充层把外轨单位解析成长度，供球后的短纹使用。 */
+  --build-slot-width: 20cqw;
+  position: relative;
+  width: 0;
+  height: 100%;
+  overflow: hidden;
+  container-type: inline-size;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.build-stage-beam {
+  display: none;
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: min(198px, 66%);
+  pointer-events: none;
+  filter: opacity(.78);
+  background: linear-gradient(90deg, transparent, #ed86473b 14%, #ff9b52ad 39%, #ffbf74 59%,
+    #ffda9f 70%, #ffb56e 80%, #e78045a6 92%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  @container (min-width: 24px) {
+    .build-stage-path[data-flowing="true"] .build-stage-beam {
+      display: block;
+      animation: build-stage-beam 5.1s linear infinite;
+    }
+    .build-stage-path[data-flowing="true"] .build-stage-fill::after {
+      content: "";
+      position: absolute;
+      inset: 0 11px 0 auto;
+      /* 随填充层的实际宽度跨段。微量偏移避免落在整槽位置时因像素取整回落到上一段。 */
+      width: min(108px, max(0px, calc(mod(100% + 0.1px, var(--build-slot-width)) - 30.1px)));
+      pointer-events: none;
+      background: repeating-linear-gradient(113deg, transparent 0 9px, #ffcd8c 10px 14px, transparent 15px 17.5px)
+        0 0 / calc(100% + 20px) 100% no-repeat;
+      mask-image: linear-gradient(to left, transparent, #000 6px, #000 41%, transparent);
+      animation: build-stage-tread .53s linear infinite;
+    }
+  }
+}
+@keyframes build-stage-beam {
+  0% { transform: translate3d(-100%, 0, 0); opacity: 0; }
+  10%, 89% { opacity: .96; }
+  100% { transform: translate3d(100cqw, 0, 0); opacity: 0; }
+}
+@keyframes build-stage-tread { to { background-position-x: -19.013px; } }
 .build-stage-path .build-stage-pin {
   display: grid;
   width: 42px;
@@ -40,10 +93,17 @@
   background: transparent;
   border-radius: 50%;
 }
+.build-stage-path .build-finish {
+  left: 100%;
+  pointer-events: none;
+}
+.build-stage-path .build-stage-orb,
+.build-stage-path .build-stage-dot {
+  width: var(--build-diameter);
+  height: var(--build-diameter);
+}
 .build-stage-dot {
   display: grid;
-  width: 32px;
-  height: 32px;
   place-items: center;
   border-radius: 50%;
   border: 1px solid #d7d1c6;
@@ -87,8 +147,37 @@
 }
 .build-stage-path[data-rolling="true"] .build-stage-orb { transition: left var(--build-roll); }
 .build-stage-path[data-rolling="true"] .build-stage-fill { transition: width var(--build-roll); }
-.build-stage-path[data-rolling="true"] .build-stage-orb .logo { transition: transform var(--build-roll); }
-.build-replay-actions { margin-bottom: 9px; }
+.build-stage-path[data-overview="true"] { --build-roll: 100ms linear; }
+@keyframes build-spin { to { rotate: 1turn; } }
+@media (prefers-reduced-motion: no-preference) {
+  .build-stage-orb .logo { animation: build-spin 2.8s linear infinite paused; }
+  .build-stage-path[data-spinning="true"] .build-stage-orb .logo,
+  .build-stage-path[data-rolling="true"]:not([data-overview="true"]) .build-stage-orb .logo {
+    animation-play-state: running;
+  }
+}
+.build-live-event { margin: 6px 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.build-replay-actions { margin: 8px 0 12px; gap: 6px 16px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.build-replay-group { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.build-replay-slider { flex: 1 1 160px; min-width: 100px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.build-replay-number {
+  width: 68px;
+  padding: 5px 4px;
+  border: 1px solid #dcd8cf;
+  border-radius: 8px;
+  background: var(--paper);
+  text-align: center;
+  appearance: textfield;
+}
+.build-replay-number::-webkit-inner-spin-button { appearance: none; }
+.build-replay-event {
+  flex: 1 0 100%;
+  min-width: 0;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .build-trace-scope > span { color: var(--muted); font-size: 13px; }
 .build-trace-scope .build-process-source {
   width: min(27rem, 100%);
@@ -139,6 +228,5 @@
 
 @media (prefers-reduced-motion: reduce) {
   .build-stage-path[data-rolling="true"] .build-stage-orb,
-  .build-stage-path[data-rolling="true"] .build-stage-fill,
-  .build-stage-path[data-rolling="true"] .build-stage-orb .logo { transition: none; }
+  .build-stage-path[data-rolling="true"] .build-stage-fill { transition: none; }
 }

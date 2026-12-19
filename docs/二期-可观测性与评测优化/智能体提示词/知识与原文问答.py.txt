@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 from ..application.inquiry_observation import observe_inquiry
-from ..application.inquiry_port import HistoryTurn, InquiryObserver, InquiryProgress, InquiryRequest, InquiryResult
+from ..application.inquiry_port import InquiryObserver, InquiryProgress, InquiryRequest, InquiryResult, bounded_history
 from ..application.reader import Evidence
 from ..domain.materials import BuildError
 from ..infrastructure.version_reader import InquiryDocument, InquiryPage, InquirySource, VersionReader
@@ -21,12 +20,9 @@ from .files import (
 from .inquiry_answer import InquiryText
 from .limits import ROLE_LIMITS
 from .loop import RequestRecord, ToolLoop
-from .protocol import JsonObject, RuntimeFailure, tool_content
+from .protocol import JsonObject, RuntimeFailure, Scope, tool_content
 
-_HISTORY_TURNS = 3  # 同一会话最近的已明确知识提问数上限。
-_HISTORY_CHARS = 1600  # 知识侧历史用户提问总字符数上限。
-
-_WIKI = """你是一名尽职调查分析师智能体。你唯一的知识来源是随附的只读记忆存储，其中包含交易知识库。
+_WIKI = """你是一名知识库问答助手。你唯一的知识来源是随附的只读知识库。
 你读的每一行都要付费，所以请按知识库的布局来阅读。
 1. 阅读 _index.md（知识库索引）的前 60 行，也就是它的“从哪里开始”地图，选出回答问题需要的一两个文件。如果地图里找不到某个名称，就在整个存储中搜索它，先列出匹配的文件，再阅读其中的任何文件。
 2. 打开一个文件时，先读它的前 60 行。长节点以“现状概览”一节开头，并列出其他章节的名称。问题一得到解答就停止。
@@ -47,13 +43,13 @@ _RAW = """你是一名尽职调查分析师智能体。你唯一的知识来源�
 如果文档无法回答这个问题，先明确说“资料室中没有该信息”，再指出需要什么文档。绝不要猜测。
 安静地工作，得到答案后只回复一次。保持简洁，用几句话加上引用。"""
 _CITATIONS = "用中文回答。引用时，把读取结果中对应的可用证据编号原样放在方括号内，每个编号单独一对。"
-_WIKI_MOUNT = """只读交易知识库。_index.md（知识库索引）开头是一张说明从哪里开始的地图。
+_WIKI_MOUNT = """只读知识库。_index.md（知识库索引）开头是一张说明从哪里开始的地图。
 知识库按主题组织，节点是 entities/（主体）下的文件，每个实体、合同或文档部分各有一个文件，旁边还有按文档分别存放的 relations/（关系）、metrics/（指标）和 open_questions/（待解疑问），以本版目录回执为准。
 长节点以“现状概览”一节开头，escalations.md（重点风险）以按重要性排序的风险信号摘要开头，_schema.md（结构规范）解释布局。先读文件开头，再只读你需要的章节。
 事实附有 [source | as-of]（来源与截至日期）出处信息，请引用它。如果知识库没有答案，就说“知识库中没有该信息”，并指出所需的文档。
 通过工具访问本版已发布的文件。read_lines（按行读取）使用索引入口或工具返回的页面编号作 target（资源编号）。list_pages（知识目录）列出已发布页。search（检索）省略 target（资源编号）时查全库，传页面编号时只查该页。scope（范围）使用 wiki（知识范围）。"""
 _RAW_MOUNT = """本版已导入的只读交易资料室文档以中文标准文本提供，长文档分段读取。搜索这些文档，阅读你需要的段落，并引用来源文件。如果文档没有答案，就说“资料室中没有该信息”。绝不要猜测。
-search（检索）返回匹配文档、命中位置和可读行段，list_docs（原文目录）返回授权文档和分段。read_lines（按行读取）用工具返回的资料编号作 target（资源编号），一次填写同一授权区间的起止行。scope（范围）使用 raw（原文范围）。"""
+search（检索）返回匹配文档、命中位置和可读行段，list_docs（原文目录）返回授权文档和分段。search（检索）和 read_lines（按行读取）使用工具返回的资料编号作 target（资源编号）。按行读取一次填写同一授权区间的起止行。scope（范围）使用 raw（原文范围）。"""
 
 
 class _InquiryTools(FileTools):
@@ -65,7 +61,6 @@ class _InquiryTools(FileTools):
     ) -> None:
         self._lines: dict[str, tuple[str, ...]] = {}  # 只含当前侧的授权文本快照。
         self._hits: dict[str, None] = {}  # 原文侧工具实际命中的资料，按首次出现排序。
-        self._listed_documents: set[str] = set()  # 已向模型提供实际可读范围的原文目录项。
         self._names: dict[str, str] = {}  # 授权目录中各资源对应的实际文件名。
         self._placements: dict[str, tuple[FileEvidence, ...]] = {}  # 证据在本侧各文件的实际范围。
         self._sources: dict[str, InquirySource] = {}  # 证据到来源的已登记定位，仅供观察。
@@ -80,7 +75,7 @@ class _InquiryTools(FileTools):
             self._names[page.page_id] = item.path.removeprefix("wiki/")
             self._placements[page.page_id] = evidence
             self._sources.update((entry.cid, entry) for entry in item.sources)
-            page_args.append(Page(PageInfo(page.page_id, page.category, page.title, page.aliases),
+            page_args.append(Page(PageInfo(page.page_id, page.category, page.title, page.aliases, description=page.description),
                                   context.version_id, "published", Path(page.page_id), evidence))
         for doc in documents:
             evidence = tuple(FileEvidence(cid, Span(*span)) for cid, span in doc.citations)
@@ -93,6 +88,10 @@ class _InquiryTools(FileTools):
             self._sources.update((entry.cid, entry) for entry in doc.sources)
             doc_args.append(Document(doc.doc_id, context.version_id, Path(doc.doc_id), fragments, evidence))
         super().__init__(context, pages=page_args, documents=doc_args)
+
+    def _inquiry_name(self, scope: Scope, target: str) -> str:
+        # 目录筛选使用模型可见的文件名，内存读取仍只用快照编号。
+        return self._names[target]
 
     def _read(self, root: Path | None, relative: Path, expected: str | None) -> tuple[str, ...]:
         # 路径是受限工具的内部资源键，问答不从此入口触及文件系统。
@@ -125,15 +124,6 @@ class _InquiryTools(FileTools):
                 for hit in hits:
                     if isinstance(hit, dict) and isinstance(target := hit.get("target"), str):
                         self._hits[target] = None
-        elif isinstance(args, schema.ListDocs):
-            documents = outcome.data.get("docs")
-            if isinstance(documents, list):
-                listed = {target for item in documents
-                          if isinstance(item, dict) and isinstance(target := item.get("doc_id"), str)}
-                new_documents = listed.difference(self._listed_documents)
-                self._listed_documents.update(new_documents)
-                # 新目录项给出了此前不可用的资料编号和可读区间，可在空搜后继续定位。
-                return replace(outcome, progress=outcome.progress or bool(new_documents))
         return outcome
 
     def _source_data(self, cid: str, clipped: Span | None = None) -> JsonObject | None:
@@ -193,20 +183,6 @@ class _InquiryTools(FileTools):
 def _require_running(stop: asyncio.Event) -> None:
     if stop.is_set():
         raise RuntimeFailure("CANCELLED")
-
-
-def _history_questions(history: Sequence[HistoryTurn]) -> list[str]:
-    # 在预算内保留最近的用户提问，作为知识侧单独的上下文。
-    preceding: list[str] = []
-    remaining = _HISTORY_CHARS
-    for turn in reversed(history[-_HISTORY_TURNS:]):
-        value = turn.question.strip()
-        if not value or len(value) > remaining:
-            break
-        preceding.append(value)
-        remaining -= len(value)
-    preceding.reverse()
-    return preceding
 
 
 def _tokens(records: Sequence[RequestRecord]) -> int | None:
@@ -275,10 +251,10 @@ class InquiryEngine:
                                      "总行数": len(entry.page.markdown.splitlines())},
                 }
                 tools = _InquiryTools(context, pages=pages, progress=request.progress)
-                history = _history_questions(request.history)
+                history = bounded_history(request.history)
                 prompt = f"{_WIKI}\n{_CITATIONS}"
                 if history:
-                    task["历史用户提问"] = list(history)
+                    task["历史用户提问"] = [turn.question for turn in history]
                     tools.may_rephrase = True
                     prompt = f"{prompt}\n{_FOLLOW_UP}"
             else:

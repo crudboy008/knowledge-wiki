@@ -62,7 +62,7 @@ class BuildEditFeedbackTests(TestCase):
         self.tools.begin_response()
         with self.assertRaises(_EditMatchError) as miss:
             self.execute(self.tools, edit)
-        original = "- " + json.dumps(issue.payload(), ensure_ascii=False, separators=(",", ":"))
+        original = "- 登记在哪？〔疑问 q1〕 | 状态：待解决 | 待核：登记材料"
         self.assertEqual(miss.exception.match_feedback["matches"], [{"start": 1, "end": 1, "lines": [original]}])
         self.assertEqual(self.worker._issues[issue.id], issue)
         self.assertEqual(miss.exception.match_revision, current_edit_feedback_revision(self.tools, path))

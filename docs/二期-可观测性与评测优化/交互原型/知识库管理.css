@@ -95,3 +95,5 @@ dialog .uploadDesk .fileFilters button{padding:6px 12px}
 #app.lobbyMode .bankProduct{font-size:17px;padding-left:15px;margin-left:15px}
 #app .wkCrumb .bankIdentity{margin-right:8px}
 #app:not(.folded) .wkCrumb .bankIdentity{display:none}
+#app button.km-add,dialog button.km-add{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+button.km-add::before{content:'';flex:none;width:12px;height:12px;background:linear-gradient(currentColor 0 0) center/100% 1.5px no-repeat,linear-gradient(currentColor 0 0) center/1.5px 100% no-repeat}

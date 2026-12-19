@@ -1,7 +1,8 @@
 import { api } from './api/client'
-import type { Doc, Evidence, Gap, PageLink, Text } from './api/contracts'
+import type { Doc, Evidence, Gap, Page, PageLink, Text } from './api/contracts'
 import { button, dateTime, Dialog, externalLink, icon, loading, node, pressed, problem } from './dom'
-import { markdown } from './markdown'
+import { foldKnowledgeSections, groupBuildIssues, pageDescription, pagePreview, separateIndexLinks } from './knowledge-reading'
+import { markdown, type Reference } from './markdown'
 import { Pager } from './pager'
 
 export function documentRow(doc: Doc, open: () => void) {
@@ -159,8 +160,15 @@ export function pageLinkLabel(title: string) {
   return title
 }
 
+type KnowledgeVersion = {
+  /** 当前选择的发布版本编号，用于同版目录、正文和证据查询。 */
+  runId: string
+  /** 由工作区给出的知识库名称和版本序号，用于阅读页与链接预览。 */
+  label: string
+}
+
 export function renderKnowledge(
-  target: HTMLElement, version: string, dialog: Dialog,
+  target: HTMLElement, { runId: version, label: versionLabel }: KnowledgeVersion, dialog: Dialog,
   openChat: (id: string, turn: number, gap: { current: () => boolean, refresh: () => void }) => void,
 ) {
   const search = node('input', 'search')
@@ -170,60 +178,146 @@ export function renderKnowledge(
   const tabs = node('nav', 'tabs')
   tabs.setAttribute('aria-label', '知识分类')
   const content = node('div')
-  const wrap = node('div', 'wrap', node('h1', '', '知识页面'), search, tabs, content)
+  const wrap = node('div', 'wrap knowledge-reader', node('h1', '', '知识页面'), search, tabs, content)
   target.replaceChildren(wrap)
+  const preview = pagePreview(wrap, target, versionLabel)
+  const pager = new Pager('条')
   let directory: PageLink[] = []
   let category = ''
   let revision = 0
   let debounce: number | undefined
+  const history: { nodes: Node[], scroll: number, focus?: HTMLElement }[] = []
 
-  const showPage = async (id: string, fromIssues = false) => {
+  const back = (home: boolean) => {
+    const screen = home ? history.shift() : history.pop()
+    if (!screen) return
+    if (home) history.length = 0
+    ++revision
+    preview.hide()
+    content.replaceChildren(...screen.nodes)
+    target.scrollTop = screen.scroll
+    screen.focus?.focus({ preventScroll: true })
+  }
+
+  const openPage = (id: string, anchor?: string) => {
+    window.clearTimeout(debounce)
+    const focus = document.activeElement
+    history.push({ nodes: Array.from(content.childNodes), scroll: target.scrollTop,
+      ...(focus instanceof HTMLElement && content.contains(focus) ? { focus } : {}) })
+    void showPage(id, anchor)
+  }
+
+  const pageControl = (link: PageLink, label = pageLinkLabel(link.title)) => {
+    const control = button(label, () => openPage(link.page_id), 'chip knowledge-related-link')
+    control.setAttribute('aria-label', link.title)
+    preview.bind(control, link)
+    return control
+  }
+
+  const cite = (citation: string) => dialog.show('引用详情', evidenceReader(version, citation))
+
+  const references = (page: Page, issue = false): Reference => {
+    const pagesById = new Map(page.links.map(link => [link.page_id, link]))
+    return {
+      pattern: issue
+        ? /\[\[[^\[\]\n]+\]\](?: \[定位事实\]\(\.\.\/(?:wiki\/)?(?:entities|relations|metrics|open_questions)\/[a-zA-Z0-9_-]+\.md#fact-[a-f0-9]{32}\))?|\[[^\[\]\n]+\]/g
+        : /\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]/g,
+      resolve: marker => {
+        if (marker.startsWith('[[')) {
+          // 路径只用于识别事实定位标记，跳转使用当前详情登记的同版目标编号。
+          try {
+            const end = marker.indexOf(']]')
+            const link = pagesById.get(decodeURIComponent(marker.slice(2, end)))
+            if (!link) return null
+            const anchor = issue ? /#(fact-[a-f0-9]{32})\)$/.exec(marker)?.[1] : undefined
+            const short = pageLinkLabel(link.title)
+            const caption = page.page.category === '知识索引' || short.length <= 30 ? short : `${short.slice(0, 29)}…`
+            const label = anchor ? `${caption} · 定位事实` : caption
+            return { label, title: `查看${link.title}${anchor ? '并定位事实' : ''}`, pageLink: true,
+              preview: control => preview.bind(control, link), open: () => openPage(link.page_id, anchor) }
+          } catch {
+            return null
+          }
+        }
+        const raw = marker.slice(1, -1)
+        const index = /^[1-9]\d*$/.test(raw) ? Number(raw) - 1 : page.citations.indexOf(raw)
+        const citation = page.citations[index]
+        const label = issue ? `核对原文 [${index + 1}]` : marker
+        return citation ? { label, title: `查看引用 ${marker}`, open: () => cite(citation) } : null
+      },
+    }
+  }
+
+  const detailGroup = (label: string, ...children: HTMLElement[]) => node('details', 'knowledge-extra',
+    node('summary', '', label), node('div', 'related', ...children))
+
+  const showPage = async (id: string, anchor?: string) => {
     const request = ++revision
-    content.replaceChildren(loading('正在读取知识页面…'))
+    preview.hide()
+    const actions = node('div', 'knowledge-actions',
+      button(category === '待解决问题' ? '← 返回构建发现' : '← 返回目录', () => back(true), 'link'))
+    if (history.length > 1) actions.append(button('返回上一页', () => back(false), 'link'))
+    content.replaceChildren(actions, loading('正在读取知识页面…'))
+    target.scrollTop = 0
     try {
       const page = await api.page(version, id)
       if (page.page.page_id !== id) throw new Error('收到的页面与当前知识条目不一致。')
       if (request !== revision) return
-      const pagesById = new Map(page.links.map(link => [link.page_id, link]))
-      const citations = new Set(page.citations)
-      const cite = (citation: string) => dialog.show('引用详情', evidenceReader(version, citation))
-      const body = markdown(page.markdown, {
-        pattern: /\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]/g,
-        resolve: marker => {
-          if (marker.startsWith('[[')) {
-            // 交付正文的目标只解码一次。目录中出现的页面不等于本页已登记的关联。
-            try {
-              const link = pagesById.get(decodeURIComponent(marker.slice(2, -2)))
-              return link ? { label: pageLinkLabel(link.title), title: `查看${link.title}`, pageLink: true, open: () => void showPage(link.page_id) } : null
-            } catch {
-              return null
-            }
-          }
-          const reference = marker.slice(1, -1)
-          // 新正文按位置编号，历史页仍可能直接登记证据编号。
-          const citation = /^[1-9]\d*$/.test(reference)
-            ? page.citations[Number(reference) - 1]
-            : citations.has(reference) ? reference : undefined
-          return citation ? { label: marker, title: `查看引用 ${marker}`, open: () => cite(citation) } : null
-        },
-      }, true)
-      const title = body.firstElementChild?.nodeName === 'H1' && body.firstElementChild.textContent === page.page.title
-        ? null : node('h2', '', page.page.title)
-      const article = node('article', 'panel knowledge-article', title, body)
-      if (page.links.length) article.append(node('h3', '', '关联页面'),
-        node('div', 'related', ...page.links.map(link => {
-          const entry = button(pageLinkLabel(link.title), () => void showPage(link.page_id), 'chip')
-          entry.title = link.title
-          return entry
-        })))
-      if (page.citations.length) article.append(node('h3', '', '来源'),
-        node('div', 'related', ...page.citations.map((citation, index) =>
-          button(`引用 ${index + 1}`, () => cite(citation), 'chip'))))
-      content.replaceChildren(fromIssues
-        ? button('← 返回构建发现', () => void showGaps(), 'link')
-        : button('← 返回目录', () => void showDirectory(), 'link'), article)
+      const index = page.page.category === '知识索引'
+      const body = markdown(page.markdown, references(page, page.page.category === '构建疑问'), true)
+      const first = body.firstElementChild
+      const title = first?.tagName === 'H1' && first.textContent === page.page.title ? first : node('h1', '', page.page.title)
+      if (index) separateIndexLinks(body)
+      const sections = foldKnowledgeSections(body, index)
+      if (sections.length) {
+        const toggle = button('全部收起', () => {
+          const open = sections.every(section => !section.open)
+          for (const section of sections) section.open = open
+          update()
+        }, 'chip')
+        const update = () => { toggle.textContent = sections.some(section => section.open) ? '全部收起' : '全部展开' }
+        for (const section of sections) section.addEventListener('toggle', update)
+        update()
+        actions.append(toggle)
+      }
+      const description = pageDescription(page.page)
+      const aliases = page.aliases ?? []
+      const pageInfo = node('details', 'knowledge-page-info', node('summary', '', '页面信息'),
+        node('div', '', node('div', '', `页面编号 · ${id}`),
+          aliases.length > 0 && node('div', '', `别名 · ${aliases.join('、')}`)))
+      pageInfo.name = 'knowledge-page-meta'
+      const meta = node('div', 'knowledge-meta', node('small', '', `${page.page.category} · ${versionLabel}`),
+        pageInfo)
+      const backlinks = page.backlinks
+      const splits = page.split_pages ?? []
+      const observation = [backlinks && `引用此页 · ${backlinks.length}`, splits.length && '拆分记录'].filter(Boolean).join(' / ')
+      if (observation) {
+        const trace = node('details', 'knowledge-observation', node('summary', '', observation),
+          splits.length > 0 && node('section', '', node('strong', '', '拆分记录'),
+            node('div', 'related', ...splits.map(link => pageControl(link)))),
+          backlinks && node('section', '', node('strong', '', '引用此页的知识页面'),
+            backlinks.length ? node('div', 'related', ...backlinks.map(link => pageControl(link)))
+              : node('p', 'muted', '暂无反向引用。')))
+        trace.name = pageInfo.name
+        meta.append(trace)
+      }
+      const article = node('article', 'panel knowledge-article', title,
+        description && node('p', 'knowledge-description', description), meta, body)
+      if (!index && page.links.length) article.append(detailGroup('关联页面', ...page.links.map(link => pageControl(link))))
+      if (page.citations.length) article.append(detailGroup('来源', ...page.citations.map((citation, position) =>
+        button(`引用 ${position + 1}`, () => cite(citation), 'chip'))))
+      content.replaceChildren(actions, article)
+      if (anchor) {
+        const fact = body.querySelector<HTMLElement>(`[data-fact="${anchor}"]`)
+        if (fact) {
+          const section = fact.closest('details')
+          if (section) section.open = true
+          fact.classList.add('fact-located')
+          fact.scrollIntoView({ block: 'center' })
+        } else article.prepend(node('p', 'notice', '当前知识页没有登记的事实位置。'))
+      }
     } catch (error) {
-      if (request === revision) content.replaceChildren(problem(error, () => void showPage(id, fromIssues)))
+      if (request === revision) content.replaceChildren(actions, problem(error, () => void showPage(id, anchor)))
     }
   }
 
@@ -241,41 +335,27 @@ export function renderKnowledge(
   )
 
   // 从同版的已发布疑问页读取允许跳转的目标。报告摘要和临时缺口仅显示文字。
-  const issueGroup = (entry: PageLink, request: number, initiallyOpen: boolean) => {
+  const issueGroup = (entry: PageLink, initiallyOpen: boolean) => {
     const body = node('div', 'gap-row')
     const group = node('details', '', node('summary', '', entry.title), body)
     const load = async () => {
       body.replaceChildren(loading('正在读取构建疑问…'))
       try {
         const page = await api.page(version, entry.page_id)
-        if (request !== revision) return
         if (page.page.page_id !== entry.page_id) throw new Error('收到的疑问页与当前知识条目不一致。')
-        const links = new Map(page.links.map(item => [item.page_id, item.title]))
-        body.replaceChildren(markdown(page.markdown, {
-          pattern: /\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]/g,
-          resolve: marker => {
-            if (marker.startsWith('[[')) {
-              try {
-                const id = decodeURIComponent(marker.slice(2, -2))
-                const title = links.get(id)
-                return title ? { label: pageLinkLabel(title), title: '查看' + title, pageLink: true, open: () => void showPage(id, true) } : null
-              } catch {
-                return null
-              }
-            }
-            const raw = marker.slice(1, -1)
-            const index = /^[1-9]\d*$/.test(raw) ? Number(raw) - 1 : page.citations.indexOf(raw)
-            const id = page.citations[index]
-            const label = '核对原文 [' + (index + 1) + ']'
-            return id ? { label, title: label, open: () => dialog.show('引用详情', evidenceReader(version, id)) } : null
-          },
-        }, true))
+        const format = references(page, true)
+        body.replaceChildren(...groupBuildIssues(page.markdown).map(({ label, items }) => {
+          const status = node('details', 'knowledge-issue-status', node('summary', '', `${label} · ${items.length}`),
+            ...items.map(item => markdown(item, format, true)))
+          status.open = label !== '已解决'
+          return status
+        }))
       } catch (error) {
-        if (request === revision) body.replaceChildren(problem(error, () => void load()))
+        body.replaceChildren(problem(error, () => void load()))
       }
     }
     group.addEventListener('toggle', () => {
-      if (group.open && !body.hasChildNodes() && request === revision) void load()
+      if (group.open && !body.hasChildNodes()) void load()
     })
     group.open = initiallyOpen
     return group
@@ -285,9 +365,12 @@ export function renderKnowledge(
     category = '待解决问题'
     search.value = ''
     window.clearTimeout(debounce)
+    history.length = 0
+    preview.hide()
     drawTabs()
     const request = ++revision
     content.replaceChildren(loading())
+    target.scrollTop = 0
     try {
       const [gaps, chats] = await Promise.all([api.gaps(version), api.chats(version)])
       if (request !== revision) return
@@ -299,42 +382,77 @@ export function renderKnowledge(
       }))
       const issues = directory.filter(item => item.category === '构建疑问')
       const pending = gaps.filter(gap => gap.origin === 'build')
-      const findings = gapList('构建发现', pending)
-      if (issues.length && !pending.length) findings.querySelector('p.muted')?.remove()
-      findings.append(...issues.map((entry, index) => issueGroup(entry, request, index === 0)))
+      const findings = node('section', 'panel knowledge-issues', node('h2', '', '构建发现'),
+        ...issues.map((entry, index) => issueGroup(entry, index === 0)))
+      if (pending.length) {
+        const summary = node('details', 'knowledge-extra', node('summary', '', '构建摘要'),
+          ...pending.map(gap => node('p', '', gap.message)))
+        summary.open = !issues.length
+        findings.append(summary)
+      } else if (!issues.length) findings.append(node('p', 'muted', '暂无记录。'))
       content.replaceChildren(gapList('会话发现', chatGaps), findings)
     } catch (error) {
       if (request === revision) content.replaceChildren(problem(error, () => void showGaps()))
     }
   }
 
+  const categoryOrder = ['知识规范', '知识索引', '阅读指南', '风险清单', '实体', '关系', '指标', '构建疑问']
+
   function drawTabs() {
-    const categories = [...new Set(directory.map(page => page.category))].filter(name => name !== '待解决问题')
+    const seen = new Set(directory.map(page => page.category))
+    seen.delete('待解决问题')
+    for (const name of categoryOrder) seen.delete(name)
+    const categories = [...categoryOrder, ...seen]
+    const selected = search.value.trim() ? '' : category
     tabs.replaceChildren(...categories.map(name => pressed(button(name, () => {
       category = name
       search.value = ''
       window.clearTimeout(debounce)
+      pager.reset()
       void showDirectory()
-    }, category === name ? 'current' : ''), category === name)),
+    }, selected === name ? 'current' : ''), selected === name)),
     pressed(button('待解决问题', () => void showGaps(), category === '待解决问题' ? 'current' : ''),
       category === '待解决问题'))
   }
 
   async function showDirectory() {
     const request = ++revision
+    history.length = 0
+    preview.hide()
     const query = search.value.trim()
     content.replaceChildren(loading(query ? '正在搜索…' : '正在读取目录…'))
+    target.scrollTop = 0
     try {
       const results = query ? await api.pages(version, query) : directory
       if (request !== revision) return
       const pages = query ? results : results.filter(page => !category || page.category === category)
       drawTabs()
-      content.replaceChildren(...(pages.length ? pages.map(page => {
-        const row = button('', () => void showPage(page.page_id), 'line page-row')
-        row.append(icon('knowledge'), node('strong', '', page.title), node('small', 'line-end', page.category), '›')
-        if (page.snippet) row.append(node('small', 'snippet', page.snippet))
-        return row
-      }) : [node('div', 'panel muted', query ? '没有匹配的知识页面。' : '暂无知识页面。')]))
+      const draw = () => {
+        preview.hide()
+        const rows = pager.slice(pages).map(page => {
+          const row = button('', () => openPage(page.page_id), 'line page-row')
+          const description = pageDescription(page)
+          const highlight = (value: string) => {
+            const index = query ? value.toLowerCase().indexOf(query.toLowerCase()) : -1
+            return index < 0 ? [value] : [value.slice(0, index), node('mark', '', value.slice(index, index + query.length)),
+              value.slice(index + query.length)]
+          }
+          const title = node('strong', 'page-row-title', ...highlight(page.title))
+          title.title = page.title
+          const queryLabel = query.toLowerCase()
+          const snippet = query && page.snippet && !page.title.toLowerCase().includes(queryLabel)
+            && !description?.toLowerCase().includes(queryLabel) && page.snippet
+          row.append(icon('knowledge'), node('span', 'page-row-text', title,
+            description && node('small', 'page-row-description', ...highlight(description)),
+            snippet && node('small', 'page-row-snippet', ...highlight(snippet))),
+          node('small', 'line-end', page.category), '›')
+          if (page.title.length > 40 || (description?.length ?? 0) > 85) preview.bind(row, page)
+          return row
+        })
+        content.replaceChildren(...(rows.length ? [pager.controls(pages.length, draw), ...rows, pager.controls(pages.length, draw, true)]
+          : [node('div', 'panel muted', query ? '没有匹配的知识页面。' : '暂无知识页面。')]))
+      }
+      draw()
     } catch (error) {
       if (request === revision) content.replaceChildren(problem(error, () => void showDirectory()))
     }
@@ -345,7 +463,8 @@ export function renderKnowledge(
     search.disabled = true
     try {
       directory = await api.pages(version)
-      category = directory.find(page => page.category !== '待解决问题')?.category ?? ''
+      category = directory.find(page => page.category === '知识索引')?.category
+        ?? directory.find(page => page.category !== '待解决问题')?.category ?? ''
       search.disabled = false
       void showDirectory()
     } catch (error) {
@@ -355,6 +474,8 @@ export function renderKnowledge(
   search.addEventListener('input', () => {
     window.clearTimeout(debounce)
     revision += 1
+    pager.reset()
+    preview.hide()
     if (category === '待解决问题') category = directory.find(page => page.category !== '待解决问题')?.category ?? ''
     debounce = window.setTimeout(() => void showDirectory(), 240)
   })

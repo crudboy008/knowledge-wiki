@@ -6,7 +6,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Literal, NotRequired, TypedDict, cast
 
-from ..application.inquiry_port import HistoryTurn, InquiryResult, Judgment, Mode, RetrievalEvent
+from ..application.inquiry_port import HISTORY_TURNS, HistoryTurn, InquiryResult, Judgment, Mode, RetrievalEvent, bounded_history
 from ..application.reader import Evidence
 from ..domain.materials import BuildError, SourceInput, doc_summary
 from .knowledge_store import KnowledgeStore, now, unavailable
@@ -140,21 +140,14 @@ class ChatTransaction:
         ).fetchone() is not None:
             raise BuildError(409, "BUSY", "请等待本会话的活动执行结束。")
 
-    def history(self, chat_id: str, max_turns: int, max_chars: int) -> tuple[HistoryTurn, ...]:
+    def history(self, chat_id: str) -> tuple[HistoryTurn, ...]:
         rows = self._db.execute(
             "SELECT t.question FROM temp.turns t JOIN temp.answers a USING(chat_id,turn_no) "
             "WHERE t.chat_id=? AND a.mode='wiki' AND a.status='done' AND a.evidence<>'clarify' "
             "AND length(trim(t.resolved_question))>0 "
-            "ORDER BY t.turn_no DESC LIMIT ?", (chat_id, max_turns),
-        )
-        history: list[HistoryTurn] = []  # 从最近一轮开始装入完整的用户提问，不读取历史答案。
-        for row in rows:
-            size = len(row[0])
-            if size > max_chars:
-                break
-            max_chars -= size
-            history.append(HistoryTurn(row[0]))
-        return tuple(reversed(history))
+            "ORDER BY t.turn_no DESC LIMIT ?", (chat_id, HISTORY_TURNS),
+        ).fetchall()
+        return bounded_history(tuple(HistoryTurn(row[0]) for row in reversed(rows)))
 
     def add_question(self, chat_id: str, question: str) -> int:
         row = self._db.execute(

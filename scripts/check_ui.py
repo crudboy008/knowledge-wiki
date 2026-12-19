@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Browser, FilePayload, Page, expect, sync_playwright
 
 from .check_baseline import serve
 from .ui_fixture import DemoFixture, InterleavedFixture, PartialReviewFixture, UsageFixture, sample
@@ -54,8 +54,11 @@ def check_upload(browser: Browser) -> None:
             with page.expect_file_chooser() as event:
                 click(page, action)
             assert event.value.is_multiple()
-            event.value.set_files([{"name": name, "mimeType": "text/plain", "buffer": "合成资料".encode()}
-                                   for name in ("制度.txt", "说明.md")])
+            files: list[FilePayload] = [
+                {"name": name, "mimeType": "text/plain", "buffer": "合成资料".encode()}
+                for name in ("制度.txt", "说明.md")
+            ]
+            event.value.set_files(files)
             expect(form.locator(".file-row")).to_have_count(2)
             if action == "添加文档":
                 expect(form.locator(".build-kept-list input").first).to_be_checked()

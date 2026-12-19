@@ -24,8 +24,6 @@ from .inquiry_port import (
 from .reader import Evidence
 
 _LOG = logging.getLogger(__name__)
-_HISTORY_TURNS = 6  # 同一会话供补全指代的最近轮次上限。
-_HISTORY_CHARS = 1600  # 补全所用的历史用户提问字符预算，不含当前问题。
 _HEARTBEAT_SECONDS = 15  # 空闲 SSE 的注释心跳，不增加事件序号。
 _REFERENCE_MARK = re.compile(r"\[([1-9][0-9]*)\]")
 
@@ -281,7 +279,7 @@ class ChatService:
         with self._database.transaction() as database:
             chat = database.chat(chat_id)
             database.require_idle(chat_id)
-            history = database.history(chat_id, _HISTORY_TURNS, _HISTORY_CHARS)
+            history = database.history(chat_id)
             turn_no = database.add_question(chat_id, question)
             flow = _Flow(chat_id, turn_no, "wiki", uuid4().hex)
             database.queue(chat_id, turn_no, flow.mode, flow.stream_id)

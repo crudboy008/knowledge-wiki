@@ -25,6 +25,7 @@ from .batch_draft import Draft, ExistingFactError, record_batch_definition, tran
 from .batch_input import batch_prompt, bind_evidence
 from .files import (
     ChangeSet, EditRangeFeedback, FileTools, FinishFailure, LookupDenied, PendingReadback, ReadWindowFull, ResolutionFailure,
+    InvalidInquiryPath, InvalidSearchPattern, SearchQueryTooLarge,
     RuntimeContext, StaleRevision,
 )
 from .gateway import StreamResponseTooLong
@@ -57,18 +58,22 @@ _QUESTION_LIMIT_MESSAGES = {
     "单次尝试模型请求数": "本侧问答达到注入的模型请求数上限。",
 }
 _QUESTION_ARGUMENT_FIELDS: dict[str, dict[str, str]] = {
-    "search": {"scope": "搜索范围须为允许的范围值", "query": "搜索词须为字符串", "cursor": "续页游标须为字符串或空值"},
+    "search": {"scope": "搜索范围须为允许的范围值", "query": "搜索词须为字符串", "cursor": "续页游标须为字符串或空值",
+               "directory": "搜索目录须为相对目录字符串或空值",
+               "target": "资源编号须为字符串或空值", "view": "返回粒度须为匹配文件或逐行命中"},
     "read_lines": {"scope": "读取范围须为允许的范围值", "target": "目标资源编号须为字符串",
                    "start": "起行须为整数", "end": "末行须为整数"},
-    "list_pages": {"category": "页面分类须为字符串或空值", "cursor": "续页游标须为字符串或空值"},
+    "list_pages": {"category": "页面分类须为字符串或空值", "cursor": "续页游标须为字符串或空值",
+                   "pattern": "文件通配式须为字符串或空值"},
+    "list_docs": {"pattern": "文件通配式须为字符串或空值", "cursor": "续页游标须为字符串或空值"},
     "finish": {"result": "提交结果须为对象", "evidence": "证据判定须为允许的枚举值", "citations": "引用须为字符串列表",
                "gap": "缺口须为字符串或空值", "history_turn": "追问关联轮次须为整数或空值"},
 }
 _INQUIRY_READ_ARGUMENTS = {
-    "search": ("scope", "query", "target", "cursor"),
+    "search": ("scope", "query", "target", "cursor", "view", "directory"),
     "read_lines": ("scope", "target", "start", "end"),
-    "list_pages": ("category", "cursor"),
-    "list_docs": ("cursor",),
+    "list_pages": ("category", "cursor", "pattern"),
+    "list_docs": ("cursor", "pattern"),
 }
 _MAX_ARGUMENT_BYTES = 128 * 1024
 _T = TypeVar("_T")
@@ -92,7 +97,7 @@ class Budget:
     attempt_timeout: float | None = None  # 额外缩短单次尝试时限的秒数，空值沿用各自规则
     context_bytes: int | None = None  # 仅供隔离测试注入的请求字节边界，正式各角色不设置。
     round_tool_bytes: int = 32 * 1024  # 单轮工具正文在请求中的总字节上限，含 JSON 转义
-    no_progress_rounds: int = 3  # 问答与原文对照中，连续没有新增读证、搜索位置或有效续页的轮数阈值
+    no_progress_rounds: int = 3  # 问答与对照连续没有新查读位置或首次合法关键词的轮数阈值。
     line_range_errors: int = 3  # 问答与原文对照中，连续知识页读取越界且无进展的轮数阈值
 
     def __post_init__(self) -> None:
@@ -133,6 +138,7 @@ class _ToolResult:
     out_of_range: bool = False  # 本调用尝试读取已授权知识页范围之外的行
     inquiry_cursor_rejected: bool = False  # 授权查询条件有效，只有续页凭据被拒。
     match_revision: int | None = None  # 编辑纠错所依据的候选修订号，仅用于重放查验。
+    new_query: bool = False  # 首次合法关键词只用于整体停滞判断。
 
 
 class BuildToolFailure(RuntimeFailure):
@@ -567,6 +573,8 @@ class ToolLoop:
         repeated_rounds: dict[tuple[str, str], int] = {}  # 相同规范参数在连续无进展轮中最多记一次。
         # 限额内的中间结果只存在于本次尝试，完整响应前不会提交。
         files.begin()
+        if not control.build:
+            files.inquiry_read_capacity = max(0, self._budget.round_tool_bytes - 1024)
         try:
             if automate_build:
                 control.checkpoint()
@@ -674,7 +682,10 @@ class ToolLoop:
                     if inquiry_observer is not None and failure.position is not None:
                         _observe_inquiry_tool(inquiry_observer, role, round_number, failure.position,
                                               reply.calls[failure.position - 1], _correction(failure, failure.detail))
-                    raise RuntimeFailure(failure.code) from None
+                    question_failure = RuntimeFailure(failure.code)
+                    if failure.code == "BUDGET_EXHAUSTED":
+                        question_failure.args = (failure.detail,)
+                    raise question_failure from None
                 files.begin_response()
                 response_ids = {call.id for call in reply.calls}  # 预留本轮原始编号，供脱敏占位避让。
                 response_calls: list[ToolCall] = []
@@ -684,6 +695,7 @@ class ToolLoop:
                 archive_results: list[JsonObject] = []
                 edit_feedback: list[tuple[int, _ToolResult]] = []  # 回合结束后尽量补发仍可用的原文定位。
                 round_progress = False
+                round_new_query = False
                 round_bytes = 0
                 round_failed = False
                 round_out_of_range = False
@@ -791,6 +803,7 @@ class ToolLoop:
                     round_failed |= not data["ok"]
                     if not control.build:
                         round_progress |= outcome.progress and not replay
+                        round_new_query |= outcome.new_query and not replay
                         round_out_of_range |= outcome.out_of_range
                     control.checkpoint()
                     if allowed:
@@ -877,7 +890,7 @@ class ToolLoop:
                     range_rounds = range_rounds + 1 if round_out_of_range else 0
                     repeated_rounds = {key: repeated_rounds.get(key, 0) + 1 for key in set(fingerprints)}
                     self._check_progress(role, range_rounds, repeated_rounds)
-                stalled_rounds = 0 if round_progress else stalled_rounds + 1
+                stalled_rounds = 0 if round_progress or round_new_query else stalled_rounds + 1
                 if stalled_rounds >= self._budget.no_progress_rounds:
                     raise _limit_failure(role, "连续多轮没有新增证据或写入", "NO_PROGRESS")
             control.checkpoint()
@@ -1066,7 +1079,8 @@ class ToolLoop:
             try:
                 fingerprint = _fingerprint(call)
             except RuntimeFailure as failure:
-                raise BuildToolFailure(failure.code, round_number, call.name, "工具参数超过字节上限。", position=index + 1) from None
+                detail = "搜索工具参数超过安全容量，请缩短搜索词。" if call.name == "search" else "工具参数超过字节上限。"
+                raise BuildToolFailure(failure.code, round_number, call.name, detail, position=index + 1) from None
             if call.id in fingerprints and fingerprints[call.id] != fingerprint:
                 raise BuildToolFailure("INVALID_RESULT", round_number, call.name,
                                        "同一个调用编号对应了不同的工具或参数。", position=index + 1)
@@ -1097,6 +1111,7 @@ class ToolLoop:
         *, batch_receipt: bool = False, describe: bool = False, question: bool = False, finish_blocked: bool = False,
     ) -> _ToolResult:
         finished = None
+        new_query = False
         try:
             try:
                 if files.public_build:
@@ -1157,14 +1172,24 @@ class ToolLoop:
             else:
                 outcome = files.execute(args, checkpoint)
                 data, progress = outcome.data, outcome.progress
-            return _ToolResult({"ok": True, "data": data}, progress, finished)
+                new_query = outcome.new_query
+            return _ToolResult({"ok": True, "data": data}, progress, finished, new_query=new_query)
         except ValidationError as failure:
             if question:
                 return _correction(RuntimeFailure("INVALID_RESULT"), _question_validation_reason(call.name, failure))
             return _correction(RuntimeFailure("INVALID_RESULT"),
                                "提交结果未通过校验。请核对本轮实际读取、写入和回读的结果。" if describe else None)
         except ReadWindowFull as failure:
-            return _correction(failure, "本轮容纳不下这段正文，尚未读取。下一轮分开读取，必要时缩小行段。")
+            correction = _correction(failure, failure.detail or "本轮容纳不下这段正文，尚未读取。下一轮分开读取，必要时缩小行段。")
+            if failure.retry is not None:
+                correction.data["retry"] = failure.retry
+            return correction
+        except InvalidInquiryPath as failure:
+            return _correction(failure, "请使用本侧相对路径，以正斜杠分隔。目录与资源编号不能同传，通配式仅用于列目录。")
+        except InvalidSearchPattern as failure:
+            return _correction(failure, "正则表达式无效或过于复杂。请简化后重试，按字面查找特殊字符时请转义。")
+        except SearchQueryTooLarge as failure:
+            return _correction(failure, "搜索词超过当前工具容量。请缩短搜索词后重新搜索。")
         except LineRangeFailure as failure:
             if failure.line_count:
                 message = f"该页最大行号为 {failure.line_count}。请将起止行调整到该页范围内后重试。"
@@ -1301,7 +1326,7 @@ def _question_tool_reason(error: RuntimeFailure, tool: str) -> str:
     if error.code == "INVALID_ARGUMENT":
         hints = {
             "read_lines": "行段须从正整数起行开始，末行不得早于起行。",
-            "search": "搜索词须为非空且不超过长度上限的字符串。",
+            "search": "搜索词须为非空字符串。",
             "list_pages": "页面分类须符合目录分类格式。",
             "finish": "提交结果中的引用须互不重复。",
         }

@@ -3,7 +3,7 @@
 import asyncio
 import json
 import unittest
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
@@ -11,15 +11,18 @@ from typing import Any
 from unittest.mock import patch
 
 from backend.tests.test_knowledge import Command, KnowledgeFixtureModel, LegacyKnowledgeWorker, Script
+from backend.tests.test_public_build import _Model as PublicFixtureModel
 from backend.wiki.application.build_ports import Progress, StageTask
-from backend.wiki.application.build_records import recording
+from backend.wiki.application.build_records import record, recording
 from backend.wiki.domain.materials import PreparedRun, SourceInput, digest
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
-from backend.wiki.infrastructure.material_files import SourceManifest, read_source, write_preparation, write_snapshots
+from backend.wiki.infrastructure.material_files import SourceManifest, json_bytes, read_source, write_preparation, write_snapshots
 from backend.wiki.runtime import restore_resolved
+from backend.wiki.runtime.build_graph import BuildGraph
 from backend.wiki.runtime.extraction_reuse import _rows
+from backend.wiki.runtime.knowledge import KnowledgeWorker
 from backend.wiki.runtime.loop import ToolLoop
-from backend.wiki.runtime.protocol import RuntimeFailure
+from backend.wiki.runtime.protocol import JsonObject, ModelReply, ModelRequest, RuntimeFailure, ToolCall, Usage, tool_content
 
 
 _SOURCE = (Path(__file__).resolve().parents[2] / "artifacts/evaluations/银行制度14份81题/首轮/data/runs"
@@ -67,6 +70,132 @@ class _ReadOnlyContinuation(KnowledgeFixtureModel):
             "pages": [page["page_id"] for page in pages],
             "issues": [q["issue_id"] for q in issues if q["outcome"] != "resolved" or q["issue_id"] in challenged],
         }}),)
+
+
+class _PublicContinuationArchive(PublicFixtureModel):
+    def __init__(self, organizing: bool) -> None:
+        super().__init__("review")
+        self.organizing = organizing  # 在核查或整理阶段模拟中断。
+
+    async def receive(self, request: ModelRequest) -> AsyncIterator[ModelReply]:
+        role = request.role
+        if role in ("builder", "extractor"):
+            async for reply in super().receive(request):
+                yield reply
+            return
+        if role == "analyzer" and not self.organizing:
+            raise ConnectionError("合成接续检查点")
+
+        outputs = [json.loads(str(message["content"])) for message in request.messages if message["role"] == "tool"]
+        assert all(reply["ok"] for reply in outputs), outputs
+        commands: list[tuple[str, JsonObject]]
+        if role == "organizer":
+            if len(outputs) == 2:
+                raise ConnectionError("合成整理分册后接续检查点")
+            questions = "wiki/open_questions/questions-d0001.md"
+            commands = [("read", {"file_path": questions})]
+            if outputs:
+                line = str(outputs[0]["data"]["lines"][0])
+                commands.append(("edit", {"file_path": questions, "old_string": line,
+                                          "new_string": line + "\n分至：d0001-registration"}))
+        elif role == "analyzer":
+            task = json.loads(str(request.messages[1]["content"]))
+            commands = [
+                ("read", {"file_path": "wiki/_schema.md"}),
+                ("read", {"file_path": task["原文目录"] + "d0001.txt"}),
+                ("read", {"file_path": "wiki/entities/star.md"}),
+                ("finish", {"result": {}}),
+            ]
+        else:
+            commands = [
+                ("read", {"file_path": "wiki/open_questions/questions-d0001.md"}),
+                ("read", {"file_path": "wiki/entities/star.md"}),
+            ]
+            if len(outputs) >= 2:
+                issue = outputs[0]["data"]["lines"][0].split("〔疑问 ")[1].split("〕")[0]
+                base: JsonObject = {"issue_id": issue, "calls": [outputs[1]["data"]["lookup_id"]], "citations": ["d0001-c0001"]}
+                answer: JsonObject = {**base, "outcome": "resolved", "target": "wiki/entities/star.md", "rows": [7], "needed": None}
+                commands.extend((
+                    ("resolve_issue", {**answer, "reason": "第一次确认登记"}),
+                    ("resolve_issue", {**base, "outcome": "unresolvable", "target": None,
+                                       "needed": "登记回执", "reason": "待核登记回执"}),
+                    ("resolve_issue", {**answer, "reason": "再次核对后确认登记"}),
+                    ("finish", {"result": {"resolved": 1, "unresolvable": 0, "still_open": 0}}),
+                ))
+        name, args = commands[len(outputs)]
+        self.calls += 1
+        yield ModelReply(calls=(ToolCall(f"upstream-{self.calls}", name, json.dumps(args, ensure_ascii=False)),),
+                         usage=Usage(100, 20, None))
+
+
+class PublicResolvedRestoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restores_frozen_scope_and_latest_resolution_at_both_checkpoints(self) -> None:
+        for organizing, terminal in ((False, "failed"), (True, "incomplete")):
+            with self.subTest(organizing=organizing), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                run = prepare_batches("v-reprise", (prepare_document("d0001", SourceInput(
+                    "合成材料.txt", "星桥已实施登记。".encode(), simulated=True,
+                )),))
+                source = root / run.run_id
+                write_snapshots(source, run)
+                write_preparation(source, run)
+                events: list[dict[str, Any]] = []
+                traces: list[dict[str, Any]] = []
+
+                def trace(kind: str, data: dict[str, object]) -> None:
+                    traces.append({"run_id": run.run_id, "seq": len(traces) + 1, "kind": kind, "data": data})
+
+                async def emit(progress: Progress) -> None:
+                    if progress.plan is not None:
+                        (source / "plan.json").write_bytes(json_bytes(progress.plan))
+                    events.append({"run_id": run.run_id, "seq": len(events) + 1, "agent": progress.agent,
+                                   "batch": progress.batch, "attempt": progress.attempt,
+                                   "batch_state": progress.batch_state, "message": progress.message})
+
+                model = _PublicContinuationArchive(organizing)
+                loop = ToolLoop(model)
+                worker = KnowledgeWorker(loop, run, source / "text", source / "wiki", emit)
+                with recording(trace):
+                    result = await BuildGraph(loop).run(run, worker, emit, asyncio.Event())
+                    self.assertEqual(result.status, terminal, result.failures)
+                    audit = worker.audit()
+                    report = {"issues": list(audit.issues), "failures": list(result.failures)}
+                    record("程序核对", extracted=sorted(audit.extracted), checked=sorted(audit.checked),
+                           analyzed=result.analyzed, failures=audit.failures, report=report, snapshot=audit.digests)
+                    final_report = {**report, "failures": [*result.failures, *audit.failures]} if organizing else report
+                    record("构建终态", status=terminal, report=final_report)
+                events.append({"run_id": run.run_id, "seq": len(events) + 1, "status": terminal, "agent": None, "message": "终态"})
+                (source / "records").mkdir()
+                (source / "records/trace.jsonl").write_bytes("".join(tool_content(row) + "\n" for row in traces).encode())
+                (source / "events.jsonl").write_bytes("".join(tool_content(row) + "\n" for row in events).encode())
+                (source / "report.json").write_bytes(json_bytes(final_report))
+                target = root / "continuation"
+                write_snapshots(target, run)
+                write_preparation(target, run)
+                saved = restore_resolved.load_resolved(source, target, run, organizing=organizing)
+                issue, = saved.issues.values()
+                self.assertEqual((saved.selected, saved.counts, saved.issue_revisions[issue.id]),
+                                 ({issue.id}, (1, 0, 0), 5 if organizing else 4))
+                self.assertEqual((issue.outcome, issue.reason, issue.target), ("resolved", "再次核对后确认登记", "star"))
+                self.assertEqual(bool(saved.organizer), organizing)
+                if organizing:
+                    assert saved.organizer is not None
+                    self.assertEqual(issue.question_part, "d0001-registration")
+                    baseline = saved.organizer.baseline["questions-d0001"].lines
+                    current = saved.pages["questions-d0001"].lines
+                    self.assertTrue(any("本次集中解疑未完成处置" in line for line in baseline))
+                    self.assertTrue(any("再次核对后确认登记" in line for line in current))
+
+                    def altered_partition(path: Path, name: str) -> Iterator[dict[str, Any]]:
+                        for row in _rows(path, name):
+                            if name == "records/trace.jsonl" and row["kind"] == "疑问分册":
+                                row["data"]["target"] = "wiki/open_questions/questions-d0002.md"
+                            yield row
+
+                    with (patch.object(restore_resolved, "_rows", side_effect=altered_partition),
+                          self.assertRaisesRegex(ValueError, "疑问分册未指向同资料的其他分册")):
+                        restore_resolved.load_resolved(source, target, run, organizing=True)
+                self.assertFalse((target / "wiki").exists())
 
 
 @unittest.skipUnless((_SOURCE / "records/trace.jsonl").is_file(), "本机没有真实评测首轮失败档案")
@@ -200,10 +329,13 @@ class ChannelStoppedRestoreTests(unittest.TestCase):
         restored = restore_resolved.load_resolved(_CHANNEL_STOP_SOURCE, self.target, self.run_input, organizing=True)
         self.assertEqual(restored.sequence, 11079)
         self.assertEqual((len(restored.pages), len(restored.extraction), len(restored.analysis)), (219, 25, 25))
+        handoff = restored.organizer
+        assert handoff is not None
         self.assertEqual(
-            restored.organizer,
-            restore_resolved.OrganizerHandoff(26032, (), {"glob": 11, "read": 6, "grep": 11}, None),
+            (handoff.sequence, handoff.writes, handoff.tools, handoff.last_edit_rejection, handoff.migrations),
+            (26032, (), {"glob": 11, "read": 6, "grep": 11}, None, ()),
         )
+        self.assertTrue(handoff.baseline)
         resolutions = [issue for issue in restored.issues.values() if issue.target == "d0029"]
         self.assertTrue(any(issue.resolution_calls and issue.resolution_trace and issue.resolution_facts
                             for issue in resolutions))

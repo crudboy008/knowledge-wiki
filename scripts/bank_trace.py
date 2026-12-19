@@ -284,8 +284,12 @@ class _Trace:
             if receipt["ok"]:
                 fields.update({key: event[key] for key in ("命中证据", "原文定位", "实际原文区间") if key in event})
             if event["工具"] == "search" and "query" in args:
+                if args.get("directory"):
+                    fields["指定目录"] = args["directory"]
                 fields.update(搜索词=args["query"], 指定文件=args.get("target"), 范围=args.get("scope"),
                               续页=bool(args.get("cursor")))
+            if event["工具"] in ("list_pages", "list_docs") and args.get("pattern"):
+                fields["文件通配式"] = args["pattern"]
             if event["工具"] in ("search", "list_pages") and receipt["ok"]:
                 fields.update(续页=bool(args.get("cursor")), 还有下一页=bool(data.get("cursor")))
                 if event["工具"] == "search":

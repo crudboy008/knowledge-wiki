@@ -66,6 +66,25 @@ class BankTraceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({e["追踪号"] for e in entries}), 1)
         return entries
 
+    async def test_pattern_and_directory_trace_until_citation(self) -> None:
+        script = _Script(
+            _frames(calls=(_call(1, "list_pages", category=None, pattern="entities/*.md"),)),
+            _frames(calls=(_call(2, "search", scope="wiki", directory="entities/", query="合成.*(主体|标记)"),)),
+            _frames(calls=(_wiki_read(3, start=2),)),
+            _frames(f"合成终答 [{self.cid}]。"),
+        )
+        service, chat = self.prepare(script)
+        self.assertEqual((await self.result(service, chat))["status"], "done")
+        records = self.records()
+        catalog, hit, read = [entry for entry in records if entry["事件"] == "工具"]
+        self.assertEqual(catalog["文件通配式"], "entities/*.md")
+        self.assertEqual([page["页面"] for page in catalog["目录页"]], ["example"])
+        self.assertEqual(hit["指定目录"], "entities/")
+        self.assertEqual(hit["搜索词"], "合成.*(主体|标记)")
+        self.assertNotIn("正文", hit)
+        self.assertEqual(read["行段引证"][0]["编号"], self.cid)
+        self.assertEqual(records[-1]["最终引用编号"], [self.cid])
+
     async def test_search_read_and_final_citation_are_separate(self) -> None:
         script = _Script(_frames(calls=(
             _call(1, "search", scope="wiki", query="合成主体"),

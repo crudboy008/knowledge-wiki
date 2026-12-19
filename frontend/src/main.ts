@@ -582,7 +582,9 @@ class Workspace {
     else if (view === 'overview' || !selected) this.drawOverview(library, selected)
     else if (view === 'documents') renderDocuments(this.content, selected.run_id, this.dialog,
       () => this.builds.upload(selected.run_id))
-    else if (view === 'knowledge') renderKnowledge(this.content, selected.run_id, this.dialog,
+    else if (view === 'knowledge') renderKnowledge(this.content, {
+      runId: selected.run_id, label: `${library.name} ${versionNumber(this.versions(library), selected.run_id)}`,
+    }, this.dialog,
       (id, number, gap) => void this.recoverChat(id, number, gap))
     else if (view === 'chat') this.conversation.mount(this.content, this.selectedChat,
       this.selectedChat?.run_id ?? selected.run_id, turn, snapshot)

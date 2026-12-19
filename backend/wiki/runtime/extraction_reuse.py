@@ -5,25 +5,28 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..domain.materials import PreparedRun, digest
 from ..domain.plan import Plan, validate_plan
-from .files import Issue, PageInfo, PageSnapshot
-from .knowledge_editor import IDENTIFIER, header, path_for, plain, references
+from .files import Issue, PageInfo, PageSnapshot, merge_issue_discovery
+from .knowledge_editor import IDENTIFIER, ROOT_PATHS, header, path_for, references
 from .knowledge_files import CandidateFiles, open_verified, read_bytes
 from .knowledge_pages import candidate_bytes, initial_pages, issue_summaries, manifest, snapshot_bytes
-from .markdown_edit import source_of
+from .markdown_edit import PageTextError, page_info, source_of
 from .schema import ExtractorResult, RegisterIssue
 
-# 一期已验收原样知识规范的完整文件摘要，继续核对旧档案，不将当前规范替换进去。
-_PHASE_ONE_SCHEMA_SHA256 = "d7b1a1827fe0ea99c2e3bdd8ffd597d4b00e84b11d28a5f688ce2f17beffce60"
+# 一期和 2.0 提交 29424cb 的完整知识规范摘要，保留原档，不用当前规范覆盖。
+_PREVIOUS_SCHEMA_SHA256 = frozenset({
+    "d7b1a1827fe0ea99c2e3bdd8ffd597d4b00e84b11d28a5f688ce2f17beffce60",
+    "51f55ef8b8e04eabc91c8f7dd0feaf909428bac34e8107d8046c2454f21fcc3d",
+})
 
 
 def recognized_schema(page: PageSnapshot, current: PageSnapshot) -> bool:
     return page == current or (
-        page.info == current.info and digest(snapshot_bytes(page)) == _PHASE_ONE_SCHEMA_SHA256
+        page.info == current.info and digest(snapshot_bytes(page)) in _PREVIOUS_SCHEMA_SHA256
     )
 
 
@@ -63,24 +66,24 @@ def _same_inputs(root: Path, target: Path, run: PreparedRun) -> None:
                 _require(read_bytes(path) == data)
 
 
-def _page(text: str, system: dict[str, PageSnapshot]) -> PageSnapshot:
+def _page(text: str, system: dict[str, PageSnapshot], name: str) -> PageSnapshot:
     lines = tuple(text.removesuffix("\n").split("\n"))
-    key = lines[1].removeprefix("name: ")
+    relative = PurePosixPath(name.removeprefix("wiki/"))
+    key = next((key for key, path in ROOT_PATHS.items() if path == relative.as_posix()), relative.stem)
     source = None
-    if key in system:
-        info = system[key].info
-    else:
-        category, source, segment = source_of(key)
-        title = json.loads(lines[2].removeprefix("description: "))
-        aliases = json.loads(lines[3].removeprefix("aliases: "))
-        _require(isinstance(title, str) and isinstance(aliases, list) and all(isinstance(a, str) for a in aliases))
-        kind = None
-        if lines[4].startswith("metadata: "):
-            metadata = json.loads(lines[4].removeprefix("metadata: "))
-            _require(isinstance(metadata, dict) and set(metadata) == {"type"} and isinstance(metadata["type"], str))
-            kind = plain(metadata["type"], 80)
-        info = PageInfo(key, category, title, tuple(aliases), segment, kind)
-    _require(lines[:len(header(info))] == header(info))
+    try:
+        if key in system:
+            base = system[key].info
+            source = system[key].source_doc_id
+        else:
+            category, source, segment = source_of(key)
+            base = PageInfo(key, category, key, source_segment=segment)
+        info = page_info(base, lines)
+    except PageTextError as failure:
+        raise ValueError("档案页首与候选路径不一致。") from failure
+    if key in system and lines[:len(header(base))] == header(base):
+        info = base  # 旧系统页可能曾以固定标题生成用途，保留旧快照元数据。
+    _require(name == "wiki/" + path_for(info, source).as_posix())
     return PageSnapshot(info, lines, () if info.category == "schema" else references(lines), source)
 
 
@@ -132,9 +135,9 @@ def load_extraction(
             _require(data["before_sha256"] == hashes.get(name))
             if data["after"] is None:
                 del hashes[name]
-                del pages[_page(data["before"], system).info.id]
+                del pages[_page(data["before"], system, name).info.id]
                 continue
-            page = _page(data["after"], system)
+            page = _page(data["after"], system, name)
             key = page.info.id
             _require(name == "wiki/" + path_for(page.info, page.source_doc_id).as_posix())
             hashes[name] = digest(snapshot_bytes(page))
@@ -150,8 +153,19 @@ def load_extraction(
             value = data["result"]["data"]
             if data["tool"] == "finish":
                 receipts[batch, attempt] = ExtractorResult.model_validate(value)
-            elif data["tool"] == "register_issue" and value["registered"] and not data.get("replay"):
-                restore_issue(value["issue_id"], batch, RegisterIssue.model_validate_json(data["arguments"]))
+            elif data["tool"] == "register_issue" and not data.get("replay"):
+                args = RegisterIssue.model_validate_json(data["arguments"])
+                key = value["issue_id"]
+                if value["registered"]:
+                    restore_issue(key, batch, args)
+                elif value.get("updated"):
+                    prior = issues[key]
+                    _require(parts[args.fragment_id] == (batch, prior.doc_id)
+                             and prior.fragment_id == args.fragment_id and prior.question == " ".join(args.question.split())
+                             and args.related_issue is None and set(args.citations) <= evidence.keys())
+                    updated = merge_issue_discovery(prior, args)
+                    _require(updated != prior)
+                    issues[key] = updated
         elif kind == "尝试完成":
             _require(data["agent"] == "extractor" and batch in batches and batch not in succeeded)
             succeeded[batch] = attempt

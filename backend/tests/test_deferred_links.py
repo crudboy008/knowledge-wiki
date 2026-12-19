@@ -46,6 +46,8 @@ class DeferredLinkReleaseTests(TestCase):
             PageInfo("reed-pool", "entities", "展品乙", ("future-log",)),
             f"- 展品乙提供对照。[{self.doc.citations[-1].cid}]",
         )
+        pages["_index"] = snapshot(pages["_index"].info, "## 实体", "- [[example]]", "- [[reed-pool]]",
+                                   "## 规范与风险", "- [[_schema]]", "- [[escalations]]")
         pages = render_pages(pages, {}, frozenset(), {}, organized=True)
         files = {f"wiki/{path.as_posix()}": value for path, value in candidate_bytes(pages).items()}
         files["pages.json"] = manifest(pages, self.run_id, {item.cid: self.doc.doc_id for item in self.doc.citations})

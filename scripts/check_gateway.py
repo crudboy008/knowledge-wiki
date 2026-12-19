@@ -13,10 +13,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from backend.wiki.domain.plan import PlanViolation, validate_plan
-from backend.wiki.model_route import MODEL as MODEL, OFFICIAL_MODEL as OFFICIAL_MODEL, ROUTE_LABEL, project_key
+from backend.wiki.model_route import MAGPIE_BASE_URL, MODEL as MODEL, OFFICIAL_MODEL as OFFICIAL_MODEL, ROUTE_LABEL, project_key
 
 ROOT = Path(__file__).resolve().parents[1]
-GATEWAY = "https://api.deepseek.com/" if MODEL == OFFICIAL_MODEL else "http://127.0.0.1:3425/v1/"
+GATEWAY = "https://api.deepseek.com/" if MODEL == OFFICIAL_MODEL else MAGPIE_BASE_URL
 LABELS = {
     "builder": "构建规划", "extractor": "知识提取", "resolver": "冲突消解",
     "analyzer": "知识核查", "organizer": "知识整理", "analyst": "知识库问答",

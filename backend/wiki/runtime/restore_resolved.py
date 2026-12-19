@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -14,10 +15,12 @@ from ..domain.plan import validate_plan
 from ..domain.preparation import text_lines
 from ..infrastructure.material_files import SourceManifest
 from .extraction_reuse import _page, _rows, recognized_schema
-from .files import Issue, LookupReceipt, MigrationProof, PageInfo, PageSnapshot, Span
+from .files import Issue, LookupReceipt, MigrationProof, PageInfo, PageSnapshot, Span, merge_issue_discovery
 from .knowledge_editor import IDENTIFIER, path_for, safe_label
 from .knowledge_files import CandidateFiles, read_bytes
-from .knowledge_pages import candidate_bytes, initial_pages, issue_summaries, manifest, render_pages, snapshot_bytes
+from .knowledge_pages import (
+    candidate_bytes, initial_pages, issue_summaries, legacy_render_pages, manifest, render_pages, snapshot_bytes,
+)
 from .protocol import RuntimeFailure
 from .schema import AnalyzerResult, ExtractorResult, RegisterIssue, RelinkIssue, ResolveIssue, ResolverResult
 
@@ -29,6 +32,7 @@ class OrganizerHandoff:
     tools: dict[str, int]  # 整理阶段工具独立成功回执数，排除结果重放。
     last_edit_rejection: str | None  # 最后一次编辑工具拒绝的白名单提示。
     migrations: tuple[MigrationProof, ...] = ()  # 恢复迁移标记前后的已核验快照。
+    baseline: dict[str, PageSnapshot] = field(default_factory=dict, repr=False)  # 首次派发整理时的原始页面快照。
 
 
 @dataclass(frozen=True)
@@ -41,12 +45,14 @@ class ResolvedCandidate:
     issue_revisions: dict[str, int]  # 原疑问的已提交修订计数。
     extraction: dict[str, ExtractorResult]  # 具有成功提交、完成及脱敏进度证据的批次结果。
     analysis: dict[str, AnalyzerResult]  # 原核查完成回执，只有整理接续才能恢复。
-    selected: frozenset[str]  # 集中解疑实际有变更的疑问编号。
+    selected: frozenset[str]  # 原运行的解疑范围，新版为冻结全量，旧版为实际变更项。
     counts: tuple[int, int, int]  # 已解决、材料不足、未处理计数。
     organizer: OrganizerHandoff | None  # 只在整理实际派发并中断时提供。
 
 
 _EDIT_PARAMETERS = "追加时省略起止行。修订须同时指定已读正文的起行和末行，不能覆盖页首。"
+_ISSUE_VIEW_UPDATE = "更新疑问视图"
+_LEGACY_VIEW_UPDATE = "更新目录与疑问视图"
 
 
 def _require(valid: bool, detail: str) -> None:
@@ -95,6 +101,24 @@ def _restore_change(files: dict[str, bytes], data: Mapping[str, Any]) -> None:
         files[name] = after
 
 
+def _question_part(path: str, doc_id: str) -> str | None:
+    match = re.fullmatch(r"wiki/open_questions/questions-(" + re.escape(doc_id) + r"(?:-[A-Za-z0-9_-]{1,72})?)\.md", path)
+    return match[1] if match is not None else None
+
+
+def _restore_partition(data: Mapping[str, Any], issues: Mapping[str, Issue], pages: Mapping[str, PageSnapshot]) -> Issue:
+    issue = issues.get(data["issue"])
+    _require(issue is not None, "疑问分册无对应已登记疑问")
+    assert issue is not None
+    prior = issue.question_part or issue.doc_id
+    part = _question_part(data["target"], issue.doc_id)
+    _require(data["source"] == f"wiki/open_questions/questions-{prior}.md" and part is not None and part != prior,
+             "疑问分册未指向同资料的其他分册")
+    target = pages.get(f"questions-{part}")
+    _require(target is None or target.info.category == "open_questions", "疑问分册目标已被其他知识类型占用")
+    return replace(issue, question_part=part if part != issue.doc_id else None)
+
+
 def _load_page(
     name: str, content: bytes, system: dict[str, PageSnapshot], names: Mapping[str, str],
     previous: PageSnapshot | None = None,
@@ -106,12 +130,14 @@ def _load_page(
         page = replace(previous, lines=(text.removesuffix("\n"),), evidence=())
     elif name.startswith("wiki/open_questions/"):
         key = Path(name).stem
-        doc_id = key.removeprefix("questions-")
-        _require(key == f"questions-{doc_id}" and doc_id in names, "疑问页路径无对应资料")
-        info = PageInfo(key, "open_questions", f"构建疑问 · {safe_label(names[doc_id])}")
-        page = replace(_page(text, {key: PageSnapshot(info, (), ())}), source_doc_id=doc_id)
+        sources = [(doc_id, part) for doc_id in names if (part := _question_part(name, doc_id)) is not None]
+        _require(len(sources) == 1, "疑问页路径无唯一对应资料")
+        doc_id, part = sources[0]
+        suffix = f" · {part[len(doc_id) + 1:]}" if part != doc_id else ""
+        info = PageInfo(key, "open_questions", f"构建疑问 · {safe_label(names[doc_id])}{suffix}")
+        page = _page(text, {key: PageSnapshot(info, (), (), doc_id)}, name)
     else:
-        page = _page(text, system)
+        page = _page(text, system, name)
     _require(name == f"wiki/{path_for(page.info, page.source_doc_id).as_posix()}"
              and snapshot_bytes(page) == content, "页正文与受控路径不一致")
     return page
@@ -200,6 +226,10 @@ def _registered(
     if not created:
         _require(key in issues and issues[key].fragment_id == args.fragment_id and issues[key].question == question
                  and issues[key].related_issue == args.related_issue, "疑问去重回执无对应登记")
+        if result.get("updated"):
+            updated = merge_issue_discovery(issues[key], args)
+            _require(updated != issues[key], "疑问新增依据或待核事项与回执不一致")
+            return updated
         return None
     _require(key not in issues, "新疑问编号重复")
     return Issue(key, run_id, args.fragment_id, doc, owner, agent, question, tuple(args.citations), args.needed,
@@ -247,6 +277,7 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
     plan_passed = extracted = resolver_started = resolver_completed = False
     resolver_result: ResolverResult | None = None
     frozen: dict[str, Issue] = {}
+    frozen_view_operation: str | None = None  # 从原档追溯冻结视图采用的生成方式。
     selected: frozenset[str] = frozenset()
     counts = (0, 0, 0)
     checkpoint = 0
@@ -260,6 +291,7 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
     analysis: dict[str, AnalyzerResult] = {}
     analyzer_joined = analyzer_checkpoint = False
     organizer_start = organizer_end = 0
+    organizer_baseline: dict[str, PageSnapshot] = {}
     organizer_joined = False
     organizer_writes: list[str] = []
     organizer_tools: Counter[str] = Counter()
@@ -278,6 +310,13 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
         _require(not terminal, "失败终态之后仍有构建记录")
         if kind == "文件变更":
             name = data["path"]
+            operation = data["operation"]
+            if operation == _ISSUE_VIEW_UPDATE:
+                _require(name.startswith("wiki/open_questions/"), "疑问视图更新超出实际疑问文件范围")
+            if not checkpoint and agent == "resolver" and operation in (_ISSUE_VIEW_UPDATE, _LEGACY_VIEW_UPDATE):
+                _require(resolver_started and not resolver_completed and not data.get("call_id")
+                         and frozen_view_operation in (None, operation), "原冻结疑问视图的生成方式不一致")
+                frozen_view_operation = operation
             _restore_change(recorded, data)
             old_key = Path(name.removesuffix(".md")).name
             if name in recorded:
@@ -303,7 +342,7 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                         if old_key not in organizer_writes:
                             organizer_writes.append(old_key)
                     else:
-                        _require(data["operation"] == "更新目录与疑问视图", "整理程序变更来源无法恢复")
+                        _require(operation in (_ISSUE_VIEW_UPDATE, _LEGACY_VIEW_UPDATE), "整理程序变更来源无法恢复")
                 else:
                     _require(agent == "analyzer" and analyzer_active.get(batch) == attempt and bool(data.get("call_id")),
                              "核查文件变化无对应实际工具调用")
@@ -320,6 +359,7 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                     _require(organizing and analyzer_joined and not organizer_start and batch is None and attempt == 1
                              and data["analyzed"] == list(analyzer_completed), "整理派发未沿用成功核查集合")
                     organizer_start = row["seq"]
+                    organizer_baseline = pages.copy()
                 else:
                     _require(agent == "analyzer" and not analyzer_joined and batch in batches and attempt in (1, 2)
                              and (batch, attempt) not in analyzer_attempts and batch not in analyzer_active
@@ -344,7 +384,8 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                 if tool == "register_issue":
                     new = _registered(data, run.run_id, fragments, set(evidence), issues)
                     if new is not None:
-                        issues[new.id], issue_revisions[new.id] = new, 1
+                        issues[new.id] = new
+                        issue_revisions[new.id] = issue_revisions.get(new.id, 0) + 1
                         carried.append(row["seq"])
                 elif tool == "relink_issue":
                     key = data["result"]["data"]["issue_id"]
@@ -382,6 +423,13 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                                  and set(previous.resolution_citations) <= evidence.keys(), "解疑回链缺少可复原的原始依据")
                     issues[key] = replace(issues[key], review_required=status)
                     issue_revisions[key] += 1
+                carried.append(row["seq"])
+            elif kind == "疑问分册":
+                _require(organizing and agent == "organizer" and bool(organizer_start) and not organizer_end
+                         and batch is None and attempt == 1, "疑问分册无对应实际整理派发")
+                updated = _restore_partition(data, issues, pages)
+                issues[updated.id] = updated
+                issue_revisions[updated.id] += 1
                 carried.append(row["seq"])
             elif kind in ("工具回执", "通用文件核验") and agent == "organizer" and data["result"].get("ok") is True and not data.get("replay"):
                 _require(organizing and bool(organizer_start) and not organizer_end and batch is None and attempt == 1,
@@ -454,7 +502,8 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                 else:
                     new = _registered(data, run.run_id, fragments, set(evidence), issues)
                     if new is not None:
-                        issues[new.id], issue_revisions[new.id] = new, 1
+                        issues[new.id] = new
+                        issue_revisions[new.id] = issue_revisions.get(new.id, 0) + 1
             elif agent == "resolver":
                 _require(resolver_started and not resolver_completed, "解疑回执无对应真实派发")
                 if tool in ("read_lines", "search"):
@@ -504,7 +553,7 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                 _require(agent == "resolver" and resolver_completed and data["status"] == "candidate"
                          and not public_resolutions and not data["expected"] and not data["completed"], "解疑未成功汇合")
                 checkpoint = row["seq"]
-                groups = tuple([key for key, issue in issues.items() if issue.outcome == outcome]
+                groups = tuple([key for key in frozen if issues[key].outcome == outcome]
                                for outcome in ("resolved", "unresolvable", "still_open"))
                 if resolver_result is not None:
                     saved = (resolver_result.resolved, resolver_result.unresolvable, resolver_result.still_open)
@@ -512,16 +561,23 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                              "解疑汇总不同于实际处置")
                 resolved, unresolvable, still_open = groups
                 counts = len(resolved), len(unresolvable), len(still_open)
-                selected = frozenset(key for key, old in frozen.items() if issues[key] != old)
                 # 原文件在解疑调用前刷新，整理时才将已提交的解疑写入疑问视图。
                 ordered = {key: pages[key] for key in system}
                 ordered.update((key, page) for key, page in pages.items()
                                if key not in system and page.info.category != "open_questions")
-                ordered.update((f"questions-{issue.doc_id}", pages[f"questions-{issue.doc_id}"]) for issue in frozen.values())
+                ordered.update((key, pages[key]) for issue in frozen.values()
+                               if (key := f"questions-{issue.question_part or issue.doc_id}") in pages)
+                legacy_view = frozen_view_operation == _LEGACY_VIEW_UPDATE or (
+                    frozen_view_operation is None and "<!-- 系统维护区开始 -->" in ordered["_index"].lines
+                )
+                renderer = legacy_render_pages if legacy_view else render_pages
+                frozen_selection = frozenset() if legacy_view else frozenset(frozen)
+                selected = (frozenset(key for key, old in frozen.items() if issues[key] != old)
+                            if legacy_view else frozen_selection)
                 _require(ordered.keys() == pages.keys() and recognized_schema(pages["_schema"], system["_schema"])
-                         and candidate_bytes(render_pages(ordered, frozen, frozenset(), names)) == candidate_bytes(ordered),
+                         and candidate_bytes(renderer(ordered, frozen, frozen_selection, names)) == candidate_bytes(ordered),
                          "解疑汇合的文件与冻结视图不同")
-                render_pages(ordered, issues, selected, names, organized=True)
+                renderer(ordered, issues, selected, names, organized=True)
                 pages = ordered
 
     _require(bool(checkpoint) and terminal and analyzer_joined and organizer_joined == organizing
@@ -547,7 +603,7 @@ def load_resolved(source: Path, target: Path, run: PreparedRun, *, organizing: b
                  and sum(r["agent"] == "organizer" and r["message"] == organizer_failure for r in events) == 1,
                  "脱敏进度缺少唯一整理尝试或中断收尾")
         organizer = OrganizerHandoff(organizer_end, tuple(organizer_writes), dict(organizer_tools), edit_rejection,
-                                     tuple(organizer_moves))
+                                     tuple(organizer_moves), organizer_baseline)
 
     manifest(pages, run.run_id, evidence)
     return ResolvedCandidate(checkpoint, tuple(carried), pages, issues, page_revisions, issue_revisions,

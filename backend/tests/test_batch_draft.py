@@ -587,7 +587,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
                 yield from model.matching_page(_PARTNER)
                 reused, = yield (registration,)
                 self.assertTrue(reused["ok"])
-                self.assertEqual(reused["data"], {"issue_id": registered_issues[0], "registered": False})
+                self.assertEqual(reused["data"], {"issue_id": registered_issues[0], "registered": False, "updated": False})
                 return
 
             page = yield from model.matching_page(_SUBJECT)
@@ -674,7 +674,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
         self.assertEqual([page.info.title for page in worker._pages.values() if page.info.category == "entities"], [canonical])
         self.assertIn("复核货件重量".encode(), b"\n".join(self._snapshot().values()))
 
-    async def test_graph_stops_immediately_when_native_review_confirms_existing_fact_is_invalid(self) -> None:
+    async def test_legacy_review_signal_retries_and_fails_without_successful_batch(self) -> None:
         prepared = self._prepare("远川制造披露试运行记录。")
 
         def analyze(part: dict[str, Any]) -> Script:
@@ -688,12 +688,13 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.analyzed, ())
-        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer"])
+        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer", "analyzer"])
         self.assertNotEqual(model.requests[-1].tools, (record_batch_definition(),))
         self.assertFalse(any(event.agent == "organizer" for event in self.events))
-        failure, = result.failures
+        self.assertGreaterEqual(len(result.failures), 1)
+        failure = result.failures[0]
         self.assertIn("已有事实与依据不符，停止发布", failure)
-        rejected, = (event.message for event in self.events if event.tool == "finish" and event.agent == "analyzer")
+        rejected = next(event.message for event in self.events if event.tool == "finish" and event.agent == "analyzer")
         self.assertRegex(rejected, r"拒绝 · 模型第 \d+ 轮")
         self.assertNotIn(_PRIVATE, repr(self.events) + repr(result.failures))
 
@@ -718,7 +719,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
 
         failed_callback, = callback_failures
         self.assertIn("已有事实与依据不符", failed_callback.message)
-        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer"])
+        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer", "analyzer"])
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.analyzed, ())
         self.assertFalse(any(event.agent == "organizer" for event in self.events))
@@ -747,7 +748,7 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.analyzed, ())
-        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer"])
+        self.assertEqual([role for role, _ in model.starts], ["extractor", "analyzer", "analyzer"])
         catalog = [event for event in self.events if event.agent == "analyzer" and event.tool == "list_pages"]
         self.assertGreater(len(catalog), 1)
         self.assertTrue(any(event.tool == "edit_page" and event.agent == "analyzer" and "成功" in event.message
@@ -756,9 +757,10 @@ class BatchRecoveryTests(IsolatedAsyncioTestCase):
         self.assertTrue(any(event.tool == "read_lines" and "拒绝" in event.message for event in self.events))
         self.assertTrue(any(event.tool == "finish" and "已有事实与依据不符" in event.message for event in self.events))
         self.assertFalse(any(event.agent == "organizer" for event in self.events))
-        failure, = result.failures
+        self.assertGreaterEqual(len(result.failures), 1)
+        failure = result.failures[0]
         self.assertIn("已有事实与依据不符，停止发布", failure)
-        self.assertEqual([self._snapshot()], snapshots)
+        self.assertEqual(self._snapshot(), snapshots[-1])
         self.assertIn(_PRIVATE, str(worker.audit().issues))
         for private in (_PRIVATE, _PRIVATE_ID):
             self.assertNotIn(private, repr(self.events) + repr(result.failures) + "\n".join(logs.output))

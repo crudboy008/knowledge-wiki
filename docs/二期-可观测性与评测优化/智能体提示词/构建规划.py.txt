@@ -21,7 +21,6 @@ from .build_funds import BuildFunds, MemoryBuildFunds
 from .files import RuntimeContext
 from .knowledge import KnowledgeWorker
 from .limits import BuildLimitReached, BuildLimits, BuildMeter, build_scope
-from .batch_draft import ExistingFactError
 from .loop import ToolLoop, initial_messages
 from .protocol import ModelRequest, RuntimeFailure
 
@@ -174,8 +173,6 @@ def _stage_node(
                         raise
                 except BuildLimitReached as failure:
                     error, retry, recoverable = str(failure), False, False
-                except ExistingFactError as failure:
-                    error, fatal, retry, recoverable = str(failure), True, False, False
                 except RuntimeFailure as failure:
                     error = str(failure)
                     # 普通工具拒绝已由角色循环反馈给模型。传到调度层的权限故障涉及运行边界。

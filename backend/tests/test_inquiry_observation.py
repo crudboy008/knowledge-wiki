@@ -218,16 +218,17 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("命中证据", second)
 
     async def test_last_empty_result_stops_without_marking_another_model_send(self) -> None:
-        model = _Transport(_tools(_call(1, "search", scope="wiki", query="没有此条目")))
+        model = _Transport(_tools(_call(1, "search", scope="wiki", query="没有此条目")),
+                           _tools(_call(2, "search", scope="wiki", query="没有此条目")))
         with self.assertRaises(RuntimeFailure) as failed:
             await InquiryEngine(ToolLoop(model, budget=Budget(no_progress_rounds=1)), self.reader).answer(
                 InquiryRequest(self.run_id, "wiki", "本轮用户问题", progress=InquiryProgress(observer=self.observe)),
                 self.emit, asyncio.Event(),
             )
         self.assertEqual(failed.exception.code, "NO_PROGRESS")
-        self.assertEqual([item[0] for item in self.events], ["准备发送", "模型回执", "工具"])
+        self.assertEqual([item[0] for item in self.events], ["准备发送", "模型回执", "工具"] * 2)
         self.assertFalse(self.events[-1][1]["有进展"])
-        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(len(model.requests), 2)
 
     async def test_receive_failure_before_or_after_send_has_no_model_receipt(self) -> None:
         for before_send in (True, False):
@@ -285,7 +286,7 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeFailure) as error:
             raw.execute(Search(scope="raw", query="已知条件", target="first"), lambda: None)
         self.assertEqual(error.exception.code, "FORBIDDEN")
-        expectations: tuple[tuple[Role, bool], ...] = (("analyst", True), ("baseline", False), ("extractor", False))
+        expectations: tuple[tuple[Role, bool], ...] = (("analyst", True), ("baseline", True), ("extractor", False))
         for role, offered in expectations:
             search_def = next(function for tool in tool_definitions(role)
                               if isinstance(function := tool["function"], dict) and function["name"] == "search")

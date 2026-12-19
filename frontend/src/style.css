@@ -114,6 +114,7 @@ button.link { padding: 4px 6px; }
 .danger { background: #f9e8e2; color: #9b372d; }
 .danger:enabled:hover { background: #f1d4ca; }
 .chip { border: 1px solid #dcd8cf; padding: 4px 9px; margin: 2px 0; font-size: 13px; }
+button.chip[aria-pressed], .answer-trace-nodes .chip { padding: 6px 12px; }
 button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-tint); color: var(--accent-hover); }
 .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; color: #875032; background: #f5e7dd; }
 .tag.ok { background: #e6eee4; color: #46664f; }
@@ -248,7 +249,49 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
   padding: 14px 8px;
 }
 .line-end { margin-left: auto; }
-.line .snippet { flex-basis: 100%; margin-left: 28px; }
+.knowledge-reader .tabs { gap: 7px 4px; }
+.knowledge-reader .tabs button { padding-inline: clamp(10px, 5% - 25px, 16px); }
+.knowledge-reader .page-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.page-row-text { min-width: 0; display: grid; gap: 2px; }
+.page-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.page-row-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.page-row-description, .page-row-snippet { overflow-wrap: anywhere; }
+.page-row-snippet { font-size: 12px; }
+.knowledge-reader mark { background: var(--accent-soft); color: inherit; }
+.knowledge-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 7px; }
+.knowledge-actions .chip { margin-left: auto; }
+.knowledge-article > h1 { margin: 5px 0 10px; overflow-wrap: anywhere; }
+.knowledge-description { color: var(--muted); margin-bottom: 12px; overflow-wrap: anywhere; }
+.knowledge-meta { display: flex; align-items: flex-start; gap: 6px 15px; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: 14px; }
+.knowledge-meta details { font-size: 13px; }
+.knowledge-meta details > div { padding: 6px 0; }
+.knowledge-page-info { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.knowledge-observation section { margin: 8px 0 5px; }
+.knowledge-observation section p { margin-bottom: 0; }
+.knowledge-section, .knowledge-extra { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; }
+.knowledge-section summary h2 { display: inline; }
+.knowledge-section summary { margin-bottom: 9px; }
+.knowledge-extra .related { padding-top: 7px; }
+.knowledge-index-links { display: grid; justify-items: start; margin: 4px 0 4px 12px; }
+.knowledge-issues > details { margin-top: 8px; }
+.knowledge-issue-status { padding: 7px 0 0 12px; border-top: 1px solid var(--line); }
+.knowledge-preview {
+  position: fixed;
+  z-index: 8;
+  width: min(365px, calc(100vw - 16px));
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  box-shadow: 0 8px 22px #302f2b1a;
+  padding: 11px 14px;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+.knowledge-preview strong { display: block; }
+.knowledge-preview p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
+.fact-location { display: block; }
+:is(.fact-located, p:has(> .fact-located)) + :is(ul, ol) > li:first-child,
+:is(.fact-located, p:has(> .fact-located)) + :is(p, blockquote) { background: var(--accent-soft); }
 .notice { background: #f7f3ea; border-left: 3px solid #cb815d; padding: 9px 13px; margin: 10px 0; border-radius: 0 8px 8px 0; }
 .notice.error { background: #fbede8; border-color: #b7523d; }
 .notice > :first-child { margin-top: 0; }
@@ -311,7 +354,8 @@ dialog::backdrop { background: #25201b54; }
 .check { display: flex; align-items: baseline; gap: 7px; font-size: 13px; margin: 5px 0; }
 .check input { accent-color: #ad573a; margin: 0; flex: none; }
 .documents-heading { margin-bottom: 12px; }
-.documents-add, .build-file-button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; }
+.documents-add, .build-file-button, .build-upload-pick { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.documents-add, .build-file-button { padding: 6px 12px; }
 .documents-add {
   background: var(--accent);
   border-color: var(--accent);
@@ -348,7 +392,7 @@ dialog:has(.build-form) .dialog-heading button::before { content: '×'; font: 21
 .build-file-list, .build-kept-list, .build-outbound-list { max-height: min(20vh, 150px); overflow: auto; scrollbar-width: thin; overflow-wrap: anywhere; }
 .build-kept-list { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 4px 11px; margin: 8px 0; }
 .build-file-list { width: 100%; padding: 0; margin: 0; }
-.documents-add::before, .build-file-button::before { content: ''; width: 12px; height: 12px; background: linear-gradient(currentColor 0 0) center / 100% 1.5px no-repeat, linear-gradient(currentColor 0 0) center / 1.5px 100% no-repeat; }
+.documents-add::before, .build-file-button::before, .build-upload-pick::before { content: ''; flex: none; width: 12px; height: 12px; background: linear-gradient(currentColor 0 0) center / 100% 1.5px no-repeat, linear-gradient(currentColor 0 0) center / 1.5px 100% no-repeat; }
 .build-file-list:empty, .build-kept-list:empty { display: none; }
 .file-row { padding: 4px 2px; font-size: 13px; }
 .file-row + .file-row { border-top: 1px solid var(--line); }
@@ -455,7 +499,7 @@ dialog:has(.build-form) .dialog-heading button::before { content: '×'; font: 21
 .markdown blockquote { margin-left: 0; padding-left: 12px; border-left: 3px solid #cb815d; }
 .markdown ul, .markdown ol { padding-left: 24px; }
 .markdown del { color: var(--muted); }
-.inline-reference { padding: 0 6px; background: #ede9df; color: #964b31; font: 13px/1.65 "Segoe UI", sans-serif; vertical-align: 2px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.inline-reference { padding: 1px 8px; background: #ede9df; color: #964b31; font: 13px/1.65 "Segoe UI", sans-serif; vertical-align: 2px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .markdown .page-reference { padding: 0; background: none; font: inherit; vertical-align: baseline; color: #984421; text-decoration: underline; text-decoration-color: #d4a48e; text-underline-offset: .18em; cursor: pointer; }
 .markdown .page-reference:is(:hover, :focus-visible) { color: #783319; text-decoration-color: currentColor; }
 .knowledge-article .related .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }

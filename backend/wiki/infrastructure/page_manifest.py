@@ -11,11 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..application.build_ports import ReleaseEvidence
 from ..domain.materials import UncheckedRange
 from ..domain.page_names import WIKI_MARKER, is_deferred_link_name, markup_view, replace_markers
+from ..domain.wiki_layout import catalog_entries
 from ..domain.plan import validate_plan
 from .material_files import SourceManifest, read_verified
 
 _SYSTEM = frozenset({"wiki/_schema.md", "wiki/_index.md", "wiki/SKILL.md", "wiki/escalations.md"})
 _CONTENT = re.compile(r"wiki/(entities|metrics|relations|open_questions)/[a-zA-Z0-9_-]+\.md")
+_RISK_SECTION = re.compile(r"wiki/(escalations-section-[a-z0-9]+(?:-[a-z0-9]+)*)\.md")
 # 双方括号只指知识节点。即使节点名形似证据编号，也不能用于证明事实。
 _CITATION = re.compile(r"(?<!\[)\[(d[0-9]+-c[0-9]+)\](?![\](])")
 _LINK = re.compile(r"\[\[([^\[\]\n]+)\]\]")
@@ -42,11 +44,14 @@ class PageEntry(_Entry):
     source_doc_id: Identifier | None  # 按来源记录的资料编号，共享实体为空。
     links: tuple[Identifier, ...]  # 页内可访问的其他节点。
     evidence: tuple[PageEvidence, ...]  # 实际写入页内的各处证据定位。
+    description: str | None = None  # 新清单从模型页首保留用途，旧版允许缺失。
+    split_pages: tuple[Identifier, ...] = ()  # 仅用于观察的拆分关系，不作为正文链接。
 
 
 class PageManifest(_Entry):
     run_id: Identifier  # 清单绑定的唯一版本。
     pages: tuple[PageEntry, ...]  # 本版知识文件白名单。
+    layout_version: Annotated[int, Field(ge=21, le=21)] | None = None  # 模型编写目录，旧档不含此项。
     url_marker_version: Annotated[int, Field(ge=2, le=2)] | None = None  # 网址标记版本。旧档没有此字段。
 
 
@@ -114,7 +119,9 @@ def delivery_text(body: str, page: PageEntry, manifest: PageManifest, *, strict:
     legacy = (
         not strict and manifest.url_marker_version is None and _marker_positions_differ(body, page, display_only=True)
     )
-    delivered = replace_markers(WIKI_MARKER if strict else _LINK, body, resolve, legacy=legacy)
+    header_match = _DISPLAY_HEADER.match(body) if manifest.layout_version == 21 else None
+    offset = header_match.end() if header_match else 0
+    delivered = body[:offset] + replace_markers(WIKI_MARKER if strict else _LINK, body[offset:], resolve, legacy=legacy)
     if strict and (resolved != set(page.links) or len(page.links) != len(resolved)):
         raise ValueError("实际知识链接与同版页面清单不符。")
     if legacy:
@@ -164,7 +171,10 @@ def validate_pages(
     if not any(page.evidence for page in content_pages if not page.path.startswith("wiki/open_questions/")):
         raise ValueError("本次候选知识未形成任何可查证的业务事实。")
     for page in manifest.pages:
-        if page.path not in _SYSTEM and not _CONTENT.fullmatch(page.path):
+        risk_section = _RISK_SECTION.fullmatch(page.path)
+        if page.path not in _SYSTEM and not _CONTENT.fullmatch(page.path) and not (
+            risk_section and risk_section[1] == page.page_id and page.category == "风险清单" and page.source_doc_id is None
+        ):
             raise ValueError("知识页位置未获授权。")
         if not page.title.strip() or not page.category.strip() or (
             page.source_doc_id is not None and page.source_doc_id not in docs
@@ -174,6 +184,14 @@ def validate_pages(
             raise ValueError("来源页没有登记资料。")
         body = read_verified(root, page.path, digests[page.path]).decode("utf-8")
         lines = body.splitlines()
+        if manifest.layout_version == 21:
+            if header := _DISPLAY_HEADER.match(body):
+                n = len(header[0].splitlines())
+                lines[:n] = [""] * n  # 保持证据行号，页首示例不作事实或目录。
+            if page is directory and not ids - {directory.page_id, "skill"} <= catalog_entries(lines):
+                raise ValueError("逐文件目录缺少应列页面，导读中的引用不计入目录。")
+        if not set(page.split_pages) <= ids - {page.page_id} or len(set(page.split_pages)) != len(page.split_pages):
+            raise ValueError("拆分记录必须对应同版其他页面，且不能重复。")
         if not body.strip() or not set(page.links) <= ids or len(set(page.links)) != len(page.links):
             raise ValueError("知识页为空或存在无效链接。")
         if publishing:

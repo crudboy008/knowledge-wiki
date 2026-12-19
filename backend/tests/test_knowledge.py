@@ -240,7 +240,7 @@ class KnowledgeFixtureModel:
         verified = yield tuple(self._read_changed(change) for change in changes)
         self._require_fixture(all(answer["ok"] for answer in verified))
         if self._relations:
-            rejected, = yield (self._edit("skill", "最后交易价格是 88 美元 [[absent-node]]"),)
+            rejected, = yield (self._edit("skill", "最后交易价格是 88 美元 [[../absent-node]]"),)
             self._require_fixture(rejected.get("code") == "INVALID_ARGUMENT")
             written, = yield (self._edit("skill", f"价格沿革：星桥科技 [[{self._entities['d0001']}]]"),)
             self._require_fixture(written["ok"])

@@ -25,6 +25,7 @@ CITATION = re.compile(r"(?<!\[)\[([a-zA-Z0-9_-]{1,128})\](?![\](])")
 FACT = re.compile(r'<a id="(fact-[a-f0-9]{32})"></a>\Z')
 _REVISION_AT = re.compile(r"修订:([1-9][0-9]*)\Z")
 ROOT_PATHS = {"_schema": "_schema.md", "_index": "_index.md", "skill": "SKILL.md", "escalations": "escalations.md"}
+RISK_SECTION = re.compile(r"escalations-section-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 CATEGORIES = {
     "schema": "知识规范", "index": "知识索引", "guide": "阅读指南", "risks": "风险清单",
     "entities": "实体", "metrics": "指标", "relations": "关系", "open_questions": "构建疑问",
@@ -118,6 +119,8 @@ def safe_label(text: str) -> str:
 def path_for(info: PageInfo, source: str | None) -> Path:
     if info.id in ROOT_PATHS:
         return Path(ROOT_PATHS[info.id])
+    if info.category == "risks" and RISK_SECTION.fullmatch(info.id) and IDENTIFIER.fullmatch(info.id) and source is None:
+        return Path(info.id + ".md")
     if info.category not in {"entities", "metrics", "relations", "open_questions"}:
         raise RuntimeFailure("INVALID_RESULT")
     prefixes = {"metrics": "metrics-", "relations": "relations-", "open_questions": "questions-"}
@@ -132,17 +135,26 @@ def header(info: PageInfo) -> tuple[str, ...]:
         "metadata: " + json.dumps({"type": info.entity_type}, ensure_ascii=False),
     )
     return (
-        "---", f"name: {info.id}", f"description: {json.dumps(info.title, ensure_ascii=False)}",
+        "---", f"name: {info.id}", f"description: {json.dumps(info.title if info.description is None else info.description, ensure_ascii=False)}",
         f"aliases: {json.dumps(info.aliases, ensure_ascii=False)}", *metadata, "---", f"# {info.title}",
     )
 
 
-def references(lines: Sequence[str]) -> tuple[Evidence, ...]:
-    return tuple(Evidence(cid, Span(row, row)) for row, line in enumerate(lines, 1) for cid in CITATION.findall(markup_view(line)))
+def frontmatter_end(lines: Sequence[str]) -> int:
+    """返回页首结束后的偏移，也是结束分隔线的一基行号。"""
+    if lines and lines[0] == "---":
+        return next((index for index, line in enumerate(lines[1:], 2) if line == "---"), 0)
+    return 0
+
+
+def references(lines: Sequence[str], *, body_only: bool = False) -> tuple[Evidence, ...]:
+    start = 0 if body_only else frontmatter_end(lines)
+    return tuple(Evidence(cid, Span(row, row)) for row, line in enumerate(lines[start:], start + 1)
+                 for cid in CITATION.findall(markup_view(line)))
 
 
 def links_for(lines: Sequence[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(key for line in lines for key in LINK.findall(markup_view(line))))
+    return tuple(dict.fromkeys(key for line in lines[frontmatter_end(lines):] for key in LINK.findall(markup_view(line))))
 
 
 def redirect_name(line: str, old: str, new: str) -> str:

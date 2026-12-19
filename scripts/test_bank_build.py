@@ -4,9 +4,10 @@ import asyncio
 import json
 import tempfile
 import unittest
+from collections.abc import AsyncIterator, Callable
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 from backend.wiki.application.build_ports import StageTask
@@ -16,7 +17,8 @@ from backend.wiki.runtime.limits import BuildLimits, BuildMeter
 import httpx
 
 from backend.wiki.model_route import BANK_MODEL
-from backend.wiki.runtime.protocol import ModelReply, ModelRequest, RuntimeFailure, Usage
+from backend.wiki.runtime.gateway import ApplicationModel, _opencode_session
+from backend.wiki.runtime.protocol import ModelReply, ModelRequest, RuntimeFailure, TextDelta, Usage
 from scripts import bank_build as bb
 from scripts import bank_channel as bc
 
@@ -79,10 +81,12 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
         finish = asyncio.Event()
         sent = []
 
-        async def simulate(_model, request, on_send):
+        async def simulate(
+            _model: ApplicationModel, request: ModelRequest, on_send: Callable[[], None],
+        ) -> AsyncIterator[ModelReply]:
             on_send()
             sent.append(request.role)
-            session = bc._opencode_session(request)
+            session = _opencode_session(request)
             if request is organizer:
                 bc.append(log, self.proxy_row(11, status=502, served=None, handed_on=True,
                                               native_session=session, err="private"))
@@ -95,17 +99,17 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
                 bc.append(log, self.proxy_row(12, native_session=session, response_id="two"))
                 yield ModelReply(usage=Usage(68558, 91), response_id="two")
 
-        async def consume(request):
+        async def consume(request: ModelRequest) -> list[ModelReply | TextDelta | None]:
             return [item async for item in channel.receive_with_send(request, None)]
 
         wait_for_recovery = channel._wait_for_recovery
 
-        async def observe_wait():
+        async def observe_wait() -> None:
             if channel.pending_502:
                 waiting.set()
             await wait_for_recovery()
 
-        with patch.object(bc.ApplicationModel, "receive_with_send", simulate), patch.object(
+        with patch.object(ApplicationModel, "receive_with_send", simulate), patch.object(
             channel, "_wait_for_recovery", observe_wait,
         ):
             async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
@@ -116,7 +120,8 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sent, ["organizer"])
                 self.assertFalse(channel.stop_file.exists())
                 finish.set()
-        self.assertEqual([first.result()[0].response_id, second.result()[0].response_id], ["one", "two"])
+        replies = [cast(ModelReply, task.result()[0]) for task in (first, second)]
+        self.assertEqual([reply.response_id for reply in replies], ["one", "two"])
         self.assertEqual(sent, ["organizer", "extractor"])
         receipts = [json.loads(line) for line in (log.parent / "模型回执.jsonl").read_text("utf8").splitlines()]
         self.assertEqual([item["代理"]["route_id"] for item in receipts], [11, 12])
@@ -128,7 +133,7 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
         channel, log = self.channel_fixture()
         one = ModelRequest("extractor", ({"role": "user", "content": "一"},))
         two = ModelRequest("extractor", ({"role": "user", "content": "二"},))
-        session_one, session_two = (bc._opencode_session(request) for request in (one, two))
+        session_one, session_two = (_opencode_session(request) for request in (one, two))
         channel.sessions.update((session_one, session_two))
         bc.append(log, self.proxy_row(11, status=502, served=None, handed_on=True, native_session=session_one))
         bc.append(log, self.proxy_row(12, native_session=session_two))
@@ -145,16 +150,18 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
         request = ModelRequest("organizer", ())
         attempt_count = 0
 
-        async def simulate(_model, request, on_send):
+        async def simulate(
+            _model: ApplicationModel, request: ModelRequest, on_send: Callable[[], None],
+        ) -> AsyncIterator[None]:
             nonlocal attempt_count
             on_send()
             attempt_count += 1
             bc.append(log, self.proxy_row(11, status=502, served=None, handed_on=True,
-                                          native_session=bc._opencode_session(request)))
+                                          native_session=_opencode_session(request)))
             yield None
             raise RuntimeFailure("UPSTREAM_ERROR")
 
-        with patch.object(bc.ApplicationModel, "receive_with_send", simulate), patch.object(
+        with patch.object(ApplicationModel, "receive_with_send", simulate), patch.object(
             bc, "PROXY_502_COOLDOWN", 0.01,
         ):
             parts = channel.receive_with_send(request, None)
@@ -170,7 +177,7 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_502_followed_by_unapproved_final_receipt_stops(self) -> None:
         request = ModelRequest("organizer", ())
-        session = bc._opencode_session(request)
+        session = _opencode_session(request)
         for mismatch in (
             {"host": "other.test"}, {"provider": "fallback"}, {"model": "other-model"},
             {"served": "other-model"}, {"req": "other-model"}, {"effort": "low"}, {"swapped": True},
@@ -192,7 +199,7 @@ class IsolatedBuildTests(unittest.IsolatedAsyncioTestCase):
         for status in (401, 402, 403, 429):
             with self.subTest(status=status):
                 channel, log = self.channel_fixture()
-                session = bc._opencode_session(request)
+                session = _opencode_session(request)
                 channel.sessions.add(session)
                 bc.append(log, self.proxy_row(11, status=502, served=None, handed_on=True, native_session=session))
                 bc.append(log, self.proxy_row(11, status=status, served=None, native_session=session))

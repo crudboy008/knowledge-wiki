@@ -44,12 +44,20 @@ const stages = [
 const isActive = (status: Event['status']) => status === 'queued' || status === 'running'
 const isFailure = (status: Event['status']) => status === 'failed' || status === 'incomplete'
 // 滚动时长与阶段轨道样式一致，到达后的反光使用共享球的完整周期。
-const rollMs = 460
+const rollMs = 1600
 const glintMs = 680
+// 历史速览按真实阶段分段，每段的播放时长（毫秒）不代表实际耗时。
+const overviewMs = 3000
+// 最后一段给成功回执预留可见距离，避免发布检查时球身覆盖终点。
+const beforePublish = 0.74
+const activityToolWeights = new Map([
+  ['read_lines', 1], ['search', 1], ['list_pages', 1],
+  ['edit_page', 3], ['write_page', 3], ['resolve_issue', 4],
+])
 
 function stageIndex(phase: string | null | undefined) {
   if (phase === '准备资料' || phase === '规划' || phase === '构建规划') return 0
-  // 发布复验使用最后一个展示槽位，事件详情保留实际阶段。
+  // 发布检查仍在整理段内，仅成功回执能点亮独立终点。
   if (phase === '发布检查') return stages.length - 1
   return stages.findIndex(stage => stage.name === phase)
 }
@@ -83,6 +91,37 @@ function processFrame(detail: RunDetail, cursor: number | null): Frame {
   const current = stageIndex(phase)
   return { events, status, phase, stages: stageEvents, stage: current < 0 ? lastStage : current }
 }
+
+// 计划给出分母，只有本阶段、计划内且有成功回执的批次才能计入。重试按批次去重。
+function batchProgress(detail: RunDetail, frame: Frame) {
+  const role = frame.phase === '提取' ? 'extractor' : frame.phase === '核查' ? 'analyzer' : null
+  if (!role || !detail.plan || frame.status !== 'running') return
+  const planned = new Set(detail.plan.steps.filter(step => step.agent === role).flatMap(step => step.inputs))
+  if (!planned.size) return
+  const done = new Set<string>()
+  for (const event of frame.stages[frame.stage] ?? []) {
+    if (event.agent === role && event.batch && planned.has(event.batch) && event.batch_state === 'succeeded') {
+      done.add(event.batch)
+    }
+  }
+  return { done: done.size, total: planned.size }
+}
+
+const activityWeight = (records: Event[]) =>
+  records.reduce((total, event) => total + (activityToolWeights.get(event.tool ?? '') ?? 0), 0)
+
+// 解疑与整理的工具活动分段累积，等待期间按已过时间缓慢前移。两者都只表示动效。
+function activityOffset(phase: string | null, effort: number, elapsedMs: number) {
+  if (phase === '发布检查') return beforePublish
+  if (phase !== '解疑' && phase !== '整理') return
+  const steps = Math.floor(effort / 6)
+  const seconds = Math.max(0, elapsedMs) / 1000
+  const actions = 0.39 * (1 - Math.exp(-steps / (phase === '解疑' ? 22 : 38)))
+  const wait = 0.28 * (1 - Math.exp(-seconds / (phase === '解疑' ? 670 : 2450))) + 0.05 * seconds / (seconds + 12)
+  return actions + wait
+}
+
+const batchOffset = (batches: NonNullable<ReturnType<typeof batchProgress>>) => batches.done / (batches.total + 1)
 
 type Attempt = {
   /** 本批此次执行的服务端序号，从一开始。 */
@@ -143,10 +182,14 @@ function eventList(events: Event[], docs: ReadonlyMap<string, Doc>, full: boolea
 export class BuildProgress {
   readonly element = node('section', 'panel build-progress')
   private readonly path = node('div', 'phase-path build-stage-path')
-  private readonly fill = node('div', 'build-stage-fill')
+  private readonly fill = node('div', 'build-stage-fill', node('i', 'build-stage-beam'))
+  private readonly finishLabel = node('span', 'build-stage-label', '发布')
+  private readonly finish = node('span', 'build-stage-pin build-finish',
+    node('span', 'build-stage-dot', '·'), this.finishLabel)
   private readonly ball = orb('idle')
   private readonly stages: HTMLButtonElement[]
   private readonly status = node('span', 'build-process-status')
+  private readonly liveEvent = node('div', 'build-live-event muted')
   private readonly source = node('select', 'build-process-source')
   private readonly scope = node('label', 'build-trace-scope', node('span', '', '追踪范围'), this.source)
   private readonly panel = node('div', 'build-phase-panel')
@@ -155,7 +198,26 @@ export class BuildProgress {
     node('summary', '', '阶段事件'))
   private readonly replayButton = button('回放过程', () => this.toggleReplay(), 'chip build-replay-toggle')
   private readonly replayActions = node('div', 'build-replay-actions')
-  private readonly replayStatus = node('span', 'muted')
+  private readonly scrubber = node('input', 'build-replay-slider')
+  private readonly eventNumber = node('input', 'build-replay-number')
+  private readonly total = node('span', 'muted')
+  private readonly currentEvent = node('div', 'build-replay-event')
+  /** 每个可回放阶段首次出现的真实事件序号。 */
+  private readonly firstEvents = new Map<number, number>()
+  /** 只存有记录的阶段边界，起点含受理事件，终点为最终回执。 */
+  private overview: { seq: number; stage: number }[] = []
+  /** 历史播放位置，整数为阶段边界，小数为段内播放比例。 */
+  private playhead = 0
+  /** 按事件顺序钳制的归档时间戳（毫秒），下标从一开始对应事件序号。 */
+  private replayTimes: number[] = []
+  /** 至少有一条成功回执的历史阶段，在回执到达前也使用批次进度（零）。 */
+  private readonly replayBatchStages = new Set<number>()
+  /** 实时已确认批次对应的轨道位置，留出阶段交接距离。 */
+  private batchPosition: number | undefined
+  /** 无固定总量时，球和橙线同步示意活动，不改变实际完成量。 */
+  private activity: { stage: number; start: number; phase: string; effort: number } | undefined
+  /** 段内示意动画的刷新计时器，不参与事件和批次统计。 */
+  private activityTimer: number | undefined
   private readonly pause = button('暂停', () => this.togglePause(), 'chip')
   private readonly previous = button('上一步', () => this.step(-1), 'chip')
   private readonly next = button('下一步', () => this.step(1), 'chip')
@@ -184,7 +246,7 @@ export class BuildProgress {
   /** 最近一次展示的实际阶段、状态与连续事件序号。 */
   private previousFrame: (Pick<Frame, 'stage' | 'status'> & { seq: number }) | undefined
   private readonly syncMotionPreference = () => {
-    if (this.quiet.matches && this.previousFrame) this.showStaticBall(this.previousFrame)
+    this.render(false, false)
   }
 
   constructor(
@@ -194,11 +256,16 @@ export class BuildProgress {
   ) {
     this.stages = stages.map((stage, index) => {
       const marker = button('', () => {
+        if (this.cursor !== null) {
+          const first = this.firstEvents.get(index)
+          if (first) this.seek(first)
+          return
+        }
         this.picked = this.picked === index ? null : index
         this.render(false)
         if (this.archiveEvents.isConnected) this.archiveEvents.open = true
       }, 'build-stage-pin')
-      marker.style.left = `${index * 100 / (stages.length - 1)}%`
+      marker.style.left = `${index * 100 / stages.length}%`
       marker.setAttribute('aria-label', `查看${stage.name}阶段`)
       const dot = node('span', 'build-stage-dot', '·')
       dot.setAttribute('aria-hidden', 'true')
@@ -206,16 +273,48 @@ export class BuildProgress {
       return marker
     })
     this.status.setAttribute('role', 'status')
+    this.fill.setAttribute('aria-hidden', 'true')
     this.source.addEventListener('change', () => this.selectDocument(this.source.value))
-    this.path.append(node('div', 'build-stage-rail', this.fill), ...this.stages, this.ball)
+    this.path.append(node('div', 'build-stage-rail', this.fill), ...this.stages, this.finish, this.ball)
     this.ball.classList.add('build-stage-orb')
     this.quiet.addEventListener('change', this.syncMotionPreference)
-    this.replayActions.append(this.replayStatus, this.previous, this.pause, this.next)
+    this.scrubber.type = 'range'
+    this.scrubber.min = '1'
+    this.scrubber.setAttribute('aria-label', '回放进度')
+    // 拖动时只预览目标事件，松开后一次更新阶段明细。
+    this.scrubber.addEventListener('input', () => {
+      this.pauseForSeek()
+      this.showPosition(Number(this.scrubber.value))
+    })
+    this.scrubber.addEventListener('change', () => this.seek(Number(this.scrubber.value)))
+    this.eventNumber.type = 'number'
+    this.eventNumber.min = '1'
+    this.eventNumber.required = true
+    this.eventNumber.setAttribute('aria-label', '跳转到事件编号')
+    this.eventNumber.addEventListener('focus', () => {
+      this.pauseForSeek()
+      this.eventNumber.select()
+    })
+    const jump = () => {
+      if (this.eventNumber.reportValidity()) this.seek(Number(this.eventNumber.value))
+    }
+    this.eventNumber.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault()
+        jump()
+      }
+    })
+    this.replayActions.append(node('span', 'muted', '快速回放'), this.scrubber,
+      node('div', 'build-replay-group', this.eventNumber, this.total, button('跳转', jump, 'chip')),
+      node('div', 'build-replay-group', this.previous, this.pause, this.next), this.currentEvent)
+    this.archiveEvents.addEventListener('toggle', () => {
+      if (this.archiveEvents.open && this.archiveEvents.isConnected) this.render(false)
+    })
     this.archiveEvents.dataset.eventGroup = 'archive-events'
     this.archiveEvents.dataset.runId = this.runId
     this.archiveEvents.open = this.expanded.get('archive-events') ?? false
     this.element.append(node('div', 'build-process-heading', node('h2', '', '文档加工过程'), this.replayButton),
-      this.status, this.path, this.replayActions, this.scope, this.panel, this.history)
+      this.status, this.path, this.liveEvent, this.replayActions, this.scope, this.panel, this.history)
   }
 
   setTraceAvailable(available: boolean) {
@@ -267,6 +366,7 @@ export class BuildProgress {
     window.clearTimeout(this.replayTimer)
     this.quiet.removeEventListener('change', this.syncMotionPreference)
     this.clearMotion()
+    this.path.dataset.flowing = 'false'
     setOrb(this.ball, 'idle', 0)
   }
 
@@ -282,6 +382,36 @@ export class BuildProgress {
       return
     }
     if (!this.detail?.events.length || isActive(this.detail.run.status)) return
+    this.firstEvents.clear()
+    this.replayBatchStages.clear()
+    this.replayTimes = [0]
+    let time = 0
+    for (const event of this.detail.events) {
+      const index = stageIndex(event.phase)
+      if (index >= 0 && !this.firstEvents.has(index)) this.firstEvents.set(index, event.seq)
+      time = Math.max(time, Date.parse(event.at) || time)
+      this.replayTimes.push(time)
+    }
+    const fullFrame = processFrame(this.detail, null)
+    for (const stage of [1, 3] as const) {
+      const phase = stages[stage].name
+      if (batchProgress(this.detail, { ...fullFrame, stage, phase, status: 'running' })?.done) {
+        this.replayBatchStages.add(stage)
+      }
+    }
+    const count = this.detail.events.length
+    this.overview = [{ seq: 1, stage: 0 }]
+    for (const [stage, seq] of this.firstEvents) {
+      if (seq === 1) this.overview[0] = { stage, seq }
+      else if (stage > 0 && seq < count) this.overview.push({ stage, seq })
+    }
+    const last = this.overview.at(-1)!
+    const published = this.detail.events.at(-1)?.status === 'ready'
+    if (count > 1) this.overview.push({ seq: count, stage: published ? stages.length : last.stage })
+    this.playhead = 0
+    this.scrubber.max = this.eventNumber.max = String(count)
+    this.scrubber.disabled = count === 1
+    this.total.textContent = `/ ${count}`
     this.cursor = 1
     this.paused = false
     this.picked = null
@@ -306,34 +436,100 @@ export class BuildProgress {
     this.schedule()
   }
 
-  private step(amount: number) {
-    if (this.cursor === null || !this.detail) return
+  private pauseForSeek() {
+    window.clearTimeout(this.replayTimer)
     this.paused = true
-    this.cursor = Math.min(this.detail.events.length, Math.max(1, this.cursor + amount))
-    this.render(true)
-    this.schedule()
+    this.path.dataset.spinning = 'false'
+    this.path.dataset.flowing = 'false'
+    this.path.dataset.rolling = 'false'
+    this.path.dataset.overview = 'false'
+    this.pause.textContent = '继续'
+    if (this.cursor !== null) this.showPosition(this.cursor)
+  }
+
+  private showPosition(seq: number) {
+    const event = this.detail?.events[seq - 1]
+    if (!event) return
+    this.eventNumber.value = String(seq)
+    const text = !this.paused && seq < this.detail!.events.length
+      ? `${stages[stageIndex(event.phase)]?.title ?? '构建受理'} · 暂停可查看当前事件`
+      : [`#${seq}`, event.phase, event.batch, event.message].filter(Boolean).join(' · ')
+    if (this.currentEvent.textContent !== text) this.currentEvent.textContent = text
+    this.currentEvent.title = text
+    this.scrubber.setAttribute('aria-valuetext', text)
+  }
+
+  private seek(seq: number, animate = false) {
+    const event = this.detail?.events[seq - 1]
+    if (this.cursor === null || !event) return
+    this.pauseForSeek()
+    this.picked = null
+    this.cursor = seq
+    const end = this.overview.findIndex(item => item.seq > seq)
+    const start = this.overview[end - 1]
+    this.playhead = start ? end - 1 + this.replayFraction(start.seq, this.overview[end]!.seq, seq) : this.overview.length - 1
+    // 跨阶段跳转直接定位，避免依次补播中间节点的滚动和反光。
+    const failed = isFailure(event.status)
+    if (!animate && !failed) this.previousFrame = undefined
+    this.render(animate || failed)
+  }
+
+  private step(amount: number) {
+    if (this.cursor !== null) this.seek(this.cursor + amount, true)
+  }
+
+  private replayFraction(from: number, to: number, seq: number) {
+    const start = this.replayTimes[from]!
+    const end = this.replayTimes[to]!
+    if (end === start) return (seq - from) / (to - from)
+    // 边界同刻的末条事件仍属于前一阶段，手动定位时不能提前进入下一段。
+    return Math.min(1 - 1e-9, (this.replayTimes[seq]! - start) / (end - start))
+  }
+
+  private replaySequence(from: number, to: number, fraction: number) {
+    const start = this.replayTimes[from]!
+    const end = this.replayTimes[to]!
+    if (end === start) return from + Math.floor((to - from) * fraction)
+    const time = start + (end - start) * fraction
+    let low = from
+    let high = to
+    while (low + 1 < high) {
+      const middle = Math.floor((low + high) / 2)
+      if (this.replayTimes[middle]! <= time) low = middle
+      else high = middle
+    }
+    return low
   }
 
   private schedule() {
     window.clearTimeout(this.replayTimer)
     if (this.paused || this.cursor === null || !this.detail) return
-    const events = this.detail.events
-    const current = events[this.cursor - 1]
-    const next = events[this.cursor]
-    if (!current || !next) {
+    const last = this.overview.length - 1
+    if (this.playhead >= last) {
       this.paused = true
       this.render(false)
       return
     }
-    const duration = Date.parse(next.at) - Date.parse(current.at)
-    const changesStage = stageIndex(current.phase) !== stageIndex(next.phase)
-    // 回放读取真实序号。压缩长间隔，给跨槽位的转场留出时间。
-    this.replayTimer = window.setTimeout(() => {
-      if (this.cursor === null) return
-      this.cursor += 1
-      this.render(true)
-      this.schedule()
-    }, Math.min(1600, Math.max(changesStage ? 930 : 90, duration)))
+    // 用单调时钟定位，避免数千次定时器和页面绘制造成累计等待。
+    const origin = performance.now() - this.playhead * overviewMs
+    const tick = () => {
+      if (this.cursor === null || this.paused) return
+      const prior = Math.floor(this.playhead * 3)
+      this.playhead = Math.min(last, (performance.now() - origin) / overviewMs)
+      const index = Math.floor(this.playhead)
+      const from = this.overview[index]!
+      const to = this.overview[index + 1]
+      const fraction = this.playhead - index
+      this.cursor = to ? Math.max(this.cursor, this.replaySequence(from.seq, to.seq, fraction)) : from.seq
+      if (!to) {
+        this.paused = true
+        this.render(true)
+        return
+      }
+      this.render(false, Math.floor(this.playhead * 3) !== prior)
+      this.replayTimer = window.setTimeout(tick, 100)
+    }
+    this.replayTimer = window.setTimeout(tick, 100)
   }
 
   private fold(key: string, title: string, openByDefault: boolean) {
@@ -350,7 +546,7 @@ export class BuildProgress {
     }
   }
 
-  private render(animate: boolean) {
+  private render(animate: boolean, refreshDetails = true) {
     if (!this.detail) return
     const detail = this.detail
     const frame = processFrame(detail, this.cursor)
@@ -364,9 +560,35 @@ export class BuildProgress {
       : isFailure(frame.status) ? (stageName ? `最后记录阶段 · ${stageName} · 未发布` : '构建未发布，暂无阶段记录')
       : this.cursor === null && detail.run.cancel_requested ? '取消处理中'
       : frame.phase ? `当前阶段 · ${frame.phase}` : '构建中 · 等待阶段记录'
-    if (this.status.textContent !== summary) this.status.textContent = summary
+    const live = this.cursor === null && isActive(frame.status)
+    const processing = live && frame.status === 'running' && !detail.run.cancel_requested
+    const batches = batchProgress(detail, frame)
+    const status = batches && (live || this.replayBatchStages.has(frame.stage))
+      ? `${summary} · 已完成 ${batches.done} / ${batches.total} 批` : summary
+    if (this.status.textContent !== status) this.status.textContent = status
+    this.batchPosition = processing && batches && batches.done > 0 ? frame.stage + batchOffset(batches) : undefined
+    const published = frame.status === 'ready'
+    this.finishLabel.textContent = published ? '已发布' : '发布'
+    this.finish.dataset.stageState = published ? 'current' : 'pending'
+    if (processing && (frame.phase === '解疑' || frame.phase === '整理' || frame.phase === '发布检查')) {
+      const records = frame.stages[frame.stage] ?? []
+      const first = Date.parse(records[0]?.at ?? '')
+      const last = Date.parse(records.at(-1)?.at ?? '')
+      const sameStage = this.activity?.stage === frame.stage ? this.activity : undefined
+      const elapsed = last - first
+      const start = Math.min(sameStage?.start ?? Infinity, performance.now() - (elapsed > 0 ? elapsed : 0))
+      this.activity = { stage: frame.stage, start, effort: activityWeight(records), phase: frame.phase }
+    } else this.activity = undefined
+    if (!this.activity || this.activity.stage !== this.previousFrame?.stage) this.stopActivity()
+    const latest = live && frame.events.at(-1)
+    this.liveEvent.hidden = !latest
+    this.liveEvent.textContent = latest ? latest.message : ''
+    this.liveEvent.title = this.liveEvent.textContent
     this.stages.forEach((pin, index) => {
-      const isCurrent = frame.stage === index
+      const first = this.firstEvents.get(index)
+      pin.disabled = this.cursor !== null && !first
+      pin.title = this.cursor === null ? '' : first ? `跳到第 ${first} 条事件` : '本阶段没有事件记录'
+      const isCurrent = !published && frame.stage === index
       const seen = Boolean(frame.stages[index]?.length) || isCurrent
       pin.dataset.stageState = isCurrent ? isFailure(frame.status) ? 'failed' : 'current' : seen ? 'visited' : 'pending'
       pin.dataset.warning = String(Boolean(index === 3 && unchecked))
@@ -379,28 +601,78 @@ export class BuildProgress {
     this.replayButton.hidden = isActive(detail.run.status) || !detail.events.length
     this.replayButton.textContent = this.cursor === null ? '回放过程' : '结束回放'
     this.replayActions.hidden = this.cursor === null
-    this.replayStatus.textContent = this.cursor === null ? '' : `历史回放 · ${this.cursor} / ${detail.events.length} 条事件`
+    if (this.cursor !== null) {
+      this.scrubber.value = String(this.cursor)
+      this.showPosition(this.cursor)
+    }
     this.previous.disabled = this.cursor === null || this.cursor <= 1
     this.next.disabled = this.cursor === null || this.cursor >= detail.events.length
     this.pause.disabled = this.next.disabled
     this.pause.textContent = this.paused ? '继续' : '暂停'
 
-    this.moveBall(frame, animate)
+    const playing = this.cursor !== null && !this.paused && !this.next.disabled && isActive(frame.status)
+    const wasPlaying = this.path.dataset.overview === 'true'
+    if (!playing && wasPlaying) this.path.dataset.rolling = 'false'
+    this.path.dataset.spinning = String((playing || processing) && !this.quiet.matches)
+    this.path.dataset.flowing = this.path.dataset.spinning
+    this.path.dataset.overview = String(playing)
+    this.moveBall(frame, animate, batches, wasPlaying)
+    if (!refreshDetails) return
+    // 折叠的阶段事件在展开时按最新位置绘制，避免每一步重建数千行隐藏内容。
+    if (this.archiveEvents.parentElement === this.element && !this.archiveEvents.open) return
     this.renderDetails(frame, picked, Boolean(unchecked))
   }
 
-  private moveBall(frame: Frame, animate: boolean) {
+  private moveBall(frame: Frame, animate: boolean, batches: ReturnType<typeof batchProgress>, wasPlaying: boolean) {
     const previous = this.previousFrame
     const seq = frame.events.at(-1)?.seq ?? 0
     this.previousFrame = { stage: frame.stage, status: frame.status, seq }
+    if (this.cursor !== null && isActive(frame.status) && this.playhead < this.overview.length - 1) {
+      const index = Math.floor(this.playhead)
+      const from = this.overview[index]!
+      const to = this.overview[index + 1]!
+      this.clearMotion()
+      const position = this.replayBallPosition(frame, batches, from, to, this.playhead - index)
+      const transition = !this.paused && !this.quiet.matches && Boolean(previous)
+      this.positionBall(transition && wasPlaying ? Math.max(this.ballStage, position) : position, transition)
+      if (!previous || previous.stage !== frame.stage) {
+        const flash = Boolean(!this.quiet.matches && previous && frame.stage > previous.stage && (!this.paused || animate))
+        setOrb(this.ball, flash ? 'success' : 'idle', flash ? performance.now() : 0)
+      }
+      return
+    }
+    if (this.quiet.matches) {
+      this.showStaticBall(frame)
+      if (this.batchPosition !== undefined) this.positionBall(this.batchPosition, false)
+      return
+    }
+    if (this.activity && this.motionTimer === undefined && (!previous || previous.stage === frame.stage) && !this.quiet.matches) {
+      if (this.activityTimer === undefined) this.advanceActivity()
+      return
+    }
+    if (this.batchPosition !== undefined && this.motionTimer === undefined
+      && (!previous || previous.stage === frame.stage)) {
+      this.positionBall(this.batchPosition, Boolean(previous && !this.quiet.matches))
+      return
+    }
     if (previous?.stage === frame.stage && previous.status === frame.status && previous.seq === seq) return
 
     const failed = isFailure(frame.status)
     const cancelled = frame.status === 'cancelled'
     const canAnimate = animate && previous && !this.quiet.matches
+    if (this.cursor !== null && this.paused && !wasPlaying) {
+      this.showStaticBall(frame, Boolean(failed && canAnimate && !isFailure(previous.status)))
+      if (canAnimate && frame.status === 'ready' && previous.status !== 'ready') {
+        setOrb(this.ball, 'success', performance.now())
+      }
+      return
+    }
     if (failed || cancelled || !canAnimate || frame.stage < previous.stage || seq < previous.seq) {
       const flashFailure = Boolean(failed && canAnimate && !isFailure(previous.status))
+      const stoppedPosition = this.ballStage
       this.showStaticBall(frame, flashFailure)
+      // 自动回放收到失败或取消回执时冻结已播放位置，手动定位仍按选中事件展示。
+      if (wasPlaying && (failed || cancelled)) this.positionBall(Math.max(this.ballStage, stoppedPosition), false)
       return
     }
 
@@ -413,10 +685,41 @@ export class BuildProgress {
       queued = index
     }
     if (frame.stage > queued) this.motionQueue.push(frame.stage)
+    if (frame.status === 'ready' && previous.status !== 'ready') this.motionQueue.push(stages.length)
     if (this.motionTimer === undefined) this.playNextSlot()
   }
 
+  private replayBallPosition(frame: Frame, batches: ReturnType<typeof batchProgress>,
+    from: { seq: number; stage: number }, to: { seq: number; stage: number }, fraction: number) {
+    if (this.quiet.matches) return from.stage
+    const start = this.replayTimes[from.seq]!
+    const elapsed = (this.replayTimes[to.seq]! - start) * fraction
+    const withinStage = activityOffset(frame.phase, activityWeight(frame.stages[frame.stage] ?? []), elapsed)
+      ?? (batches && this.replayBatchStages.has(frame.stage) ? batchOffset(batches) : undefined)
+    const end = to.stage === stages.length ? to.stage - 1 + beforePublish : to.stage
+    if (withinStage === undefined) return from.stage + (end - from.stage) * fraction
+    const position = from.stage + withinStage
+    // 最后约 600 毫秒平滑衔接下一槽位，最终回执前保留发布间距。
+    const handoff = Math.max(0, (fraction - 0.8) / 0.2)
+    return position + Math.max(0, end - position) * handoff * handoff * (3 - 2 * handoff)
+  }
+
+  private stopActivity() {
+    window.clearTimeout(this.activityTimer)
+    this.activityTimer = undefined
+  }
+
+  private advanceActivity() {
+    this.stopActivity()
+    const activity = this.activity
+    if (!activity || this.quiet.matches || this.motionTimer !== undefined) return
+    const offset = activityOffset(activity.phase, activity.effort, performance.now() - activity.start) ?? 0
+    this.positionBall(Math.max(this.ballStage, activity.stage + offset), true)
+    if (activity.phase !== '发布检查') this.activityTimer = window.setTimeout(() => this.advanceActivity(), 500)
+  }
+
   private clearMotion() {
+    this.stopActivity()
     window.clearTimeout(this.motionTimer)
     this.motionTimer = undefined
     this.motionQueue.length = 0
@@ -424,24 +727,26 @@ export class BuildProgress {
 
   private showStaticBall(frame: Pick<Frame, 'stage' | 'status'>, flashFailure = false) {
     this.clearMotion()
-    this.positionBall(Math.max(0, frame.stage), false)
+    this.positionBall(frame.status === 'ready' ? stages.length : Math.max(0, frame.stage), false)
     if (isFailure(frame.status)) setOrb(this.ball, 'failed', flashFailure ? performance.now() : 0)
     else setOrb(this.ball, frame.status === 'cancelled' ? 'stopped' : 'idle', 0)
   }
 
   private positionBall(stage: number, rolling: boolean) {
     this.ballStage = stage
-    const position = stage / (stages.length - 1)
     this.path.dataset.rolling = String(rolling)
-    this.ball.style.left = `${position * 100}%`
-    this.fill.style.width = `${position * 100}%`
-    const logo = this.ball.querySelector<HTMLElement>('.logo')
-    if (logo) logo.style.transform = `rotate(${position * this.path.clientWidth / 13}rad)`
+    const position = `${stage * 100 / stages.length}%`
+    this.ball.style.left = position
+    this.fill.style.width = position
   }
 
   private playNextSlot() {
     const stage = this.motionQueue.shift()
-    if (stage === undefined) return
+    if (stage === undefined) {
+      if (this.batchPosition !== undefined) this.positionBall(this.batchPosition, !this.quiet.matches)
+      if (this.activity) this.advanceActivity()
+      return
+    }
     const rolling = stage !== this.ballStage
     this.positionBall(stage, rolling)
     const arrived = () => {

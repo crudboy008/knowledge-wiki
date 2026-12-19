@@ -108,6 +108,7 @@ class VersionReader:
                         page.page_id, page.title, page.category, page.aliases,
                         (delivery_text(body, page, pages) if for_display else body), page.links,
                         tuple(dict.fromkeys(item.cid for item in sorted(page.evidence, key=lambda item: item.start))),
+                        description=page.description, split_pages=page.split_pages,
                     ),
                     page.evidence,
                     page.path == "wiki/_index.md",

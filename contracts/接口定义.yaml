@@ -2078,6 +2078,11 @@ components:
             minLength: 1
           - type: 'null'
           description: 搜索片段，无则空
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 模型编写的用途说明，未登记时为空
       required:
       - page_id
       - title
@@ -2105,6 +2110,21 @@ components:
           items:
             $ref: '#/components/schemas/PageLink'
           description: 关联页
+        aliases:
+          type: array
+          items:
+            type: string
+          description: 本版页面已登记的别名
+        backlinks:
+          type: array
+          items:
+            $ref: '#/components/schemas/PageLink'
+          description: 同版实际引用本页的页面
+        split_pages:
+          type: array
+          items:
+            $ref: '#/components/schemas/PageLink'
+          description: 同版可追溯的拆分来源或去向
         citations:
           type: array
           items:

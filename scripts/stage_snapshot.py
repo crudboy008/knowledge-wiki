@@ -83,6 +83,9 @@ for name in ("标准知识点.jsonl", "逐题查阅.md", "冻结清单.json",
              "业务规则.jsonl", "逐题映射.jsonl", "规则与变更说明.md"):
     source_name = f"{CURRENT_BANK}/黄金数据集/v2/{name}"
     RESOURCES[f"benchmarks/{source_name}"] = f"评测基准/{source_name}"
+for name in ("逐题核心结论.jsonl", "逐题查阅.md", "冻结清单.json"):
+    source_name = f"{CURRENT_BANK}/核心结论/v1/{name}"
+    RESOURCES[f"benchmarks/{source_name}"] = f"评测基准/{source_name}"
 for name in ("评测包.json", "必要证据裁定.tsv", "盲测问题.jsonl", "逐题评分包.jsonl", "裁判手册.md", "来源说明.md", "LICENSE"):
     RESOURCES[f"benchmarks/{CURRENT_BANK}/{name}"] = f"评测基准/{CURRENT_BANK}/{name}"
 for name in json.loads((ROOT / "benchmarks" / CURRENT_BANK / "正文指纹.json").read_text("utf-8")):

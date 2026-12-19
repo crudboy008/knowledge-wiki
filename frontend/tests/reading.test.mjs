@@ -25,6 +25,7 @@ export function markdown(text, references) {
 const { api } = await import(client)
 const { renderKnowledge } = await import(moduleUrl('../src/reading.ts', {
   './api/client': client, './dom': dom, './markdown': markdown, './pager': moduleUrl('../src/pager.ts'),
+  './knowledge-reading': moduleUrl('../src/knowledge-reading.ts', { './dom': dom }),
 }))
 
 class Element extends EventTarget {
@@ -35,8 +36,15 @@ class Element extends EventTarget {
 
   constructor(tag) { super(); this.tag = tag }
   append(...children) { this.children.push(...children) }
+  prepend(...children) { this.children.unshift(...children) }
   replaceChildren(...children) { this.children = children }
+  hasChildNodes() { return this.children.length > 0 }
   setAttribute() {}
+  get childNodes() { return this.children }
+  get firstElementChild() { return this.children.find(child => child instanceof Element) }
+  get tagName() { return this.tag.toUpperCase() }
+  get scrollTop() { return this.scroll ?? 0 }
+  set scrollTop(value) { this.scroll = value }
   get textContent() { return this.children.map(child => child instanceof Element ? child.textContent : child).join('') }
   get descendants() { return this.children.flatMap(child => child instanceof Element ? [child, ...child.descendants] : []) }
   querySelector(selector) {
@@ -205,15 +213,23 @@ test('知识页网址后的中文句读将正文入口与网址内的伪标记�
   assert.doesNotMatch(rendered.join('\n'), /<a\b/)
 })
 
+function readingDom(context) {
+  const globals = {
+    document: { createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag) },
+    window: { clearTimeout }, HTMLElement: Element, MutationObserver: class {},
+  }
+  for (const [name, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name)
+    Object.defineProperty(globalThis, name, { configurable: true, value })
+    context.after(() => {
+      if (original) Object.defineProperty(globalThis, name, original)
+      else delete globalThis[name]
+    })
+  }
+}
+
 test('同版知识页按各自证据编号定位同一资料的不同中英文行段，兼容旧版直接引用', async context => {
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'document')
-  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
-    createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
-  } })
-  context.after(() => {
-    if (original) Object.defineProperty(globalThis, 'document', original)
-    else delete globalThis.document
-  })
+  readingDom(context)
   const version = 'selected-version'
   const doc = { doc_id: 'document', name: '合成条款资料', has_original: true }
   const main = { page_id: 'main', title: '条款事实', category: '交易条款' }
@@ -245,7 +261,7 @@ test('同版知识页按各自证据编号定位同一资料的不同中英文�
   const citation = context.mock.method(api, 'citation', async (_version, cid) => ({ cid, ...citations[cid] }))
   const target = new Element('main')
   let reader
-  renderKnowledge(target, version, { show: (_title, body) => { reader = body } }, () => {})
+  renderKnowledge(target, { runId: version, label: '合成知识库 V2' }, { show: (_title, body) => { reader = body } }, () => {})
   await settle()
   click(target, '条款事实交易条款›')
   await settle()
@@ -272,4 +288,63 @@ test('同版知识页按各自证据编号定位同一资料的不同中英文�
   await settle()
   assert.deepEqual(citation.mock.calls.at(-1).arguments, [version, 'earlier'])
   assert.deepEqual(highlighted(), [texts.zh[0]])
+})
+
+test('构建疑问使用同版登记页定位历史事实，兼容两种相对路径格式', async context => {
+  readingDom(context)
+  const version = 'selected-version'
+  const issues = { page_id: 'questions-d0001', title: '制度疑问', category: '构建疑问' }
+  const rule = { page_id: 'rule', title: '现行条款', category: '实体' }
+  const earlier = { ...rule, page_id: 'earlier', title: '历史条款' }
+  const unregistered = { ...rule, page_id: 'unregistered', title: '目录条款' }
+  const anchor = 'fact-01234567012345670123456701234567'
+  const missing = 'fact-11234567012345670123456701234567'
+  const markdown = [
+    '## 已查清例外',
+    '- 已解决：已有依据。',
+    `- 处置依据定位：[[rule]] [定位事实](../entities/rule.md#${anchor})`,
+    `- 处置依据定位：[[earlier]] [定位事实](../wiki/entities/earlier.md#${missing})`,
+    `- 未登记目标：[[unregistered]] [定位事实](../entities/unregistered.md#${anchor})`,
+    `- 未知目录：[[rule]] [定位事实](../documents/rule.md#${anchor})`,
+    `- 越级路径：[[rule]] [定位事实](../../entities/rule.md#${anchor})`,
+    `- 外部地址：[[rule]] [定位事实](https://example.invalid/entities/rule.md#${anchor})`,
+    '- 非法锚点：[[rule]] [定位事实](../entities/rule.md#fact-1234)',
+    `- 缺少双括号： [定位事实](../entities/rule.md#${anchor})`,
+  ].join('\n')
+  context.mock.method(api, 'pages', async () => [issues, rule, earlier, unregistered])
+  context.mock.method(api, 'gaps', async () => [])
+  context.mock.method(api, 'chats', async () => [])
+  const route = context.mock.method(api, 'page', async (run, page) => {
+    assert.equal(run, version)
+    if (page === issues.page_id) return { page: issues, links: [rule, earlier], citations: [], markdown }
+    assert.ok(page === rule.page_id || page === earlier.page_id)
+    return { page: page === rule.page_id ? rule : earlier, links: [], citations: [], markdown: '' }
+  })
+  const located = []
+  const findFact = context.mock.method(Element.prototype, 'querySelector', selector => selector === `[data-fact="${anchor}"]`
+    ? { closest: () => null, classList: { add: name => located.push(name) }, scrollIntoView() {} }
+    : null)
+  const target = new Element('main')
+  renderKnowledge(target, { runId: version, label: '合成知识库 V2' }, {}, () => {})
+  await settle()
+  click(target, '待解决问题')
+  await settle()
+  const group = target.descendants.find(child => child.tag === 'details' && child.textContent === issues.title)
+  assert.ok(group)
+  group.dispatchEvent(new Event('toggle'))
+  await settle()
+
+  const labels = target.descendants.filter(child => child.className === 'inline-reference').map(child => child.textContent)
+  assert.deepEqual(labels.filter(label => label.includes('定位事实')), ['现行条款 · 定位事实', '历史条款 · 定位事实'])
+  assert.ok(!labels.includes('目录条款'))
+  click(target, '现行条款 · 定位事实', 'inline-reference')
+  await settle()
+  assert.deepEqual(findFact.mock.calls.at(-1).arguments, [`[data-fact="${anchor}"]`])
+  assert.deepEqual(located, ['fact-located'])
+  click(target, '← 返回构建发现')
+  click(target, '历史条款 · 定位事实', 'inline-reference')
+  await settle()
+  assert.deepEqual(findFact.mock.calls.at(-1).arguments, [`[data-fact="${missing}"]`])
+  assert.match(target.textContent, /当前知识页没有登记的事实位置。/)
+  assert.deepEqual(route.mock.calls.map(call => call.arguments), [[version, issues.page_id], [version, rule.page_id], [version, earlier.page_id]])
 })

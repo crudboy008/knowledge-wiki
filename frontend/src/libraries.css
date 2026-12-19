@@ -45,7 +45,12 @@
 .lib .chip, .libDialog .chip { border: 1px solid #d9d5ca; background: var(--paper); padding: 7px 13px; border-radius: 10px; }
 .lib .chip:enabled:hover, .libDialog .chip:enabled:hover { background: #f4eee6; border-color: #c8b9a9; }
 .upload-action { padding: 10px 17px; }
-.upload-action svg, .topbar .chip svg, .lib .chip svg { margin-right: 8px; }
+.lib .chip svg { margin-right: 8px; }
+/* 加号画布两侧各有约 3 像素空白，按可见笔画和文字一起居中。 */
+:is(.upload-action, .lobbyMode .topbar .chip, .sidebar .new-chat):has(> svg) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+:is(.upload-action, .lobbyMode .topbar .chip, .sidebar .new-chat) > svg { margin-inline: -3px; }
 .libbar, .libgroup, .libmeta, .libpages { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .libbar { margin: 18px 0 8px; }
 .lib input, .lib select, .libDialog input:not([type=checkbox]), .libDialog select {

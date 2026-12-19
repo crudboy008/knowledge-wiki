@@ -13,7 +13,6 @@ dialog:has(.build-upload) {
 .build-upload-matches { max-height: 5em; margin: 6px 0 10px; overflow: auto; }
 .build-upload-picker { margin: 10px 0 5px; }
 .build-upload-picker .row { gap: 8px; justify-content: flex-start; }
-.build-upload-pick::before { content: '+ '; }
 .build-upload-materials { margin: 8px 0 12px; }
 .build-upload-tools, .build-upload-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .build-upload-tools { justify-content: space-between; gap: 6px; }

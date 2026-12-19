@@ -2,12 +2,16 @@ import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { button, node } from './dom'
 
-type Reference = {
+export type Reference = {
   /** 可交互编号或节点名称的匹配规则，由当前版本或回答提供。 */
   pattern: RegExp
   /** 只有已登记编号才创建入口，其他文本按原样保留。 */
-  resolve: (marker: string) => { label: string, title: string, pageLink?: boolean, open: () => void } | null
+  resolve: (marker: string) => {
+    label: string, title: string, pageLink?: boolean, open: () => void, preview?: (control: HTMLElement) => void
+  } | null
 }
+
+const factMarker = /^<a id="(fact-[a-f0-9]{32})"><\/a>[ \t]*(?:\r?\n)*$/
 
 // 中文句读分隔普通网址与正文。查询参数和片段里的句读及方括号仍属于网址。
 const currentUrl = /\\?\b(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|www\.)(?=[^\s<>。！？；，、])[^\s<>。！？；，、?#]*(?:[?#][^\s<>]*)?/
@@ -21,7 +25,8 @@ function protectKnowledgeLine(text: string, reference: Reference, mark: (text: s
     registered.add(marker)
     return ''
   })
-  if (!/[<>\\`\[\]]/.test(prose) && !plainUrl.test(text)) return
+  // 历史同版事实定位含 Markdown 链接写法，需在普通 Markdown 链接分词前整段保留。
+  if (!/[<>\\`\[\]]/.test(prose) && !plainUrl.test(text) && ![...registered].some(marker => marker.includes(']('))) return
 
   // 优先保留完整网址和反斜杠转义序列，只从未经解码的正文登记可点击标记。
   const parts = new RegExp(`${plainUrl.source}|${reference.pattern.source}|${literalPart.source}`, 'g')
@@ -44,25 +49,35 @@ export function markdown(value: string, reference?: Reference, knowledgePage = f
   // 旧档案同页的其他行可能登记了相同编号，旧网址内的编号仍须保持字面文字。
   const plainUrl = /^\uFEFF?---[ \t]*\r?\nurl_markers: legacy\r?\n/.test(value) ? legacyUrl : currentUrl
   const text = knowledgePage ? value.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '') : value
-  const sourceMarkers: { text: string, interactive: boolean }[] = []
+  const sourceMarkers: { text: string, interactive: boolean, fact?: boolean }[] = []
   // 每次渲染独立生成前缀，正文无法通过实体编码合成待还原的标记。
   const markerPrefix = reference ? Array.from(crypto.getRandomValues(new Uint32Array(4)),
     word => word.toString(16).padStart(8, '0')).join('') : ''
-  const mark = (text: string, interactive: boolean) => {
-    const index = sourceMarkers.push({ text, interactive }) - 1
+  const mark = (text: string, interactive: boolean, fact = false) => {
+    const index = sourceMarkers.push({ text, interactive, fact }) - 1
     return `\uE000${markerPrefix}${index}\uE001`
   }
   const html = marked.parse(text, {
     async: false,
     gfm: true,
     walkTokens: reference ? token => {
-      if (knowledgePage && (token.type === 'heading' || token.type === 'list_item')) {
-        // 构建工具将章节保存为标题，事实与导航正文保存为单行列表项。
-        const line = token.type === 'heading' ? token.text : /^- (.+)\n*$/.exec(token.raw)?.[1]
+      if (knowledgePage && (token.type === 'html' || token.type === 'paragraph')) {
+        // 旧知识页由构建工具登记的空事实锚点，仅转成无链接的本页定位点。
+        const anchor = factMarker.exec(token.raw)?.[1]
+        if (anchor) {
+          const text = mark(anchor, false, true)
+          if (token.type === 'html') token.text = text
+          else if (token.type === 'paragraph') token.tokens = [{ type: 'text', raw: '', text }]
+          return
+        }
+      }
+      if (knowledgePage && (token.type === 'heading' || token.type === 'paragraph'
+        || (token.type === 'text' && token.tokens) || token.type === 'list_item')) {
+        const line = token.type === 'list_item' ? /^- (.+)\n*$/.exec(token.raw)?.[1] : token.text
         const protectedText = line && protectKnowledgeLine(line, reference, mark, plainUrl)
         if (protectedText) {
           const tokens = marked.Lexer.lexInline(protectedText, { gfm: true })
-          if (token.type === 'heading') token.tokens = tokens
+          if (token.type !== 'list_item') token.tokens = tokens
           else if (token.type === 'list_item') {
             token.task = false
             token.tokens = [{ type: token.loose ? 'paragraph' : 'text', raw: token.raw, text: protectedText, tokens }]
@@ -101,7 +116,11 @@ export function markdown(value: string, reference?: Reference, knowledgePage = f
       if (marker === undefined) continue
       const target = marker.interactive && !inCode ? reference.resolve(marker.text) : null
       parts.append(entry.data.slice(offset, match.index))
-      if (target) {
+      if (marker.fact && !inCode) {
+        const point = node('span', 'fact-location')
+        point.dataset.fact = marker.text
+        parts.append(point)
+      } else if (target) {
         const control = target.pageLink
           ? node('span', 'inline-reference page-reference', target.label)
           : button(target.label, target.open, 'inline-reference')
@@ -114,7 +133,8 @@ export function markdown(value: string, reference?: Reference, knowledgePage = f
             if (event.key === 'Enter' && !event.repeat) target.open()
           })
         }
-        control.title = target.title
+        if (target.preview) target.preview(control)
+        else control.title = target.title
         control.setAttribute('aria-label', target.title)
         parts.append(control)
       } else parts.append(marker.text)

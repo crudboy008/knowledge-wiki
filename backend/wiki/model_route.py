@@ -8,6 +8,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]  # 当前项目目录，读取配置不依赖启动位置。
 OFFICIAL_MODEL = "deepseek-flash"  # 官方当前的 DeepSeek V4.1 Flash 模型标识。
 LEGACY_MODEL = "opencode-go/deepseek-v4-pro"  # 仅保留用户明确切回时的历史路由。
+MAGPIE_BASE_URL = "http://127.0.0.1:9427/v1/"  # 桌面端网关，应用、银行评测与渠道检查共用。
 MAGPIE_FLASH_MODEL = "opencode-go/deepseek-v4.1-flash"  # OpenCode Go 的常规版。
 BANK_MODEL = MAGPIE_FLASH_MODEL  # 独立银行评测固定为该模型。
 _BANK_EVAL_FLAG = os.environ.get("WIKI_BANK_EVAL", "")

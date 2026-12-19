@@ -284,6 +284,8 @@ export type PageLink = {
   category: string
   /** 搜索片段，无则空 */
   snippet: string | null
+  /** 模型编写的用途说明，未登记时为空 */
+  description?: string | null
 }
 
 /** 目录或搜索结果 */
@@ -297,6 +299,12 @@ export type Page = {
   markdown: string
   /** 关联页 */
   links: Array<PageLink>
+  /** 本版页面已登记的别名 */
+  aliases?: Array<string>
+  /** 同版实际引用本页的页面 */
+  backlinks?: Array<PageLink>
+  /** 同版可追溯的拆分来源或去向 */
+  split_pages?: Array<PageLink>
   /** 版本内引用编号 */
   citations: Array<string>
 }
