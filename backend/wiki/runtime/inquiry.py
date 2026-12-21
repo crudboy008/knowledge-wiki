@@ -21,6 +21,7 @@ from .inquiry_answer import InquiryText
 from .limits import ROLE_LIMITS
 from .loop import RequestRecord, ToolLoop
 from .protocol import JsonObject, RuntimeFailure, Scope, tool_content
+from .prompts import product
 
 _WIKI = """你是一名知识库问答助手。你唯一的知识来源是随附的只读知识库。
 你读的每一行都要付费，所以请按知识库的布局来阅读。
@@ -258,10 +259,12 @@ class InquiryEngine:
                     tools.may_rephrase = True
                     prompt = f"{prompt}\n{_FOLLOW_UP}"
             else:
-                task = {"完整问题": request.question, "只读挂载说明": _RAW_MOUNT}
+                mount = product.RAW_MOUNT if self._loop.general_materials else _RAW_MOUNT
+                task = {"完整问题": request.question, "只读挂载说明": mount}
                 documents = await asyncio.to_thread(self._reader.read_inquiry_documents, request.run_id)
                 tools = _InquiryTools(context, documents=documents)
-                prompt = f"{_RAW}\n{_CITATIONS}"
+                body = product.RAW if self._loop.general_materials else _RAW
+                prompt = f"{body}\n{_CITATIONS}"
         except BuildError:
             raise RuntimeFailure("TOOL_ERROR") from None
         checkpoint()

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from backend.tests.test_public_build import _Model, _directory
+from backend.tests.test_public_build import _Model
 from backend.wiki.main import create_app
 from backend.wiki.runtime.protocol import ModelReply, ModelRequest, ToolCall, Usage
 
@@ -30,11 +30,14 @@ class _CorrectionModel(_Model):
         self.feedback: dict[str, Any] = {}
 
     async def receive(self, request: ModelRequest) -> AsyncIterator[ModelReply]:
-        if request.role != "organizer":
+        # 有原件授权的核查者更正事实并回读，整理阶段只编排目录。
+        # 整理改写核查依据须停发的情况由公开工具的行内编辑用例覆盖。
+        replies = [m for m in request.messages if m["role"] == "tool"]
+        if request.role != "analyzer" or len(replies) < 3:
             async for reply in super().receive(request):
                 yield reply
             return
-        replies = [m for m in request.messages if m["role"] == "tool"]
+        replies = replies[3:]
         if len(replies) == 1:
             call = self.failed
         elif len(replies) == 2:
@@ -49,14 +52,9 @@ class _CorrectionModel(_Model):
             call = ToolCall("edit-fixed", "edit", json.dumps({
                 "file_path": _PATH, "old_string": old, "new_string": old.replace("方案 A", "方案 甲"),
             }, ensure_ascii=False))
-        elif 4 <= len(replies) < 7:
-            if len(replies) == 4:
-                assert "方案 甲" in str(replies[-1]["content"])
-            name, args = _directory()[len(replies) - 4]
-            call = ToolCall(f"catalog-{len(replies)}", name, json.dumps(args, ensure_ascii=False))
-        elif len(replies) == 7:
-            assert "知识索引" in str(replies[-1]["content"])
-            call = ToolCall("submit", "finish", '{"result":{"index_entries":3}}')
+        elif len(replies) == 4:
+            assert "方案 甲" in str(replies[-1]["content"])
+            call = ToolCall("submit", "finish", '{"result":{}}')
         else:
             assert len(replies) in (0, 3)
             call = ToolCall(f"read-{len(replies)}", "read", json.dumps({"file_path": _PATH}))

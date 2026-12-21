@@ -1,9 +1,10 @@
 import { actionKey, api, ApiError } from './api/client'
-import type { Build, Library, Run, RunDetail } from './api/contracts'
+import type { Build, Library, ResumePreview, Run, RunDetail } from './api/contracts'
 import { connectStream } from './api/stream'
 import { BuildMaterials } from './build-materials'
 import { BuildProgress, isBuildEvent, roleName } from './build-progress'
 import './build-progress.css'
+import { restartHeading, restartStagesKnown, restartSummary, resumeCounts, resumeHistory } from './build-resume'
 import { BuildTrace } from './build-trace'
 import { BuildUpload } from './build-upload'
 import { isBuildUsage, modelUsagePanel } from './build-usage'
@@ -59,6 +60,10 @@ type RunView = {
   report: HTMLElement
   /** 本次构建的输入清单。 */
   materials: BuildMaterials
+  /** 当前任务的同库预览，只随当前详情保留。 */
+  resume?: { libraryId: string; preview?: ResumePreview; error?: unknown }
+  /** 已经打开的续接弹窗，用于合并连续点击。 */
+  resumeDialog?: HTMLElement
 }
 
 type RunListFilter = {
@@ -111,6 +116,8 @@ export class Builds {
   private submitting = false
   /** 各库已发出且未收到回执的动作，查阅目标库的构建历史后才可再次尝试。 */
   private readonly uncertain = new Set<string>()
+  /** 回执未确认时，按库和原任务保留确认前的后继编号。 */
+  private readonly pendingResumes = new Map<string, string | null>()
 
   constructor(private readonly host: BuildHost, private readonly dialog: Dialog) {}
 
@@ -342,6 +349,184 @@ export class Builds {
     }
   }
 
+  private inResumeView(view: RunView, libraryId: string) {
+    const library = this.host.library()
+    return this.runView === view && library?.library_id === libraryId && !library.archived &&
+      library.run_ids.includes(view.progress.runId)
+  }
+
+  private async readResumePreview(source: string, libraryId: string) {
+    const preview = await api.resumePreview(source, libraryId)
+    const redirect = preview?.mode === 'unavailable' && preview.eligible === false && preview.preview_digest === null
+    if (!preview || typeof preview.resume_run_id !== 'string' || !preview.resume_run_id ||
+      (preview.resume_run_id !== source && !redirect) ||
+      !['extractor', 'resolver', 'resolver_restart', 'unavailable'].includes(preview.mode) ||
+      !Array.isArray(preview.reasons) ||
+      (preview.mode === 'extractor' && (preview.preview_digest !== null || preview.planning_required !== undefined) &&
+        (preview.resume_stage !== 'extractor' || typeof preview.planning_required !== 'boolean' ||
+         !preview.preview_digest || preview.delivery_status !== 'confirmed')) ||
+      (preview.mode === 'resolver_restart' && !restartStagesKnown(preview))) {
+      throw new Error('无法核实当前任务的续接预览。')
+    }
+    return preview
+  }
+
+  private resumeAction(view: RunView, library: Library) {
+    const source = view.progress.runId
+    const libraryId = library.library_id
+    if (view.resume?.libraryId !== libraryId) {
+      const state = { libraryId }
+      view.resume = state
+      void this.readResumePreview(source, libraryId).then(
+        preview => Object.assign(state, { preview }),
+        error => Object.assign(state, { error }),
+      ).then(() => {
+        if (this.inResumeView(view, libraryId)) this.renderIf(source)
+      })
+    }
+    const { preview, error } = view.resume
+    const pending = this.pendingResumes.has(JSON.stringify([libraryId, source]))
+    const label = pending ? '查回受理结果'
+      : error ? '重新核对续接条件'
+      : !preview ? '正在核对续接条件…'
+      : !preview.eligible ? '查看续接条件'
+      : preview.mode === 'extractor' ? (preview.planning_required ? '从规划续接' : '继续提取')
+      : preview.mode === 'resolver_restart' ? restartHeading(preview)
+      : preview.successor_run_id ? '重新预览' : '从集中解疑续接'
+    const action = button(label, () => this.resume(view, libraryId), 'primary')
+    action.disabled = !pending && !preview && !error
+    return action
+  }
+
+  private relatedRun(view: RunView, libraryId: string, id: string, label: string, beforeOpen?: () => void) {
+    return button(label, async () => {
+      if (!this.inResumeView(view, libraryId)) return
+      if (!this.host.library()?.run_ids.includes(id)) await this.host.refresh()
+      if (this.inResumeView(view, libraryId) && this.host.library()?.run_ids.includes(id)) {
+        beforeOpen?.()
+        this.host.showRun(id)
+      }
+    }, 'link')
+  }
+
+  private resume(view: RunView, libraryId: string) {
+    if (!this.inResumeView(view, libraryId)) return
+    const source = view.progress.runId
+    const scope = JSON.stringify([libraryId, source])
+    const isOpen = (panel: HTMLElement) => panel.isConnected &&
+      (this.dialog.element?.open ?? true) && (this.dialog.body?.contains(panel) ?? true)
+    if (view.resumeDialog && isOpen(view.resumeDialog)) return
+    const panel = node('div')
+    view.resumeDialog = panel
+    const current = () => this.inResumeView(view, libraryId) && isOpen(panel)
+    const close = button('取消', () => this.dialog.close())
+    const actions = (...controls: HTMLElement[]) => node('div', 'row end', close, ...controls)
+    let reading = false
+    const read = async () => {
+      if (reading || !current()) return
+      reading = true
+      panel.replaceChildren(loading('正在读取同库续接记录…'), actions())
+      try {
+        const preview = await this.readResumePreview(source, libraryId)
+        if (!current()) return
+        view.resume = { libraryId, preview }
+        this.renderIf(source)
+        if (this.pendingResumes.has(scope)) {
+          const successor = preview.successor_run_id
+          if (successor && successor !== this.pendingResumes.get(scope)) {
+            await this.host.refresh()
+            if (this.host.library()?.run_ids.includes(successor) && current()) {
+              this.pendingResumes.delete(scope)
+              this.renderIf(source)
+              panel.replaceChildren(node('p', 'notice', `原任务已有登记的最新后继 #${successor}。`),
+                actions(this.relatedRun(view, libraryId, successor, `查看最新后继任务 #${successor}`,
+                  () => { if (current()) this.dialog.close() })))
+              return
+            }
+          }
+          if (current()) panel.replaceChildren(node('p', 'notice', '受理结果仍待核实。可再次查回同库受理记录。'),
+            actions(button('查回受理结果', read, 'primary')))
+          return
+        }
+        const restart = preview.mode === 'resolver_restart'
+        const resolver = preview.mode === 'resolver' || restart
+        const heading = restart ? restartHeading(preview)
+          : resolver ? '从集中解疑续接' : preview.mode === 'extractor' ? (preview.planning_required ? '从规划续接' : '继续提取') : '续接条件'
+        const origin = preview.resume_run_id
+        const sourceDescription = restart || origin !== source ? `原提取汇合任务 #${origin}` : `原任务 #${source}`
+        const reasons = preview.reasons.length ? node('ul', '', ...preview.reasons.map(reason => node('li', '', reason))) : null
+        const successor = preview.successor_run_id
+        const closeOnNavigate = () => { if (current()) this.dialog.close() }
+        const links: HTMLElement[] = []
+        if (successor && successor !== source) links.push(this.relatedRun(view, libraryId, successor,
+          `查看已受理的后继任务 #${successor}`, closeOnNavigate))
+        if (origin !== source) links.push(this.relatedRun(view, libraryId, origin,
+          `查看原提取汇合任务 #${origin}`, closeOnNavigate))
+        if (!preview.eligible || preview.mode === 'unavailable' ||
+          (resolver && (preview.resume_stage !== 'resolver' || !preview.preview_digest)) ||
+          (restart && preview.delivery_status !== 'confirmed')) {
+          panel.replaceChildren(node('h3', '', heading), node('p', '', sourceDescription),
+            node('p', 'notice', '当前无法确认续接。'), ...(restart ? [restartSummary(preview)] : []),
+            ...(reasons ? [reasons] : []), actions(...links, button('重新预览', read, 'chip')))
+          return
+        }
+        const local = restart && preview.local_publish === true
+        const confirm = button(local ? '确认本机复核并登记' : `确认外发并${heading}`, async () => {
+          if (!current() || this.submitting || confirm.disabled) return
+          if (!this.model.ready || this.uncertain.has(libraryId) || this.host.allRuns().some(activeRun)) {
+            feedback.textContent = '请先核对模型连接与当前构建状态。'
+            return
+          }
+          this.submitting = true
+          confirm.disabled = true
+          feedback.replaceChildren(loading('正在等待读取受理回执…'))
+          const input: Build = { confirmed: true, resume_run_id: source }
+          if ((resolver || preview.mode === 'extractor') && preview.preview_digest) {
+            input.resume_stage = preview.resume_stage
+            input.preview_digest = preview.preview_digest
+          }
+          try {
+            const run = await api.build(input, actionKey(), libraryId)
+            this.host.update(run, libraryId)
+            if (current()) {
+              this.dialog.close()
+              this.host.showRun(run.run_id)
+            } else void this.load(run.run_id)
+          } catch (error) {
+            if (error instanceof ApiError && error.receiptUncertain) {
+              this.pendingResumes.set(scope, successor)
+              if (current()) void read()
+            } else if (current()) {
+              const changed = error instanceof ApiError && error.status === 409
+              feedback.replaceChildren(problem(error),
+                ...(changed ? [node('p', '', '续接状态已变化，请重新预览并核对后继任务。')] : []),
+                button('重新预览', read, 'chip'))
+            }
+          } finally {
+            this.submitting = false
+            if (this.inResumeView(view, libraryId)) this.renderIf(source)
+          }
+        }, 'primary')
+        const feedback = node('div')
+        confirm.disabled = !this.model.ready
+        if (!this.model.ready) feedback.textContent = modelUnavailable
+        panel.replaceChildren(node('h3', '', heading), node('p', '', `${this.host.library()?.name} · ${sourceDescription}`),
+          ...(restart ? [restartSummary(preview)] : resolver ? [resumeCounts(preview),
+            node('p', '', '沿用已完成的提取批次。本次继续未完成的解疑，查完后按原计划核查。旧任务保留，未交付的改动已隔离。')]
+            : [node('p', '', preview.planning_required
+              ? '原任务保留。先请求生成计划，再按已核实的分批提取、解疑、核查和整理。'
+              : '原任务保留。在本库新建任务，沿用原资料，只补提未完成批次，再统一解疑、核查全部批次和整理。')]),
+          node('p', '', local ? '仅在本机处理。核对失败时停止，不自动改为外发。'
+            : `确认后将向${this.model.destination}发送建库所需内容并产生新的用量。核对失败时停止。`),
+          ...(reasons ? [reasons] : []), ...links, feedback, actions(confirm))
+      } catch (error) {
+        if (current()) panel.replaceChildren(problem(error), actions(button('重新读取', read, 'chip')))
+      } finally { reading = false }
+    }
+    this.dialog.show('核对构建续接', panel)
+    void read()
+  }
+
   private cancel(detail: RunDetail) {
     const id = detail.run.run_id
     if (this.stopping.has(id) || detail.run.cancel_requested) return
@@ -504,6 +689,9 @@ export class Builds {
       const unchecked = uncheckedRanges(run)
       const latest = detail.events.at(-1)
       const actions = node('div', 'row')
+      const library = this.host.library?.()
+      const allowResume = Boolean(library && !library.archived && library.run_ids.includes(id) &&
+        globalThis.document?.querySelector?.<HTMLMetaElement>('meta[name="wiki-resume-extraction"]')?.content === 'true')
       let release: HTMLParagraphElement | undefined
       if (run.status === 'ready') {
         const current = this.host.library?.()?.current_run_id
@@ -515,8 +703,12 @@ export class Builds {
         cancel.disabled = Boolean(run.cancel_requested || this.stopping.has(id))
         actions.append(cancel)
       } else {
+        if (allowResume && library && (run.status === 'failed' || run.status === 'cancelled' || run.status === 'incomplete')) {
+          actions.append(this.resumeAction(view, library))
+        }
         const retry = button('重新选材构建', () => this.choose(undefined, detail), 'chip')
         retry.disabled = !this.model.ready
+        if (allowResume) retry.title = '重新选择构建资料，重新执行提取'
         actions.append(retry)
         if (!this.model.ready) actions.append(node('p', 'notice', modelUnavailable))
       }
@@ -524,7 +716,7 @@ export class Builds {
       const heading: HTMLElement[] = [this.back(), node('div', 'row', node('h1', '', `构建 #${id}`), runBadge(run),
         unchecked && node('span', 'tag', uncheckedLabel)),
         node('p', 'muted', [run.version_name, dateTime(run.created_at), run.phase].filter(Boolean).join(' · ')),
-        actions]
+        ...(allowResume ? [] : [actions])]
       if (release) heading.push(release)
       if (this.detailErrors.has(id)) heading.push(problem(readError, () => void this.load(id)))
       if (status) heading.push(node('div', 'row notice', node('span', '', status),
@@ -533,6 +725,22 @@ export class Builds {
         const phase = [...detail.events].reverse().find(event => event.phase)?.phase
         heading.push(node('div', 'notice error', node('strong', '', phase ? `最后记录阶段 · ${phase}` : '构建未发布'),
           node('p', '', latest.message)))
+      }
+      if (allowResume && library) {
+        heading.push(actions)
+        if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'incomplete') {
+          heading.push(node('p', 'muted', '重新选材构建会重新执行提取。'))
+        }
+        const successor = view.resume?.preview?.successor_run_id ?? detail.successor_run_id
+        if (successor) heading.push(node('div', 'row', this.relatedRun(view, library.library_id, successor,
+          `查看后继任务 #${successor}`)))
+        if (detail.resume_run_id) heading.push(node('div', 'row', this.relatedRun(view, library.library_id,
+          detail.resume_run_id, `查看原任务 #${detail.resume_run_id}`)))
+        if (detail.resume_stage === 'resolver') {
+          heading.push(node('section', 'panel', node('h2', '', '本地核对'), resumeCounts(detail),
+            node('h2', '', '本次模型执行'),
+            node('p', '', '本地复核已交付的结果，实际请求阶段和用量见下方本段记录。')))
+        }
       }
       const plan = node('section', 'panel', node('h2', '', '构建计划'))
       if (detail.plan?.steps.length) {
@@ -559,7 +767,12 @@ export class Builds {
       const expanded = this.usageExpanded.get(id) ?? window.matchMedia('(min-width: 721px)').matches
       const usage = modelUsagePanel(run, detail.usage, expanded, next => this.usageExpanded.set(id, next))
       view.head.replaceChildren(...heading)
-      view.metrics.replaceChildren(usage, plan)
+      const history = allowResume && library && detail.history
+        ? resumeHistory(detail.history, id, status => Object.hasOwn(runLabels, status)
+          ? runLabels[status as Run['status']] : '未知状态',
+          (related, label) => this.relatedRun(view, library.library_id, related, label))
+        : null
+      view.metrics.replaceChildren(usage, ...(history ? [history] : []), plan)
       view.progress.update(detail)
       view.trace.update(run.status)
       view.report.replaceChildren(report)

@@ -47,6 +47,17 @@ def build_router(get_service: Callable[[], BuildService]) -> APIRouter:
         except BuildError as error:
             return _error_response(error)
 
+    @router.get("/runs/{run_id}/resume-preview")
+    async def resume_preview(run_id: str, request: Request) -> JSONResponse:
+        try:
+            libraries = request.headers.getlist("X-Library-Id")
+            if len(libraries) != 1 or not libraries[0].strip():
+                raise BuildError(422, "INVALID_INPUT", "请提供唯一的目标知识库编号。")
+            return JSONResponse(await get_service().preview(libraries[0].strip(), run_id),
+                                headers={"Cache-Control": "no-store"})
+        except BuildError as error:
+            return _error_response(error)
+
     @router.get("/runs/{run_id}")
     async def detail(run_id: str) -> JSONResponse:
         try:

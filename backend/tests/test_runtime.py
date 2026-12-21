@@ -229,8 +229,13 @@ class FileAuthorizationTests(unittest.TestCase):
         second = tools.execute(schema.ReadLines(scope="raw", target="d1", start=2, end=2), lambda: None)
         self.assertEqual(first.data["citations"], [])
         self.assertEqual(second.data["evidence"], [{"citation_id": "c1", "start": 1, "end": 2}])
+        across = tools.execute(schema.ReadLines(scope="raw", target="d1", start=2, end=3), lambda: None)
+        self.assertEqual(across.data["lines"], ["八美元", "调整价格"])
+        citations = across.data["citations"]
+        assert isinstance(citations, list)
+        self.assertNotIn("c2", citations)
         with self.assertRaisesRegex(RuntimeFailure, "授权"):
-            tools.execute(schema.ReadLines(scope="raw", target="d1", start=2, end=3), lambda: None)
+            tools.execute(schema.ReadLines(scope="raw", target="d1", start=2, end=5), lambda: None)
 
     def test_scope_and_version_do_not_change_on_a_link_or_resource_guess(self) -> None:
         analyst = self.files.tools("analyst")
@@ -244,10 +249,11 @@ class FileAuthorizationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeFailure, "授权"):
             tools.execute(schema.ReadLines(scope="raw", target="d1", start=1, end=2), lambda: None)
 
-    def test_literal_search_does_not_credit_read_or_expose_other_batches(self) -> None:
+    def test_literal_search_includes_other_batches_but_does_not_credit_read(self) -> None:
         tools = self.files.tools("extractor")
         hits = tools.execute(schema.Search(scope="raw", query="价格", cursor=None), lambda: None)
-        self.assertEqual(hits.data["hits"], [{"target": "d1", "start": 1, "end": 1}])
+        self.assertEqual(hits.data["hits"], [{"target": "d1", "start": 1, "end": 1},
+                                             {"target": "d1", "start": 3, "end": 3}])
         empty = tools.execute(schema.Search(scope="raw", query=".*", cursor=None), lambda: None)
         self.assertEqual(empty.data["hits"], [])
         self.assertTrue(hits.progress)
@@ -302,7 +308,7 @@ class FileAuthorizationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeFailure, "授权"):
             tools.execute(schema.RegisterIssue(fragment_id="f2", question="交割时间？", citations=[], needed="公告"), lambda: None)
 
-    def test_batch_context_is_readable_but_grants_no_citations_or_coverage(self) -> None:
+    def test_explicit_cross_batch_read_grants_evidence_but_not_own_completion(self) -> None:
         doc = Document("d1", "v1", Path("doc.txt"),
                        (Fragment("f1", "b1", Span(1, 2)), Fragment("f2", "b2", Span(3, 4), (Span(1, 1),))),
                        (Evidence("header", Span(1, 1)), Evidence("c2", Span(3, 4))))
@@ -310,22 +316,23 @@ class FileAuthorizationTests(unittest.TestCase):
         tools.begin()
         docs = tools.execute(schema.ListDocs(), lambda: None)
         self.assertEqual(docs.data["docs"], [{"doc_id": "d1", "fragments": [
+            {"fragment_id": "f1", "start": 1, "end": 2, "context": [],
+             "source_header": "", "segment": 1, "segment_count": 1},
             {"fragment_id": "f2", "start": 3, "end": 4, "context": [{"start": 1, "end": 1}],
              "source_header": "", "segment": 1, "segment_count": 1},
         ]}])
         header = tools.execute(schema.ReadLines(scope="raw", target="d1", start=1, end=1), lambda: None)
         self.assertEqual(header.data["lines"], ["旧价格"])
-        self.assertEqual(header.data["citations"], [])
-        with self.assertRaisesRegex(RuntimeFailure, "授权"):
-            tools.execute(schema.ReadLines(scope="raw", target="d1", start=1, end=3), lambda: None)
+        self.assertEqual(header.data["citations"], ["header"])
         result = {"fragments": ["f2"], "issues": [], "pages": [],
                   "no_facts": [{"fragment_id": "f2", "reason": "只有栏目说明"}]}
         with self.assertRaises(RuntimeFailure):
             tools.finish(result)
         tools.execute(schema.ReadLines(scope="raw", target="d1", start=3, end=4), lambda: None)
         tools.finish(result)
-        self.assertEqual([(read.target, read.span) for read in tools.changes().reads], [("d1", Span(3, 4))])
-        self.assertEqual(tools.changes().evidence_ids, frozenset(("c2",)))
+        self.assertEqual([(read.target, read.span) for read in tools.changes().reads],
+                         [("d1", Span(1, 1)), ("d1", Span(3, 4))])
+        self.assertEqual(tools.changes().evidence_ids, frozenset(("header", "c2")))
 
     def test_extraction_disposition_requires_verified_wiki_evidence_or_one_chinese_reason(self) -> None:
         tools = self.files.tools("extractor")
@@ -992,7 +999,7 @@ class ToolLoopTests(unittest.IsolatedAsyncioTestCase):
              "read_lines", "当前角色不允许读取所请求的范围"),
             ("resolver", _call("raw", "read_lines", scope="raw", target="secret-doc", start=1, end=1),
              "read_lines", "当前构建版本无法定位请求的原文资料编号"),
-            ("extractor", _call("raw", "read_lines", scope="raw", target="d1", start=2, end=3),
+            ("extractor", _call("raw", "read_lines", scope="raw", target="d1", start=2, end=5),
              "read_lines", "请求的起止行超出该资料本次授权的原文可读片段"),
             ("extractor", _call("issue", "register_issue", fragment_id="f2", question="secret-question",
                                citations=[], needed="secret-material"), "register_issue", "请使用本批授权资料目录中的片段编号"),

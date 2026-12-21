@@ -82,6 +82,9 @@ class BuildSelection:
     files: tuple[SourceInput, ...] = ()  # 新增上传的中文资料，可为空。
     version_name: str | None = None  # 发布显示名，缺省为空。
     library_id: str = DEFAULT_LIBRARY_ID  # 新构建目标库编号，旧客户端默认使用原登记库。
+    resume_run_id: str | None = None  # 明确选择的同库提取任务，不接收目录。
+    resume_stage: str | None = None  # 专用网页显式请求的续接阶段，缺省沿用提取续接。
+    preview_digest: str | None = None  # 用户本次确认的预览摘要，不能作为授权。
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,22 @@ class PreparedRun:
     run_id: str  # 构建及版本编号。
     documents: tuple[PreparedDocument, ...]  # 确认过且标准化的中文资料。
     batches: tuple[Batch, ...]  # 稳定打包的顺序批次。
+
+    resume_run_id: str | None = None  # 由受理事务核实的提取来源，普通构建为空。
+    resume_stage: str | None = None  # 规划及提取、解疑及后续分别使用不同的预览确认路径。
+    interruption: str = ""  # 服务启动时复核的进程中断终态，不能由客户指定。
+    planning_required: bool = False  # 已证实上次尚未产出有效计划，明确确认后补做规划。
+    validated_plan: str | None = None  # 已确认的完整规划，提取首发前中断时直接复用。
+    resume_baseline: str | None = None  # 受理时已核实的提取汇合及后续隔离证据摘要。
+    resume_ancestors: tuple[str, ...] = ()  # 按近至远排列的同库提取前驱，由登记库核实。
+
+    held_charge: str | None = None  # 仅独立试跑，原解疑中断且仍占名额的计量号。
+    resume_receipt: str = ""  # 本轮冻结后的最近有效提交凭据，旧档或无处置为空。
+    resume_complete: bool = False  # 末题已证实提交，解疑只补本地收尾。
+    review_origin: bool = False  # 原任务提取汇合后已经进入核查，按独立提交凭据恢复。
+    resume_segment: str = ""  # 已核实的最近执行段，空值表示只复用原任务。
+    segment_stamp: str = ""  # 执行段候选、冻结清单和核查覆盖的联合摘要。
+    resumed_checks: tuple[str, ...] = ()  # 原计划中可按批本地复核的核查批次。
 
     def planning_batches(self) -> list[dict[str, str | int]]:
         """为规划角色提供清单摘要，无资料正文。"""

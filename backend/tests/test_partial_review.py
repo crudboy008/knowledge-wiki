@@ -51,8 +51,12 @@ class _ReviewModel(KnowledgeFixtureModel):
     def _analyzer(self, parts: list[dict[str, Any]]) -> Script:
         yield from super()._analyzer(parts)
         if parts[0]["doc_id"] == "d0002" and "d0002" not in self.failed_attempts:
-            # 第二批在第一批的指标页补充已读的修订依据，已提交后断线。
-            change, = yield (self._edit("metrics-d0001", self._fact(
+            # 第二批只补共享实体，不跨批改第一批的专属指标页。
+            pages = yield from self._pages()
+            shared = next(page for page in pages if page["page_id"] == self._entities["d0001"])
+            prior, = yield (self._read_page(shared),)
+            self._require_fixture(prior["ok"])
+            change, = yield (self._edit(shared["page_id"], self._fact(
                 "补充修订披露：2024 年 9 月改为每股九美元。", parts[0]["citations"],
             )),)
             self._require_fixture(change["ok"])
@@ -60,6 +64,11 @@ class _ReviewModel(KnowledgeFixtureModel):
             self._require_fixture(check["ok"])
         if self.fail_all or parts[0]["doc_id"] == "d0002":
             self.failed_attempts.append(parts[0]["doc_id"])
+            from backend.wiki.runtime.archive import current_request, record_transport
+            physical = current_request.get()
+            assert physical is not None
+            record_transport("渠道确认回执", state="上游终态已核实", channel_request=physical.request_key,
+                             receipt={"route_id": len(self.requests), "status": 503, "in": 0, "out": 0})
             raise RuntimeFailure("UPSTREAM_ERROR")
 
 
@@ -89,23 +98,27 @@ class PartialReviewTests(unittest.TestCase):
                 self.assertEqual(chat.status_code, 409, chat.text)
             return detail
 
+    def test_interrupted_resolution_never_starts_analysis(self) -> None:
+        with TemporaryDirectory() as folder:
+            model = _ReviewModel(fail_resolver=True)
+            detail = self._build(Path(folder), model)
+            self.assertEqual(detail["run"]["status"], "failed")
+            self.assertIn("resolver", [request.role for request in model.requests])
+            self.assertFalse(any(request.role in ("analyzer", "organizer") for request in model.requests))
+
     def test_partial_release_survives_restart_and_both_question_paths(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            model = _ReviewModel(fail_resolver=True)
+            model = _ReviewModel()
             detail = self._build(root, model)
             run, report = detail["run"], detail["report"]
             self.assertEqual(run["status"], "ready", report)
             self.assertEqual(model.failed_attempts, ["d0002", "d0002"])
             self.assertEqual(model.organizer_input["已成功核查的批次"], ["b0001"])
             self.assertEqual(model.organizer_input["未完成核查的批次"], ["b0002"])
-            self.assertEqual(len(model.organizer_input["仍未恢复的执行错误"]), 2)
+            self.assertEqual(len(model.organizer_input["仍未恢复的执行错误"]), 1)
             self.assertEqual((report["covered"], report["expected"]), (1, 2))
-            self.assertTrue(any("解疑执行失败" in s for s in report["checks"]))
-            self.assertTrue(any("集中解疑未完成" in s for s in report["checks"]))
-            self.assertIn("融资明细何在", str(report["issues"]))
-            self.assertIn("等待合成交割凭证", str(report["issues"]))
-            self.assertFalse(any("集中解疑完成时" in s for s in report["checks"]))
+            self.assertTrue(any("集中解疑完成时" in s for s in report["checks"]))
             self.assertEqual(run["unchecked"], report["unchecked"])
             missing, = run["unchecked"]
             self.assertEqual((missing["doc_id"], missing["name"], missing["batch_id"], missing["start"], missing["end"]),
@@ -125,7 +138,7 @@ class PartialReviewTests(unittest.TestCase):
                 self.assertEqual(client.get("/api/v1/runs").json()[0]["unchecked"], run["unchecked"])
                 self.assertEqual(client.get(url).json()["run"]["unchecked"], run["unchecked"])
                 self.assertIn("融资明细仍需核对", client.get(url + "/pages/escalations").text)
-                retained = client.get(url + "/pages/metrics-d0001")
+                retained = client.get(url + "/pages/" + model._entities["d0001"])
                 self.assertEqual(retained.status_code, 200, retained.text)
                 self.assertEqual(retained.text.count("补充修订披露"), 1)
                 self.assertIn("d0001-c0001", retained.json()["citations"])

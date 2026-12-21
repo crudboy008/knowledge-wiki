@@ -1,8 +1,9 @@
 """构建受理、资料复用和第一阶段准备的应用入口。"""
 
 import json
+import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePath
 from threading import RLock
 from typing import Protocol
@@ -23,7 +24,7 @@ class IntakeRepository(Protocol):
 
     def reserve(
         self, run_id: str, version_name: str | None, prepare: Callable[[SourceLookup], PreparedRun],
-        *, library_id: str,
+        *, library_id: str, resume_run_id: str | None = None,
     ) -> tuple[RunRecord, PreparedRun]: ...
 
     def require_active_library(self, library_id: str) -> None: ...
@@ -39,12 +40,25 @@ class AcceptedBuild:
     is_new: bool  # 是否首次受理，只有首次受理才调度构建。
 
 
+class ResumePort(Protocol):
+    def preview(self, library: str, source: str,
+                prepare: Callable[[str, tuple[SourceInput, ...]], PreparedRun]) -> dict[str, object]: ...
+
+    def accept(self, selection: BuildSelection, key: str, fingerprint: str,
+               prepare: Callable[[str, tuple[SourceInput, ...]], PreparedRun],
+               *, expected_run_id: str | None = None,
+               ) -> tuple[AcceptedBuild, PreparedRun | None]: ...
+
+
 class MaterialIntake:
     def __init__(
         self, store: IntakeRepository, samples: dict[str, BuiltinSample], *,
         fragment_chars: int = DEFAULT_FRAGMENT_CHARS, batch_chars: int | None = None,
-        check_manifest: Callable[[PreparedRun], None] | None = None,
+        check_manifest: Callable[[PreparedRun], None] | None = None, allow_resume: bool = False,
+        resolver_resume: ResumePort | None = None,
     ) -> None:
+        self._allow_resume = allow_resume  # 只由专用网页装配开启。
+        self._resolver_resume = resolver_resume if allow_resume else None
         self.store = store  # 单进程业务存储。
         self._samples = dict(samples)  # 本机装配的公开或模拟案例白名单。
         self._fragment_chars = fragment_chars  # 兼容旧入口以片段参数指定正文软目标。
@@ -65,7 +79,8 @@ class MaterialIntake:
     @staticmethod
     def _fingerprint(selection: BuildSelection) -> str:
         return digest(json.dumps({
-            "library_id": selection.library_id,
+            "library_id": selection.library_id, "resume_run_id": selection.resume_run_id,
+            "resume_stage": selection.resume_stage, "preview_digest": selection.preview_digest,
             "sample_id": selection.sample_id, "base_run_id": selection.base_run_id,
             "keep_ids": selection.keep_ids, "version_name": selection.version_name,
             "files": [(item.display_name, digest(item.zh_bytes)) for item in selection.files],
@@ -98,7 +113,7 @@ class MaterialIntake:
             raise BuildError(422, "INVALID_INPUT", "保留资料编号不属于所选旧版。")
         return tuple(indexed[key] for key in keep) + files
 
-    def _prepare(self, run_id: str, sources: tuple[SourceInput, ...]) -> PreparedRun:
+    def _prepare(self, run_id: str, sources: tuple[SourceInput, ...], *, local: bool = False) -> PreparedRun:
         documents: list[PreparedDocument] = []
         errors: list[str] = []
         unsupported = False
@@ -118,17 +133,37 @@ class MaterialIntake:
         try:
             prepared = prepare_batches(run_id, tuple(documents), fragment_chars=self._fragment_chars,
                                        batch_chars=self._batch_chars)
-            if self._check_manifest is not None:
+            if not local and self._check_manifest is not None:
                 self._check_manifest(prepared)
             return prepared
         except ValueError as error:
             raise BuildError(422, "INVALID_INPUT", "所选资料无法按预算定位和分批。", (str(error),)) from None
+
+    def _local(self, run_id: str, sources: tuple[SourceInput, ...]) -> PreparedRun:
+        return self._prepare(run_id, sources, local=True)
+
+    def preview(self, library: str, source: str) -> dict[str, object]:
+        if self._resolver_resume is None or not re.fullmatch(r"r-[0-9a-f]{32}", source):
+            raise BuildError(404, "NOT_FOUND", "未开放此续接入口。")
+        return self._resolver_resume.preview(library, source, self._local)
 
     def accept(self, selection: BuildSelection, action_key: str) -> AcceptedBuild:
         if not selection.confirmed:
             raise BuildError(403, "ACCESS_DENIED", "请先确认本批资料可以发送至指定模型渠道。")
         if not action_key.strip():
             raise BuildError(422, "INVALID_INPUT", "构建请求缺少动作去重键。")
+        resume = selection.resume_run_id
+        if resume is not None and (
+            not self._allow_resume or not re.fullmatch(r"r-[0-9a-f]{32}", resume) or selection.files or selection.sample_id is not None
+            or selection.base_run_id is not None or selection.keep_ids is not None
+        ):
+            raise BuildError(422, "INVALID_INPUT", "继续提取只能使用专用网页中原任务的完整资料。")
+        resolving = selection.resume_stage in ("resolver", "extractor")
+        if (selection.resume_stage is not None or selection.preview_digest is not None) and not (
+            resolving and resume and self._resolver_resume and selection.version_name is None
+            and re.fullmatch(r"[a-f0-9]{64}", selection.preview_digest or "")
+        ):
+            raise BuildError(422, "INVALID_INPUT", "请在专用网页预览原任务并确认从集中解疑续接。")
         fingerprint = self._fingerprint(selection)
         run_id = f"r-{uuid4().hex}"
         with self._lock:
@@ -136,11 +171,37 @@ class MaterialIntake:
             if prior is not None:
                 if prior[0] != fingerprint:
                     raise BuildError(409, "KEY_CONFLICT", "该动作去重键已经用于其他内容。")
-                self.store.require_active_library(selection.library_id)
-                return AcceptedBuild(prior[1], False)
+                if not resolving:
+                    self.store.require_active_library(selection.library_id)
+                    return AcceptedBuild(prior[1], False)
+            if resolving and self._resolver_resume is not None:
+                def checked(target: str, raw: tuple[SourceInput, ...]) -> PreparedRun:
+                    candidate = replace(self._local(target, raw), resume_run_id=resume, resume_stage=selection.resume_stage)
+                    if self._check_manifest is not None:
+                        self._check_manifest(candidate)
+                    return candidate
+
+                # 解疑重放也核实持久登记。缓存只能用于比对和返回原快照。
+                accepted, restored = self._resolver_resume.accept(
+                    selection, action_key, fingerprint, checked,
+                    expected_run_id=prior[1].run_id if prior else None,
+                )
+                if prior:
+                    return AcceptedBuild(prior[1], False)
+                if restored is not None:
+                    self._pending[restored.run_id] = restored
+                self._accepted[action_key] = (fingerprint, accepted.run)
+                return accepted
+
+            def prepare(lookup: SourceLookup) -> PreparedRun:
+                if resume is None:
+                    return self._prepare(run_id, self._select(lookup, selection))
+                material = tuple(lookup(resume).values())
+                return replace(self._prepare(run_id, material), resume_run_id=resume)
+
             run, prepared = self.store.reserve(
-                run_id, selection.version_name, lambda lookup: self._prepare(run_id, self._select(lookup, selection)),
-                library_id=selection.library_id,
+                run_id, selection.version_name, prepare, library_id=selection.library_id,
+                **({"resume_run_id": resume} if resume is not None else {}),
             )
             self._accepted[action_key] = (fingerprint, run)
             self._pending[run_id] = prepared

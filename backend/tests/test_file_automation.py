@@ -134,13 +134,13 @@ class FileAutomationTests(TestCase):
         oversized = "长" * 9000
         resolve = schema.ResolveIssue(issue_id="i0", outcome="still_open", target=None, reason=oversized,
                                       calls=[], citations=[], needed=None)
-        self.assert_failure("INVALID_ARGUMENT", lambda: tools.execute(resolve, checkpoint))
+        self.assertEqual(tools.execute(resolve, checkpoint).data["reason"], oversized)
         extractor = self.tools("extractor")
         extractor.begin()
         extractor.prepare_batch(checkpoint)
         register = schema.RegisterIssue(fragment_id="f1", question=oversized, citations=["c1"], needed="补充说明")
-        self.assert_failure("INVALID_ARGUMENT", lambda: extractor.execute(register, checkpoint))
-        self.assertEqual(extractor.batch_receipt()["issues"], [])
+        registered = extractor.execute(register, checkpoint).data["issue_id"]
+        self.assertEqual(extractor.batch_receipt()["issues"], [registered])
 
     def test_automation_requires_active_attempt_and_authorized_roles(self) -> None:
         tools = self.tools("extractor")
@@ -184,11 +184,13 @@ class FileAutomationTests(TestCase):
         for forbidden in ("无关正文", "未读取的其他事实", "下一批资料的独有正文", "来源页的其他正文"):
             self.assertNotIn(forbidden, tool_content(task))
         self.assert_failure("FORBIDDEN", lambda: tools.execute(
-            schema.ReadLines(scope="raw", target="d1", start=2, end=3), checkpoint))
+            schema.ReadLines(scope="raw", target="not-mounted", start=2, end=3), checkpoint))
         for citation in ("header", "c2", "hidden", "other"):
             self.assert_failure("FORBIDDEN", lambda: tools.execute(
                 schema.RegisterIssue(fragment_id="f1", question="需要核对", citations=[citation], needed="证明文件"),
                 checkpoint))
+        cross = tools.execute(schema.ReadLines(scope="raw", target="d1", start=2, end=3), checkpoint)
+        self.assertEqual(cross.data["citations"], ["c1", "c2"])
         issue = tools.execute(
             schema.RegisterIssue(fragment_id="f1", question="需要核对", citations=["c1"], needed="证明文件"), checkpoint,
         ).data["issue_id"]
@@ -196,7 +198,8 @@ class FileAutomationTests(TestCase):
         self.assertEqual(receipt, {"fragments": ["f1", "f3"], "issues": [issue]})
         tools.finish({**receipt, "no_facts": [{"fragment_id": "f3", "reason": "仅有标题"}]})
         self.assertEqual([(read.target, read.span) for read in tools.changes().reads],
-                         [("_schema", Span(1, 2)), ("d1", Span(2, 2)), ("d1", Span(4, 4)), ("p1", Span(2, 2))])
+                         [("_schema", Span(1, 2)), ("d1", Span(2, 2)), ("d1", Span(4, 4)), ("p1", Span(2, 2)),
+                          ("d1", Span(2, 2)), ("d1", Span(3, 3))])
 
     def test_draft_preloads_more_rows_without_ignoring_gaps(self) -> None:
         pages = tuple(self.make_page(

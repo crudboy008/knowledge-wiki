@@ -35,6 +35,7 @@ const { Builds } = await import(moduleUrl('../src/builds.ts', {
   './api/stream': moduleUrl('../src/api/stream.ts', { './client': clientUrl }),
   './build-progress': moduleUrl('../src/build-progress.ts', { './dom': domUrl, './motion': motionUrl }),
   './build-progress.css': moduleCode(''),
+  './build-resume': moduleUrl('../src/build-resume.ts', { './build-usage': usageUrl, './dom': domUrl }),
   './build-trace': moduleCode('export class BuildTrace { update() {} dispose() {} }'),
   './build-upload': moduleUrl('../src/build-upload.ts', {
     './api/client': clientUrl, './dom': domUrl,
@@ -1255,6 +1256,332 @@ test('历史提取和核查按计划内的成功回执去重，失败、未知�
   assert.equal(orb.style.left, '65%')
   assert.match(summary.textContent, /已完成 1 \/ 3 批/)
   view.unmount()
+})
+
+test('专用网页只提交原任务编号续接，普通页面不显示入口', async context => {
+  browser(context)
+  const prior = run('original', 'cancelled')
+  const dialog = uploadDialog()
+  const host = uploadHost(() => [prior])
+  const builds = context.mock.method(api, 'build', async () => run('next', 'queued'))
+  const previews = context.mock.method(api, 'resumePreview', async () => resumePreview({
+    mode: 'extractor', preview_digest: null,
+  }))
+  context.mock.method(api, 'run', async () => ({
+    run: prior, documents: [], plan: null, last_seq: 0, events: [], report: null,
+  }))
+  for (const enabled of [false, true]) {
+    document.querySelector = selector => enabled && selector.includes('wiki-resume-extraction') ? { content: 'true' } : null
+    const target = new Element('main')
+    const view = new Builds(host, dialog)
+    view.mount(target, prior.run_id)
+    await settled()
+    assert.equal(target.textContent.includes('继续提取'), enabled)
+    if (enabled) {
+      clickUpload(target, '继续提取')
+      await settled()
+      assert.equal(builds.mock.callCount(), 0)
+      await clickUpload(dialog.form, '确认外发并继续提取')
+      assert.equal(builds.mock.callCount(), 1)
+      const [form, key, library] = builds.mock.calls[0].arguments
+      assert.deepEqual(form, { confirmed: true, resume_run_id: 'original' })
+      assert.ok(key)
+      assert.equal(library, 'book')
+      assert.deepEqual(previews.mock.calls.map(call => call.arguments), [['original', 'book'], ['original', 'book']])
+    } else assert.equal(previews.mock.callCount(), 0)
+  }
+})
+
+function resumePreview(overrides = {}) {
+  return { eligible: true, reasons: [], mode: 'resolver', resume_run_id: 'original', resume_stage: 'resolver',
+    preview_digest: 'digest-one', successor_run_id: null, source_documents: 3, reused_batches: 4, frozen_issues: 6,
+    isolated_changes: 0, derived_views: null, pending_checks: 4, ...overrides }
+}
+
+function resolverWorkspace(context) {
+  browser(context)
+  document.querySelector = selector => selector.includes('wiki-resume-extraction') ? { content: 'true' } : null
+  const original = run('original', 'failed')
+  const runs = [original]
+  const shown = []
+  const dialog = uploadDialog()
+  const host = { ...uploadHost(() => runs), update: item => {
+    if (!runs.some(run => run.run_id === item.run_id)) runs.push(item)
+  }, showRun: id => shown.push(id) }
+  const target = new Element('main')
+  const view = new Builds(host, dialog)
+  const snapshots = context.mock.method(api, 'run', async id => ({
+    run: runs.find(run => run.run_id === id), documents: [], plan: null, last_seq: 0, events: [], report: null,
+  }))
+  return { original, runs, shown, dialog, host, target, view, snapshots }
+}
+
+test('续接预览携带同库请求头，集中解疑确认只序列化要求的四个字段', async context => {
+  const preview = resumePreview()
+  const fetches = context.mock.method(globalThis, 'fetch', async (_url, init) => init.method === 'POST'
+    ? Response.json(run('next', 'queued'), { status: 202 }) : Response.json(preview))
+  assert.deepEqual(await api.resumePreview('original', 'book'), preview)
+  await api.build({ confirmed: true, resume_run_id: 'original', resume_stage: 'resolver', preview_digest: 'digest-one' },
+    'confirmed-action', 'book')
+  const [[path, read], [buildPath, write]] = fetches.mock.calls.map(call => call.arguments)
+  assert.equal(path, '/api/v1/runs/original/resume-preview')
+  assert.equal(read.method ?? 'GET', 'GET')
+  assert.equal(new Headers(read.headers).get('X-Library-Id'), 'book')
+  assert.equal(buildPath, '/api/v1/runs')
+  assert.equal(write.method, 'POST')
+  assert.equal(new Headers(write.headers).get('X-Library-Id'), 'book')
+  assert.equal(new Headers(write.headers).get('Idempotency-Key'), 'confirmed-action')
+  assert.deepEqual(Object.fromEntries(write.body), {
+    confirmed: 'true', resume_run_id: 'original', resume_stage: 'resolver', preview_digest: 'digest-one',
+  })
+})
+
+test('集中解疑续接先预览，取消零提交，过期后只读刷新，重复确认只提交一次', async context => {
+  const { original, shown, dialog, target, view } = resolverWorkspace(context)
+  let preview = resumePreview({ reasons: ['旧档拒绝参数未采集'] })
+  context.mock.method(api, 'resumePreview', async () => preview)
+  const receipt = Promise.withResolvers()
+  const builds = context.mock.method(api, 'build', async () => {
+    if (preview.preview_digest === 'digest-one') throw new ApiError(409, null)
+    return receipt.promise
+  })
+  view.mount(target, original.run_id)
+  await settled()
+  assert.doesNotMatch(target.textContent, /继续提取/)
+  clickUpload(target, '从集中解疑续接')
+  await settled()
+  assert.match(dialog.form.textContent, /原件数 3.*复用提取批数 4.*冻结疑问数 6.*隔离改动数 0.*重建派生视图数 未知/)
+  assert.match(dialog.form.textContent, /旧档拒绝参数未采集/)
+  clickUpload(dialog.form, '取消')
+  assert.equal(builds.mock.callCount(), 0)
+  clickUpload(target, '从集中解疑续接')
+  await settled()
+  const label = '确认外发并从集中解疑续接'
+  await clickUpload(dialog.form, label)
+  assert.match(dialog.form.textContent, /续接状态已变化/)
+  preview = resumePreview({ preview_digest: 'digest-two' })
+  await clickUpload(dialog.form, '重新预览')
+  assert.equal(builds.mock.callCount(), 1)
+  const pending = clickUpload(dialog.form, label)
+  await clickUpload(dialog.form, label)
+  assert.equal(builds.mock.callCount(), 2)
+  receipt.resolve(run('next', 'queued'))
+  await pending
+  assert.deepEqual(shown, ['next'])
+  assert.deepEqual(builds.mock.calls.map(call => call.arguments[0]), [
+    { confirmed: true, resume_run_id: 'original', resume_stage: 'resolver', preview_digest: 'digest-one' },
+    { confirmed: true, resume_run_id: 'original', resume_stage: 'resolver', preview_digest: 'digest-two' },
+  ])
+  assert.notEqual(builds.mock.calls[0].arguments[1], builds.mock.calls[1].arguments[1])
+})
+
+test('解疑续接丢回执后按原任务查回，切库期间不会抢走页面', async context => {
+  const { original, runs, shown, dialog, host, target, view } = resolverWorkspace(context)
+  const originalLibrary = host.library
+  let other = false
+  host.library = () => other ? { library_id: 'other', run_ids: [], archived: false } : originalLibrary()
+  const successor = run('next', 'ready')
+  let preview = resumePreview()
+  context.mock.method(api, 'resumePreview', async () => preview)
+  const receipt = Promise.withResolvers()
+  const builds = context.mock.method(api, 'build', () => receipt.promise)
+  host.refresh = async () => { if (!runs.includes(successor)) runs.push(successor) }
+  view.mount(target, original.run_id)
+  await settled()
+  clickUpload(target, '从集中解疑续接')
+  await settled()
+  const pending = clickUpload(dialog.form, '确认外发并从集中解疑续接')
+  other = true
+  view.unmount()
+  dialog.close()
+  preview = resumePreview({ eligible: false, mode: 'unavailable', successor_run_id: 'next', preview_digest: null })
+  receipt.reject(new ApiError(0, null))
+  await pending
+  assert.deepEqual(shown, [])
+  other = false
+  view.mount(target, original.run_id)
+  clickUpload(target, '查回受理结果')
+  await settled()
+  assert.match(dialog.form.textContent, /原任务已有登记的最新后继 #next/)
+  assert.deepEqual(shown, [])
+  await clickUpload(dialog.form, '查看最新后继任务 #next')
+  assert.deepEqual(shown, ['next'])
+  assert.equal(builds.mock.callCount(), 1)
+})
+
+test('拒绝续接只展示依据，发前失败后可重新预览，同库历史区分未知和实耗为零', async context => {
+  const { original, runs, shown, dialog, target, view, snapshots } = resolverWorkspace(context)
+  const successor = run('next', 'failed')
+  runs.push(successor)
+  let preview = resumePreview({
+    eligible: false, mode: 'unavailable', reasons: ['已发现生效处置'], successor_run_id: 'next', preview_digest: null,
+  })
+  context.mock.method(api, 'resumePreview', async () => preview)
+  const builds = context.mock.method(api, 'build', async () => run('third', 'queued'))
+  snapshots.mock.mockImplementation(async id => ({ run: runs.find(run => run.run_id === id),
+    documents: [], plan: null, last_seq: 0, events: [], report: null,
+    ...(id === 'next' ? { resume_stage: 'resolver', resume_run_id: 'original', pending_checks: 4,
+      history: { elapsed_ms: 9500, active_ms: 9000, gap_ms: 500, model_ms: null, gaps: ['缺历史请求起止'],
+        segments: [
+          { run_id: 'original', status: 'failed', elapsed_ms: 8000, requests: null, input_tokens: null, output_tokens: null },
+          { run_id: 'next', status: 'failed', elapsed_ms: 1000, requests: 0, input_tokens: 0, output_tokens: 0 },
+        ] } } : {}),
+  }))
+  view.mount(target, original.run_id)
+  await settled()
+  clickUpload(target, '查看续接条件')
+  await settled()
+  assert.match(dialog.form.textContent, /已发现生效处置/)
+  assert.doesNotMatch(dialog.form.textContent, /确认外发/)
+  preview = resumePreview({ successor_run_id: 'next', preview_digest: 'digest-reopen' })
+  await clickUpload(dialog.form, '重新预览')
+  assert.equal(builds.mock.callCount(), 0)
+  assert.match(dialog.form.textContent, /查看已受理的后继任务 #next/)
+  await clickUpload(dialog.form, '确认外发并从集中解疑续接')
+  assert.deepEqual(shown, ['third'])
+  assert.equal(builds.mock.calls[0].arguments[0].preview_digest, 'digest-reopen')
+  view.mount(target, 'next')
+  await settled()
+  assert.match(target.textContent, /本地核对.*待核查批数 4.*本次模型执行/)
+  assert.match(target.textContent, /整条续接链.*模型请求时间（实际请求区间并集）未知/)
+  assert.match(target.textContent, /实发请求 未知.*实发请求 0.*缺历史请求起止/)
+  await clickUpload(target, '查看原任务 #original')
+  assert.deepEqual(shown, ['third', 'original'])
+})
+
+function restartPreview(overrides = {}) {
+  return resumePreview({
+    mode: 'resolver_restart', successor_run_id: 'next',
+    executed_stages: ['resolver', 'analyzer'], restart_stages: ['resolver', 'analyzer', 'organizer'],
+    delivery_status: 'confirmed', ...overrides,
+  })
+}
+
+test('原汇合点预览区分已执行和重新执行的阶段，未明送达时只允许重新预览', async context => {
+  const { original, runs, dialog, target, view } = resolverWorkspace(context)
+  runs.push(run('next', 'failed'))
+  let preview = restartPreview({ eligible: false, preview_digest: null, delivery_status: 'uncertain',
+    reasons: ['核查请求送达终态未明'] })
+  context.mock.method(api, 'resumePreview', async () => preview)
+  const builds = context.mock.method(api, 'build', async () => run('third', 'queued'))
+  view.mount(target, original.run_id)
+  await settled()
+  clickUpload(target, '查看续接条件')
+  await settled()
+  assert.match(dialog.form.textContent, /原提取汇合任务 #original/)
+  assert.match(dialog.form.textContent, /复用提取批数 4/)
+  assert.match(dialog.form.textContent, /最近后继已进入.*解疑.*核查/)
+  assert.match(dialog.form.textContent, /本次将重新执行.*解疑.*核查.*整理/)
+  assert.match(dialog.form.textContent, /消耗模型额度/)
+  assert.match(dialog.form.textContent, /送达终态未明/)
+  assert.doesNotMatch(dialog.form.textContent, /确认外发/)
+  assert.equal(builds.mock.callCount(), 0)
+
+  preview = restartPreview()
+  await clickUpload(dialog.form, '重新预览')
+  assert.match(dialog.form.textContent, /从原提取汇合点重新开始/)
+  const label = '确认外发并从原提取汇合点重新开始'
+  const pending = clickUpload(dialog.form, label)
+  await clickUpload(dialog.form, label)
+  await pending
+  assert.equal(builds.mock.callCount(), 1)
+  const [form, key, library] = builds.mock.calls[0].arguments
+  assert.deepEqual(form, { confirmed: true, resume_run_id: 'original', resume_stage: 'resolver',
+    preview_digest: 'digest-one' })
+  assert.ok(key)
+  assert.equal(library, 'book')
+})
+
+test('已核实的后继只补缺批，预览不能仍提示重跑全部解疑', async context => {
+  const { original, runs, dialog, target, view } = resolverWorkspace(context)
+  runs.push(run('next', 'failed'))
+  context.mock.method(api, 'resumePreview', async () => restartPreview({
+    pending_checks: 2, restart_stages: ['analyzer', 'organizer'],
+  }))
+  view.mount(target, original.run_id)
+  await settled()
+  clickUpload(target, '从待核查批次续接')
+  await settled()
+  assert.match(dialog.form.textContent, /待核查批数 2/)
+  assert.match(dialog.form.textContent, /只补核待查批次/)
+  assert.doesNotMatch(dialog.form.textContent, /全批核查|重新解疑|重新集中解疑|覆盖全部批次/)
+})
+
+test('缺少有效计划必须明示规划请求，确认携带规划与提取的预览摘要', async context => {
+  const { original, dialog, target, view } = resolverWorkspace(context)
+  const preview = resumePreview({ mode: 'extractor', resume_stage: 'extractor', planning_required: true,
+    delivery_status: 'confirmed', reused_batches: 0 })
+  context.mock.method(api, 'resumePreview', async () => preview)
+  const builds = context.mock.method(api, 'build', async () => run('next', 'queued'))
+  view.mount(target, original.run_id)
+  await settled()
+  clickUpload(target, '从规划续接')
+  await settled()
+  assert.match(dialog.form.textContent, /先请求生成计划/)
+  assert.equal(builds.mock.callCount(), 0)
+  await clickUpload(dialog.form, '确认外发并从规划续接')
+  assert.deepEqual(builds.mock.calls[0].arguments[0], { confirmed: true, resume_run_id: 'original',
+    resume_stage: 'extractor', preview_digest: preview.preview_digest })
+})
+
+test('已交付整理在本机复验并登记，不能再提示外发或产生新用量', async context => {
+  const { original, runs, dialog, target, view } = resolverWorkspace(context)
+  runs.push(run('next', 'failed'))
+  context.mock.method(api, 'resumePreview', async () => restartPreview({
+    pending_checks: 0, restart_stages: [], local_publish: true,
+    executed_stages: ['resolver', 'analyzer', 'organizer'], reasons: [],
+  }))
+  view.mount(target, original.run_id)
+  await settled()
+  clickUpload(target, '本机复核并登记')
+  await settled()
+  assert.match(dialog.form.textContent, /确认本机复核并登记/)
+  assert.match(dialog.form.textContent, /不发出模型请求/)
+  assert.doesNotMatch(dialog.form.textContent, /确认外发|产生新的用量|消耗模型额度/)
+})
+
+test('后继任务只允许返回同库原提取汇合任务确认，不从后继提交', async context => {
+  const { runs, shown, dialog, target, view } = resolverWorkspace(context)
+  runs.push(run('next', 'failed'))
+  context.mock.method(api, 'resumePreview', async () => resumePreview({
+    eligible: false, mode: 'unavailable', preview_digest: null, successor_run_id: null,
+    reasons: ['请到原提取汇合任务预览'],
+  }))
+  const builds = context.mock.method(api, 'build', async () => run('third', 'queued'))
+  view.mount(target, 'next')
+  await settled()
+  clickUpload(target, '查看续接条件')
+  await settled()
+  assert.match(dialog.form.textContent, /请到原提取汇合任务预览/)
+  assert.doesNotMatch(dialog.form.textContent, /确认外发/)
+  await clickUpload(dialog.form, '查看原提取汇合任务 #original')
+  assert.deepEqual(shown, ['original'])
+  assert.equal(builds.mock.callCount(), 0)
+})
+
+test('原汇合点的新确认丢回执后，已有后继不算新受理，查回时不重新提交', async context => {
+  const { original, runs, shown, dialog, host, target, view } = resolverWorkspace(context)
+  runs.push(run('next', 'failed'))
+  let preview = restartPreview()
+  context.mock.method(api, 'resumePreview', async () => preview)
+  const latest = run('third', 'queued')
+  host.refresh = async () => { if (!runs.includes(latest)) runs.push(latest) }
+  const builds = context.mock.method(api, 'build', async () => { throw new ApiError(0, null) })
+
+  view.mount(target, original.run_id)
+  await settled()
+  clickUpload(target, '从原提取汇合点重新开始')
+  await settled()
+  await clickUpload(dialog.form, '确认外发并从原提取汇合点重新开始')
+  await settled()
+  assert.match(dialog.form.textContent, /受理结果仍待核实/)
+  assert.doesNotMatch(dialog.form.textContent, /确认外发|查看最新后继任务 #next/)
+
+  preview = resumePreview({ eligible: false, mode: 'unavailable', preview_digest: null, successor_run_id: 'third' })
+  await clickUpload(dialog.form, '查回受理结果')
+  await clickUpload(dialog.form, '查看最新后继任务 #third')
+  assert.deepEqual(shown, ['third'])
+  assert.equal(builds.mock.callCount(), 1)
 })
 
 function uploadHost(runs, current = null) {

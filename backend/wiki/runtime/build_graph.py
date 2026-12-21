@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Literal, Protocol, TypedDict, cast
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 
@@ -18,11 +19,14 @@ from ..domain.materials import PreparedRun
 from ..application.build_records import attempt_scope, record
 from ..domain.plan import Plan, PlanViolation, validate_plan
 from .build_funds import BuildFunds, MemoryBuildFunds
+from .extraction_reuse import resolver_restore
 from .files import RuntimeContext
 from .knowledge import KnowledgeWorker
 from .limits import BuildLimitReached, BuildLimits, BuildMeter, build_scope
 from .loop import ToolLoop, initial_messages
-from .protocol import ModelRequest, RuntimeFailure
+from .protocol import DeliveryStopped, ModelRequest, RuntimeFailure
+from ..model_route import BANK_EVAL
+from .prompts import product
 
 _LOG = logging.getLogger(__name__)
 _PHASES = {"extractor": "提取", "resolver": "解疑", "analyzer": "核查", "organizer": "整理"}
@@ -64,7 +68,7 @@ class _GraphProgress:
     running: set[asyncio.Task[None]] = field(default_factory=set)  # 在途角色，关闭派发时一并取消。
     started: set[tuple[str, str | None]] = field(default_factory=set)  # 实际启动过的任务，用于核对未派发项。
     completed: dict[str, list[str]] = field(default_factory=dict)  # 按角色记录成功批次，冻结后不接纳迟回。
-    resume_attempts: dict[tuple[str, str | None], int] = field(default_factory=dict)  # 仅离线核准的同次接续，值为继续执行的尝试号。
+    resume_attempts: dict[tuple[str, str | None], int] = field(default_factory=dict)  # 已核准的隔离接续尝试号。
     exhausted: dict[str, dict[str, str]] = field(default_factory=dict)  # 按角色与批次留存补跑耗尽后的最终原因。
 
     def close(self, message: str, *, fatal: bool, stage: StageTask) -> None:
@@ -101,8 +105,15 @@ def _stage_node(
     """每个批次是独立图节点。并发节点只登记各自结果，唯一汇合节点写检查点。"""
     phase, label = _PHASES[stage.agent], _stage_label(stage)
     key = (stage.agent, stage.batch)
-    saved = worker.saved if isinstance(worker, KnowledgeWorker) and stage.agent == "extractor" else None
-    reused = saved.completed.get(stage.batch) if saved is not None and stage.batch else None
+    saved = worker.saved if isinstance(worker, KnowledgeWorker) else None
+    overlay = worker.review_overlay if isinstance(worker, KnowledgeWorker) else None
+    local_organizer = bool(stage.agent == "organizer" and overlay and overlay.organized
+                           and (overlay.organized.sealed or overlay.organized.moves is not None))
+    managed_resolver = stage.agent == "resolver" and isinstance(worker, KnowledgeWorker)
+    reused = (saved.completed.get(stage.batch) if saved and stage.batch and stage.agent == "extractor"
+              else overlay.checks[stage.batch].result if overlay and stage.agent == "analyzer" and stage.attempt == 1
+              and stage.batch and stage.batch in overlay.checks else None)
+    prior_failures = overlay.failures.get(stage.batch, ()) if overlay and stage.agent == "analyzer" and stage.batch else ()
 
     def closed() -> bool:
         return stop.is_set() or progress.state["status"] != "candidate"
@@ -114,8 +125,9 @@ def _stage_node(
                 break
             task = replace(stage, attempt=number, analyzed=tuple(state["analyzed"]), failures=tuple(state["warnings"]))
             progress.stage = task
+            prior_failure = prior_failures[number - 1] if number <= len(prior_failures) else None
             try:
-                if reused is None:
+                if reused is None and not local_organizer and not managed_resolver and prior_failure is None:
                     await meter.before_attempt()
             except BuildLimitReached as limit:
                 if not closed():
@@ -131,11 +143,13 @@ def _stage_node(
             started = monotonic()
             attempt = number if stage.batch else None
             with attempt_scope(task):
-                message = (f"{label}本地核对已完成的提取，不请求模型。" if reused is not None
+                message = (f"{label}本地核对已完成的{phase}，不请求模型。" if reused is not None or local_organizer
                            else f"{label}开始第 {number} 次尝试。")
                 continuing = resumed == number == 1
                 if continuing:
                     message = f"{label}接续已派发的第 {number} 次尝试，保留中断前提交。"
+                if prior_failure is not None:
+                    message = f"{label}本地核对第 {number} 次失败记录，不请求模型。"
                 await emit(Progress(phase, message, stage.agent, stage.batch,
                                     attempt=attempt, batch_state="started" if attempt and not continuing else None))
                 # 等待事件提交期间可能已取消，预备启动不算一次实际角色派发。
@@ -152,17 +166,27 @@ def _stage_node(
                 try:
                     if not closed():
                         meter.checkpoint()
-                        if reused is not None and saved is not None:
-                            record("复用核对", phase=phase, source=saved.source, result=reused.model_dump(mode="json"))
+                        if prior_failure is not None and overlay and saved:
+                            record("本地核查失败", phase=phase, source=saved.source, segment_stamp=overlay.stamp)
+                            error = prior_failure
+                        elif local_organizer and overlay and saved:
+                            record("本地复验整理", phase=phase, source=saved.source, segment_stamp=overlay.stamp)
+                        elif reused is not None and saved is not None:
+                            if stage.agent == "analyzer" and overlay:
+                                record("复用核对", phase=phase, source=saved.source, segment_stamp=overlay.stamp,
+                                       result=reused.model_dump(mode="json"))
+                            else:
+                                record("复用核对", phase=phase, source=saved.source, result=reused.model_dump(mode="json"))
                         else:
                             record("接续派发" if continuing else "实际派发", phase=phase)
                         progress.started.add(key)
-                        work = asyncio.create_task(worker.execute(task, stop))
-                        progress.running.add(work)
-                        try:
-                            await work
-                        finally:
-                            progress.running.discard(work)
+                        if prior_failure is None:
+                            work = asyncio.create_task(worker.execute(task, stop))
+                            progress.running.add(work)
+                            try:
+                                await work
+                            finally:
+                                progress.running.discard(work)
                         meter.checkpoint()
                 except asyncio.CancelledError:
                     if not closed():
@@ -177,8 +201,11 @@ def _stage_node(
                     error = str(failure)
                     # 普通工具拒绝已由角色循环反馈给模型。传到调度层的权限故障涉及运行边界。
                     fatal = failure.code in ("CHANNEL_STOPPED", "SUBSCRIPTION_EXHAUSTED")
+                    if isinstance(failure, DeliveryStopped) and failure.uncertain:
+                        fatal = True
+                        record("送达终态未明", phase=phase)
                     recoverable = not fatal and failure.code not in ("FORBIDDEN", "CANCELLED")
-                    retry = retry and recoverable
+                    retry = retry and recoverable and not isinstance(failure, DeliveryStopped)
                 except Exception:
                     error = "阶段执行异常"
                 elapsed = round((monotonic() - started) * 1000)
@@ -199,12 +226,14 @@ def _stage_node(
                                         attempt=attempt, batch_state="succeeded" if attempt else None))
                     break
 
-                reason = f"{label}执行失败（{error}）。"
+                reason = prior_failure or f"{label}执行失败（{error}）。"
                 if retry:
                     progress.retry_errors[key] = reason
                 else:
                     progress.retry_errors.pop(key, None)
-                    if recoverable and stage.agent in ("extractor", "resolver", "analyzer"):
+                    if stage.agent == "resolver" and not BANK_EVAL:
+                        progress.close(reason, fatal=True, stage=task)
+                    elif recoverable and stage.agent in ("extractor", "resolver", "analyzer"):
                         if stage.batch is not None:
                             progress.exhausted.setdefault(stage.agent, {})[stage.batch] = reason
                         if stage.agent == "extractor":
@@ -215,7 +244,7 @@ def _stage_node(
                         fatal |= stage.agent == "extractor" or (
                             stage.agent == "analyzer" and not progress.state["analyzed"])
                         progress.close(reason, fatal=fatal, stage=task)
-                record("尝试失败", phase=phase, reason=reason, retry=retry)
+                record("尝试失败", phase=phase, reason=reason, retry=retry, recoverable=recoverable)
                 await emit(Progress(phase, reason, stage.agent, stage.batch, elapsed,
                                     attempt=attempt, batch_state="failed" if attempt else None))
                 if not retry:
@@ -252,25 +281,27 @@ def _barrier(agent: str, inputs: tuple[str, ...], progress: _GraphProgress, stop
 class BuildGraph:
     def __init__(
         self, loop: ToolLoop, *, limits: BuildLimits = BuildLimits(), funds: BuildFunds | None = None,
-        retry_from: Path | None = None,
+        retry_from: Path | None = None, subscription_metered: bool = False, batch_parallelism: int | None = None,
     ) -> None:
+        self._batch_parallelism = batch_parallelism  # 限制已进入图节点的活动批次，防止过多批次排队。
         self._loop = loop  # 由服务注入指定模型的工具循环，规划只使用无工具生成。
         self._limits = limits  # 单次运行的安全时限和显式附加上限。
         self._retry_from = retry_from  # 只由启动隔离复测的本机进程指定，模型和网页都不能传入路径。
-        self._funds = funds if funds is not None else MemoryBuildFunds()  # 构建工作共享的累计费用账本。
+        self._subscription_metered = subscription_metered  # 由独立网页入口确认订阅保护后注入。
+        self._funds = None if subscription_metered else (funds if funds is not None else MemoryBuildFunds())
+        self._planner_system = product.PLANNER_SYSTEM if loop.general_materials and not BANK_EVAL else _PLANNER_SYSTEM
 
-    @staticmethod
-    def _planning_task(run: PreparedRun) -> str:
+    def _planning_task(self, run: PreparedRun) -> str:
         return json.dumps({
-            "任务": _PLANNING_TASK,
+            "任务": product.PLANNING_TASK if self._loop.general_materials and not BANK_EVAL else _PLANNING_TASK,
             "batches": [{"batch_id": b.batch_id, "path": f"batches/{b.batch_id}/"} for b in run.batches],
         }, ensure_ascii=False, separators=(",", ":"))
 
     def check_manifest(self, run: PreparedRun) -> None:
         """受理前在本地检查规划报文和批次数对应的最少请求。"""
-        if self._retry_from is not None:
+        if self._retry_from is not None or run.resume_run_id is not None:
             return  # 复测不发送规划请求，实际请求逐次受同一计量器限制。
-        messages = initial_messages(_PLANNER_SYSTEM, self._planning_task(run))
+        messages = initial_messages(self._planner_system, self._planning_task(run))
         if not self._loop.fits_context(ModelRequest("builder", tuple(messages))):
             raise ValueError("正文片段过多，完整规划清单超出模型请求字节上限。请减少本次选入的资料或行段。")
         # 每批至少各需一次提取和核查，规划和整理各需一次。空疑问队列可由程序直接完成。
@@ -282,7 +313,7 @@ class BuildGraph:
         self, run: PreparedRun, worker: StageWorker, emit: EventSink, stop: Event,
         *, finish_usage: UsageSink | None = None,
     ) -> GraphResult:
-        meter = BuildMeter(self._limits, funds=self._funds)
+        meter = BuildMeter(self._limits, funds=self._funds, subscription_metered=self._subscription_metered)
         progress = _GraphProgress(meter)
 
         async def sampled_emit(event: Progress) -> None:
@@ -342,32 +373,60 @@ class BuildGraph:
     ) -> GraphResult:
         if stop.is_set():
             return GraphResult("cancelled")
-        message = "正在核对原计划和提取档案。" if self._retry_from is not None else "正在按本轮批次生成构建计划。"
+        if run.resume_run_id is not None and not self._loop.private_build:
+            return GraphResult("failed", ("当前入口未授权续接，未读取旧档。",))
+        if run.resume_stage == "resolver" and not (run.resume_run_id and run.resume_baseline):
+            return GraphResult("failed", ("缺少已确认的提取汇合证据，未自动重建。",))
+        source = self._retry_from
+        if run.resume_run_id is not None:
+            if (not isinstance(worker, KnowledgeWorker) or worker.resume_root is None
+                    or worker.resume_root.name != run.resume_run_id or source is not None):
+                return GraphResult("failed", ("续接任务归属未核实，未自动重建。",))
+            source = None if run.planning_required else worker.resume_root
+        message = "正在核对原计划和提取档案。" if source is not None else "正在按本轮批次生成构建计划。"
         await emit(Progress("规划", message, "builder"))
         if stop.is_set():
             return GraphResult("cancelled")
         try:
-            if self._retry_from is not None:
+            if run.validated_plan is not None and source is not None:
+                plan = validate_plan(run.validated_plan, tuple(b.batch_id for b in run.batches))
+                elapsed = 0
+                record("规划通过", source=source.name, plan=plan.as_payload(), fresh_extraction=True)
+            elif source is not None:
                 if not isinstance(worker, KnowledgeWorker):
                     raise PlanViolation("此执行器无法复核提取档案。")
                 try:
-                    saved = worker.restore_extraction(self._retry_from)
+                    with resolver_restore(run if run.resume_stage == "resolver" else None):
+                        saved = await asyncio.to_thread(worker.restore_extraction, source)
                 except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeFailure):
                     raise PlanViolation("提取档案不完整或与新任务不一致，未自动重建。") from None
+                if run.resume_stage == "extractor" and saved.baseline != run.resume_baseline:
+                    raise PlanViolation("提取依据与预览不一致。")
+                if run.resume_stage == "resolver":
+                    if set(saved.completed) != {b.batch_id for b in run.batches} or saved.baseline != run.resume_baseline:
+                        raise PlanViolation("汇合点与预览不一致，未自动重建。")
+                    record("汇合复原", source=saved.source, baseline=saved.baseline, origins=saved.origins,
+                           join_seq=saved.join_seq, isolated=saved.isolated, views=saved.views)
                 plan, elapsed = saved.plan, 0
+                await emit(Progress("规划", f"已复用 {len(saved.completed)} 个成功批次，"
+                                    f"剩余 {len(run.batches) - len(saved.completed)} 批待提取。", "builder"))
                 record("规划通过", source=saved.source, plan=plan.as_payload())
             else:
                 meter.check_next()
                 with attempt_scope(None):
                     generated = await self._loop.generate(
                         RuntimeContext("builder", run.run_id, True),
-                        system=_PLANNER_SYSTEM,
+                        system=self._planner_system,
                         task=self._planning_task(run),
                         stop=stop,
                     )
                 plan = validate_plan(generated.text, tuple(batch.batch_id for batch in run.batches))
                 elapsed = generated.request.elapsed_ms
-                record("规划通过", output=generated.text, plan=plan.as_payload())
+                if run.planning_required:
+                    record("规划通过", source=run.resume_run_id, output=generated.text,
+                           plan=plan.as_payload(), fresh_extraction=True)
+                else:
+                    record("规划通过", output=generated.text, plan=plan.as_payload())
             meter.checkpoint()
         except BuildLimitReached:
             raise
@@ -397,9 +456,8 @@ class BuildGraph:
             meter.checkpoint()
         return GraphResult(state["status"], failures, analyzed, tuple(state["warnings"]))
 
-    @staticmethod
     async def _run_plan(
-        plan: Plan, run_id: str, worker: StageWorker, emit: EventSink, stop: Event,
+        self, plan: Plan, run_id: str, worker: StageWorker, emit: EventSink, stop: Event,
         meter: BuildMeter, progress: _GraphProgress,
     ) -> _GraphState:
         workflow = StateGraph(_GraphState)
@@ -432,10 +490,13 @@ class BuildGraph:
                 graph = workflow.compile(checkpointer=checkpointer)
                 initial = _initial_state()
                 initial["analyzed"] = list(progress.state["analyzed"])  # 仅独立接续已通过核查的原图有初值。
-                state = await graph.ainvoke(initial, config={
+                config: RunnableConfig = {
                     "configurable": {"thread_id": run_id},
                     "recursion_limit": len(plan.steps) * 3 + 2,
-                }, durability="sync")
+                }
+                if self._batch_parallelism is not None:
+                    config["max_concurrency"] = self._batch_parallelism
+                state = await graph.ainvoke(initial, config=config, durability="sync")
             return cast(_GraphState, state)
         finally:
             for stage in dispatch:

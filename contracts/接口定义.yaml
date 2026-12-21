@@ -138,6 +138,35 @@ paths:
           multipart/form-data:
             schema:
               $ref: '#/components/schemas/Build'
+  /runs/{run_id}/resume-preview:
+    get:
+      summary: 核对本库失败任务的续接位置、提取汇合证据与后继状态
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        description: 当前查阅的构建任务编号，已执行的后继引导至原提取汇合任务
+        schema: {type: string, pattern: '^r-[0-9a-f]{32}$'}
+      - name: X-Library-Id
+        in: header
+        required: true
+        description: 目标知识库编号
+        schema: {type: string, minLength: 1}
+      responses:
+        '200':
+          description: 只读预览，含允许确认条件或阻断原因
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumePreview'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '422':
+          $ref: '#/components/responses/E422'
+        '500':
+          $ref: '#/components/responses/E500'
   /runs/{run_id}:
     get:
       summary: 读取构建快照、原始资料清单及报告
@@ -1484,7 +1513,7 @@ components:
       description: 可用的内置案例
     Build:
       type: object
-      description: 确认资料并启动全量构建
+      description: 确认资料并启动构建或从提取、集中解疑位置续接
       additionalProperties: false
       properties:
         confirmed:
@@ -1495,6 +1524,18 @@ components:
           type: string
           minLength: 1
           description: 内置样例编号，与旧版本互斥
+        resume_run_id:
+          type: string
+          pattern: '^r-[0-9a-f]{32}$'
+          description: 专用网页同库原任务编号
+        resume_stage:
+          type: string
+          enum: [resolver, extractor]
+          description: 预览后明确目标库，resolver（解疑及后续）或 extractor（规划和提取），旧提取入口可省略
+        preview_digest:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 确认时回传的服务端预览摘要，绑定原汇合点、最近后继及本次动作
         base_run_id:
           type: string
           minLength: 1
@@ -1520,6 +1561,8 @@ components:
       required:
       - confirmed
       oneOf:
+      - required:
+        - resume_run_id
       - required:
         - sample_id
         not:
@@ -1547,6 +1590,23 @@ components:
           - required:
             - sample_id
       allOf:
+      - if:
+          anyOf:
+          - required: [resume_stage]
+          - required: [preview_digest]
+        then:
+          required: [resume_run_id, resume_stage, preview_digest]
+          not:
+            required: [version_name]
+      - if:
+          required: [resume_run_id]
+        then:
+          not:
+            anyOf:
+            - required: [files]
+            - required: [base_run_id]
+            - required: [sample_id]
+            - required: [keep_ids]
       - if:
           required:
           - keep_ids
@@ -2000,6 +2060,141 @@ components:
       - failures
       - issues
       - checks
+    ResumePreview:
+      type: object
+      description: 仅本地核对同库续接条件，预览不占用构建名额
+      additionalProperties: false
+      properties:
+        eligible:
+          type: boolean
+          description: 是否允许人工确认
+        mode:
+          type: string
+          enum: [extractor, resolver, resolver_restart, unavailable]
+          description: extractor（继续提取）、resolver（从集中解疑续接）、resolver_restart（从原提取汇合点重新开始）或 unavailable（不可确认）
+        reasons:
+          type: array
+          items: {type: string}
+          description: 阻断原因或历史档案提示
+        resume_run_id:
+          type: string
+          description: 续接来源编号；不允许从后继确认时指向同库原提取汇合任务
+        resume_stage:
+          type: string
+          enum: [resolver, extractor]
+          description: 解疑或提取入口
+        preview_digest:
+          type: [string, 'null']
+          pattern: '^[a-f0-9]{64}$'
+          description: 绑定本次阶段及任务的确认摘要，无法确认或旧提取预览时为空
+        planning_required:
+          type: boolean
+          description: 规划和提取续接时，是否尚未取得有效计划，需另发规划请求
+        successor_run_id:
+          type: [string, 'null']
+          description: 已受理后继任务编号，无后继时为空
+        executed_stages:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [resolver, analyzer, organizer]}
+          description: 最近后继已进入的阶段，resolver（集中解疑）、analyzer（核查）、organizer（全库整理）；旧模式为空列表
+        local_publish:
+          type: boolean
+          description: 仅已核实整理交付、旧请求终态及全部核查时返回真。本次只在本机复验并登记，不请求模型，待执行阶段为空。
+        restart_stages:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [resolver, analyzer, organizer]}
+          description: 本次还需发起的阶段，按 resolver（集中解疑）、analyzer（核查）、organizer（全库整理）的顺序给出连续尾段，已核实的阶段省略，核查仅补待查批次。旧模式为空列表
+        delivery_status:
+          type: [string, 'null']
+          enum: [confirmed, uncertain, null]
+          description: 旧请求送达终态 confirmed（已核实）或 uncertain（未明）；旧模式为空
+        source_documents:
+          type: [integer, 'null']
+          minimum: 0
+          description: 原件数，缺证时为空
+        reused_batches:
+          type: [integer, 'null']
+          minimum: 0
+          description: 复用提取批数，缺证时为空
+        frozen_issues:
+          type: [integer, 'null']
+          minimum: 0
+          description: 冻结疑问数，缺证时为空
+        isolated_changes:
+          type: [integer, 'null']
+          minimum: 0
+          description: 隔离改动数，缺证时为空
+        derived_views:
+          type: [integer, 'null']
+          minimum: 0
+          description: 重建派生视图数，缺证时为空
+        pending_checks:
+          type: [integer, 'null']
+          minimum: 0
+          description: 待核查批数，缺证时为空
+      required: [eligible, mode, reasons, resume_run_id, resume_stage, preview_digest, successor_run_id,
+                 executed_stages, restart_stages, delivery_status, source_documents, reused_batches, frozen_issues,
+                 isolated_changes, derived_views, pending_checks]
+    HistorySegment:
+      type: object
+      additionalProperties: false
+      description: 同库实际任务的一段，复用不重复计量
+      properties:
+        run_id:
+          type: string
+          description: 本段任务编号
+        status:
+          type: string
+          description: 本段实际状态
+        elapsed_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 本段时长毫秒，缺证时为空
+        requests:
+          type: [integer, 'null']
+          minimum: 0
+          description: 实发请求数，缺证时为空
+        input_tokens:
+          type: [integer, 'null']
+          minimum: 0
+          description: 输入词元，缺证时为空
+        output_tokens:
+          type: [integer, 'null']
+          minimum: 0
+          description: 输出词元，缺证时为空
+      required: [run_id, status, elapsed_ms, requests, input_tokens, output_tokens]
+    BuildHistory:
+      type: object
+      additionalProperties: false
+      description: 同库续接链计时与缺口
+      properties:
+        segments:
+          type: array
+          items: {$ref: '#/components/schemas/HistorySegment'}
+          description: 各段实际用量
+        gaps:
+          type: array
+          items: {type: string}
+          description: 历史记录缺口
+        elapsed_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 经过时间毫秒，缺证时为空
+        active_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 运行时间并集毫秒，缺证时为空
+        gap_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 间隔毫秒，缺证时为空
+        model_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 模型请求区间并集毫秒，缺证时为空
+      required: [segments, gaps, elapsed_ms, active_ms, gap_ms, model_ms]
     RunDetail:
       type: object
       description: 进度快照及历史详情
@@ -2037,6 +2232,43 @@ components:
           type: integer
           minimum: 0
           description: 快照最后序号，尚无事件为零
+        resume_run_id:
+          type: string
+          description: 本段所用原任务编号
+        successor_run_id:
+          type: string
+          description: 最新后继编号
+        resume_stage:
+          type: string
+          enum: [resolver, extractor]
+          description: 本次从解疑或提取续接
+        history:
+          $ref: '#/components/schemas/BuildHistory'
+          description: 同库续接链时间与用量
+        source_documents:
+          type: [integer, 'null']
+          minimum: 0
+          description: 原件数，缺证时为空
+        reused_batches:
+          type: [integer, 'null']
+          minimum: 0
+          description: 复用提取批数，缺证时为空
+        frozen_issues:
+          type: [integer, 'null']
+          minimum: 0
+          description: 冻结疑问数，缺证时为空
+        isolated_changes:
+          type: [integer, 'null']
+          minimum: 0
+          description: 隔离改动数，缺证时为空
+        derived_views:
+          type: [integer, 'null']
+          minimum: 0
+          description: 重建派生视图数，缺证时为空
+        pending_checks:
+          type: [integer, 'null']
+          minimum: 0
+          description: 待核查批数，缺证时为空
       required:
       - run
       - documents

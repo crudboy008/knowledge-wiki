@@ -6,11 +6,12 @@ from copy import deepcopy
 
 from ..domain.materials import PreparedRun
 from ..domain.plan import validate_plan
+from ..model_route import BANK_EVAL
 from .build_ports import Progress
 from .build_records import RecordSink
 
 _PHASE = {"extractor": "提取", "resolver": "解疑", "analyzer": "核查", "organizer": "整理"}
-_STATES = {"实际派发": "started", "复用核对": "started", "尝试失败": "failed", "尝试完成": "succeeded", "尝试中断": "interrupted"}
+_STATES = {"本地复验整理": "started", "本地核查失败": "started", "实际派发": "started", "复用核对": "started", "尝试失败": "failed", "尝试完成": "succeeded", "尝试中断": "interrupted"}
 
 
 class BuildTrail:
@@ -116,7 +117,7 @@ class BuildTrail:
                     return False
                 for target in targets:
                     last = states.get(target)
-                    if not (last and (last[1] == "succeeded" or step.agent == "resolver" and last == (1, "failed")
+                    if not (last and (last[1] == "succeeded" or BANK_EVAL and step.agent == "resolver" and last == (1, "failed")
                                       or step.agent == "analyzer" and last == (2, "failed"))):
                         return False
                 if step.agent == "analyzer" and (not done or tuple(done) != analyzed):
@@ -136,11 +137,24 @@ class BuildTrail:
                 source = self._rows[0][1].get("source")
                 fragments = next((b.fragments for b in run.batches if b.batch_id == batch), ())
                 if (not isinstance(source, str) or source == run.run_id or row.get("source") != source
-                        or step.agent != "extractor" or attempt != 1 or not isinstance(result, dict)
+                        or (step.agent != "extractor" and not (
+                            step.agent == "analyzer" and batch in run.resumed_checks and run.segment_stamp
+                            and row.get("segment_stamp") == run.segment_stamp))
+                        or attempt != 1 or not isinstance(result, dict)
                         or not isinstance(result.get("fragments"), list)
                         or sorted(result["fragments"]) != sorted(f.fragment_id for f in fragments)):
                     return False
-            if kind in ("实际派发", "复用核对"):
+            if kind == "本地复验整理" and (
+                step.agent != "organizer" or not run.segment_stamp or run.segment_stamp != row.get("segment_stamp")
+                or row.get("source") != run.resume_run_id or not run.resumed_checks
+            ):
+                return False
+            if kind == "本地核查失败" and (
+                step.agent != "analyzer" or batch in run.resumed_checks or not run.segment_stamp
+                or row.get("segment_stamp") != run.segment_stamp or row.get("source") != run.resume_run_id
+            ):
+                return False
+            if kind in ("实际派发", "复用核对", "本地复验整理", "本地核查失败"):
                 if attempt == 1:
                     dispatched.append(batch)
                 if not (previous is None and attempt == 1 or

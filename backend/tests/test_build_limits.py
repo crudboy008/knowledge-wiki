@@ -281,7 +281,7 @@ class BuildLimitsTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_failures_charge_only_actual_attempts_including_organizer(self) -> None:
         run = _prepared()
         second = run.batches[1].batch_id
-        for agent, batch, counts in (("resolver", None, (1, 3, 1, 3, 1)), ("analyzer", second, (1, 3, 1, 4, 1))):
+        for agent, batch, counts in (("resolver", None, (1, 3, 1, 0, 0)), ("analyzer", second, (1, 3, 1, 4, 1))):
             with self.subTest(agent=agent):
                 async def behavior(stage: StageTask, stop: asyncio.Event) -> None:
                     if stage.agent == agent and stage.batch == batch:
@@ -292,11 +292,16 @@ class BuildLimitsTests(unittest.IsolatedAsyncioTestCase):
                 result = await BuildGraph(ToolLoop(_Planner(run))).run(
                     run, _Worker(behavior), events.emit, asyncio.Event(), finish_usage=usage.append,
                 )
-                self.assertEqual(result.status, "candidate")
-                self.assertEqual(result.failures, ())
                 failures = [e.message for e in events if (e.agent, e.batch) == (agent, batch) and "执行失败" in e.message]
-                self.assertEqual(result.warnings, (failures[-1],))
-                self.assertEqual(events[-1].agent, "organizer")
+                if agent == "resolver":
+                    self.assertEqual(result.status, "failed")
+                    self.assertTrue(result.failures)
+                    self.assertFalse(any(e.agent in ("analyzer", "organizer") for e in events))
+                else:
+                    self.assertEqual(result.status, "candidate")
+                    self.assertEqual(result.failures, ())
+                    self.assertEqual(result.warnings, (failures[-1],))
+                    self.assertEqual(events[-1].agent, "organizer")
                 self.assertEqual(len(usage), 1)
                 self.assertEqual(tuple(row.requests for row in usage[0].roles), counts)
                 event_usage = events[-1].usage

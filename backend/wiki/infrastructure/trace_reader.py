@@ -428,8 +428,9 @@ _VIEWS = {"batches": _batch_items, "documents": _document_items, "segments": _do
 
 
 class TraceReader:
-    def __init__(self, store: KnowledgeStore) -> None:
+    def __init__(self, store: KnowledgeStore, *, max_file_bytes: int | None = None) -> None:
         self._store = store  # 与当前服务共用的构建登记库，不对档案写入。
+        self._max_file_bytes = max_file_bytes  # 私用独立服务可指定扫描总字节上限。
         self._lock = Lock()  # 并行请求共享已构建索引，不重复扫描大档案。
         self._cache: OrderedDict[tuple[Path, int, int, int, tuple[tuple[str, str], ...]], TraceIndex] = OrderedDict()
 
@@ -439,7 +440,7 @@ class TraceReader:
         with self._lock:
             if key not in self._cache:
                 pages = self._store.trace_page_digests(run_id) if "pages.json" in files else {}
-                self._cache[key] = load_index(root, run_id, {**files, **pages})
+                self._cache[key] = load_index(root, run_id, {**files, **pages}, max_file_bytes=self._max_file_bytes)
                 if len(self._cache) > 2:
                     self._cache.popitem(last=False)
             self._cache.move_to_end(key)

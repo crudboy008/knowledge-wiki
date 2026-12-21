@@ -7,26 +7,38 @@ import json
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
+from difflib import SequenceMatcher
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..infrastructure.review_resume import RestoredReview
 
 from ..application.build_ports import CandidateAudit, EventSink, Progress, Stage, StageTask
 from ..application.build_records import record
 from ..domain.materials import PreparedRun, digest
+from ..model_route import BANK_EVAL
+from .prompts import product
 from ..domain.preparation import text_lines
-from .extraction_reuse import SavedExtraction, load_extraction
-from .files import Document, Evidence, FileTools, Fragment, Issue, Page, PageSnapshot, RuntimeContext, Span
+from .extraction_reuse import EMPTY_RESOLUTION_COMPLETE, SavedExtraction, load_extraction
+from .files import _BATCH_READ_GAP_LIMIT
+from .files import Document, Evidence, FileTools, Fragment, Issue, Page, PageSnapshot, QuestionDraft, RuntimeContext, Span
 from .knowledge_editor import IDENTIFIER, KnowledgeEditor, path_for
-from .knowledge_files import CandidateFiles, read_bytes
+from .knowledge_files import CandidateFiles, QuestionDraftFiles, read_bytes
 from .knowledge_pages import (
     candidate_bytes, initial_pages, issue_summaries, manifest, redirect_issue_resolutions, render_pages, snapshot_bytes,
     pending_links, observed_splits, legacy_render_pages, unlocatable_resolutions,
 )
+from .resolution_round import freeze
+from .operation_journal import stage as stage_operation
+from .resolution_workspace import ResolutionIsolationFailure, project_resolution
 from .loop import BUILD_TOOL_TITLES, BuildToolFailure, ToolLoop, ToolStallFailure
 from .batch_diagnostic import BatchDiagnostic, BatchDraftFailure
 from .limits import current_meter
-from .prompts.knowledge import SYSTEM
-from .protocol import RejectedModelReply, Role, RuntimeFailure
+from .prompts.knowledge import SYSTEM, general_prompt
+from .protocol import JsonObject, RejectedModelReply, Role, RuntimeFailure
 from .restore_resolved import OrganizerHandoff, load_resolved
+from .review_checkpoint import ReviewProof, ReviewRead, stale_reads
 from .schema import AnalyzerResult, ExtractorResult, RESULTS
 
 _STAGE_TITLE = {"extractor": "提取", "resolver": "解疑", "analyzer": "核查", "organizer": "整理"}
@@ -37,15 +49,44 @@ _GUIDE_WRITERS: frozenset[Role] = frozenset(("analyzer", "organizer"))
 class _SharedAttempt:
     def __init__(self, worker: KnowledgeWorker) -> None:
         self.worker = worker  # 所属构建唯一候选区。
+        self.review_reads: list[ReviewRead] = []  # 只保留实际交付给角色的行段摘要。
         self._observed_pages: set[tuple[str, int, Span]] = set()  # 已归档的模型候选页查读位置和修订号。
         self._observed_issues: set[tuple[str, int]] = set()  # 已归档的疑问编号和修订号。
+        self.resolving = False  # 仅新版集中解疑使用独立正文工作区。
+        self.resolver_pages: dict[str, PageSnapshot] = {}  # 按页保存角色现行工作正文。
+        self.resolver_revisions: dict[str, int] = {}  # 与正式候选修订分开，绑定角色实际查读。
+        self.resolver_origins: dict[str, tuple[int | None, ...]] = {}  # 正文逐行来源，空值代表进入解疑前已有。
+        self.resolver_sequence = 0  # 本次集中解疑工作区的单调修改序号。
+        self.resolver_submissions: dict[str, int] = {}  # 每个疑问的最后生效提交序号。
+        self.resolver_page_submissions: dict[str, int] = {}  # 每页前一个有效提交序号，与工作修改序号区分。
         self.active = True  # 失败或完成后立刻关闭写权限。
 
     def pages(self) -> tuple[Page, ...]:
+        if self.resolving:
+            return self.worker._authorized_pages(self.resolver_pages, self.resolver_revisions)
         return self.worker._authorized_pages()
 
     def issues(self) -> tuple[Issue, ...]:
         return tuple(self.worker._issues.values())
+
+    def issue_revision(self, issue_id: str) -> int:
+        return self.worker._issue_revisions.get(issue_id, 0)
+
+    def question_draft(self, path: str) -> QuestionDraft:
+        if not self.active or self.worker._unsafe:
+            raise RuntimeFailure("FORBIDDEN")
+        return self.worker._drafts.get(path)
+
+    def save_question_draft(
+        self, path: str, expected: int, content: str | None, call_id: str | None,
+    ) -> QuestionDraft:
+        if not self.active or self.worker._unsafe:
+            raise RuntimeFailure("FORBIDDEN")
+        try:
+            return self.worker._drafts.save(path, expected, content, call_id)
+        except (OSError, UnicodeError):
+            self.worker._unsafe = True
+            raise RuntimeFailure("FORBIDDEN") from None
 
     def observe(self, page: Page, span: Span, lines: tuple[str, ...], call_id: str | None) -> None:
         key = (page.info.id, page.revision, span)
@@ -53,6 +94,27 @@ class _SharedAttempt:
             record("读入候选页修订", page_id=page.info.id, revision=page.revision, start=span.start, end=span.end,
                    call_id=call_id)
             self._observed_pages.add(key)
+            self.review_reads.append(ReviewRead.capture(page.info.id, page.revision, span, lines,
+                                                        page.evidence, page.source_doc_id))
+
+    def review_gaps(self) -> tuple[tuple[str, Span], ...]:
+        """只提示仍可原位重读的失效区间。仅在本次核查提交前核对。"""
+        result: list[tuple[str, Span]] = []
+        pages = self.worker._pages
+        for item in stale_reads(tuple(self.review_reads), pages):
+            page = pages.get(item.key)
+            if page is None:
+                continue
+            if (item.key == "_index" and page.info.category == "index" and page.lines
+                    and not page.evidence and page.source_doc_id is None and item.end > len(page.lines)):
+                result.append((item.key, Span(1, len(page.lines))))
+            elif 1 <= item.start <= item.end <= len(page.lines):
+                result.append((item.key, Span(item.start, item.end)))
+            else:
+                continue
+            if len(result) >= _BATCH_READ_GAP_LIMIT:
+                break
+        return tuple(dict.fromkeys(result))
 
     def observe_issue(self, issue: Issue, call_id: str | None) -> None:
         revision = self.worker._issue_revisions.get(issue.id, 1)
@@ -61,15 +123,129 @@ class _SharedAttempt:
             record("读入构建疑问修订", issue_id=issue.id, revision=revision, call_id=call_id)
             self._observed_issues.add(key)
 
+    def dependencies(self) -> dict[str, object]:
+        return {"pages": sorted((key, revision, span.start, span.end)
+                                for key, revision, span in self._observed_pages),
+                "issues": sorted(self._observed_issues)}
+
     def commit(
         self, pages: tuple[PageSnapshot, ...], removed: tuple[str, ...], issues: tuple[Issue, ...],
         operation: str, call_id: str | None,
     ) -> None:
         if not self.active or self.worker._unsafe:
             raise RuntimeFailure("FORBIDDEN")
+        if self.resolving:
+            if removed or issues:
+                raise RuntimeFailure("FORBIDDEN")
+            for page in pages:
+                self._stage_resolution_page(page, operation, call_id)
+            return
         following: dict[str, PageSnapshot | None] = {key: None for key in removed}
         following.update((item.info.id, item) for item in pages)
-        self.worker._commit(following, {item.id: item for item in issues}, operation, call_id)
+        self.worker._commit(following, {item.id: item for item in issues}, operation, call_id, self.dependencies())
+
+    def _stage_resolution_page(self, page: PageSnapshot, operation: str, call_id: str | None) -> None:
+        from .archive import current_call
+
+        key = page.info.id
+        previous = self.resolver_pages.get(key, self.worker._pages.get(key))
+        if previous == page:
+            return
+        old_revision = self.resolver_revisions.get(key, self.worker._revisions.get(key, 0))
+        before, after = (snapshot_bytes(previous) if previous is not None else None), snapshot_bytes(page)
+        self.resolver_sequence += 1
+        call_id = call_id or current_call.get()
+        try:
+            record("解疑暂存文件变更", sequence=self.resolver_sequence, call_id=call_id, operation=operation,
+                   path=f"wiki/{path_for(page.info, page.source_doc_id).as_posix()}", before_revision=old_revision,
+                   after_revision=old_revision + 1, before=None if before is None else before.decode(), after=after.decode(),
+                   before_sha256=None if before is None else digest(before), after_sha256=digest(after))
+        except (OSError, UnicodeError):
+            self.worker._unsafe = True
+            raise ResolutionIsolationFailure() from None
+        self.resolver_pages[key] = page
+        self.resolver_revisions[key] = old_revision + 1
+        prior_lines = previous.lines if previous is not None else ()
+        previous_origins = self.resolver_origins.get(key, (None,) * len(prior_lines))
+        origins: list[int | None] = [self.resolver_sequence] * len(page.lines)
+        for old_start, new_start, size in SequenceMatcher(None, prior_lines, page.lines, autojunk=False).get_matching_blocks():
+            origins[new_start:new_start + size] = previous_origins[old_start:old_start + size]
+        self.resolver_origins[key] = tuple(origins)
+
+    def submit_resolution(self, issue: Issue, rows: tuple[int, ...], proofs: list[JsonObject]) -> None:
+        from .archive import current_call
+
+        if not self.active or not self.resolving or self.worker._unsafe:
+            raise RuntimeFailure("FORBIDDEN")
+        worker = self.worker
+        changes: dict[str, PageSnapshot | None] = {}
+        revisions: list[dict[str, object]] = []
+        try:
+            if issue.target is not None and issue.target in self.resolver_pages:
+                key = issue.target
+                before = worker._pages.get(key)
+                working = self.resolver_pages[key]
+                after = project_resolution(before, working, rows, set(worker._pages) | {key})
+                if after != before:
+                    changes[key] = after
+                    old = snapshot_bytes(before) if before is not None else None
+                    new = snapshot_bytes(after)
+                    work_origins = self.resolver_origins[key]
+                    origins = {line: seq for line, seq in zip(working.lines, work_origins, strict=True) if seq is not None}
+                    relevant_changes = {origins[line] for line in after.lines if line in origins
+                                        and (before is None or line not in before.lines)}
+                    prior_lines = before.lines if before is not None else ()
+                    edits = [{"start": left + 1, "before": prior_lines[left:right], "after": after.lines[start:end]}
+                             for tag, left, right, start, end in SequenceMatcher(
+                                 None, prior_lines, after.lines, autojunk=False,
+                             ).get_opcodes() if tag != "equal"]
+                    revisions.append({"page_id": key, "path": f"wiki/{path_for(after.info, after.source_doc_id).as_posix()}",
+                                      "before_revision": worker._revisions.get(key, 0),
+                                      "after_revision": worker._revisions.get(key, 0) + 1,
+                                      "work_revision": self.resolver_revisions[key],
+                                      "work_sequences": sorted(relevant_changes),
+                                      "previous_submission": self.resolver_page_submissions.get(key),
+                                      "before_sha256": None if old is None else digest(old), "after_sha256": digest(new),
+                                      "edits": edits})
+            candidate = {**worker._pages, **{key: page for key, page in changes.items() if page is not None}}
+            issues = {item.id: item for item in worker._issues.values() if item.target in changes}
+            issues[issue.id] = issue
+            if unlocatable_resolutions(candidate, issues):
+                raise ResolutionIsolationFailure()
+            previous = worker._issues[issue.id]
+            issue_revision = worker._issue_revisions.get(issue.id, 1)
+            call_id = current_call.get()
+            worker._commit(changes, {issue.id: issue}, "解疑处置生效", call_id, self.dependencies(),
+                           {"rows": rows, "proofs": proofs, "changes": revisions, "sequence": self.resolver_sequence + 1})
+            self.resolver_sequence += 1
+            record("解疑逐问提交", issue_id=issue.id, sequence=self.resolver_sequence, call_id=call_id,
+                   before_revision=issue_revision, after_revision=issue_revision + 1,
+                   previous_submission=self.resolver_submissions.get(issue.id), before=previous.payload(),
+                   result=issue.payload(), rows=rows, facts=issue.resolution_facts, trace=issue.resolution_trace,
+                   proofs=proofs, changes=revisions)
+            self.resolver_submissions[issue.id] = self.resolver_sequence
+            for key in changes:
+                self.resolver_page_submissions[key] = self.resolver_sequence
+        except (OSError, UnicodeError, RuntimeFailure):
+            worker._unsafe = True
+            raise ResolutionIsolationFailure() from None
+
+    def finish_resolution(self, groups: dict[str, list[str]]) -> None:
+        worker = self.worker
+        if unlocatable_resolutions({**worker._pages, **self.resolver_pages}, worker._issues):
+            raise RuntimeFailure("INVALID_RESULT")
+        try:
+            worker._commit(self.resolver_pages, {}, "解疑成功交付正文", reads=self.dependencies())
+            record("解疑完成实核", groups=groups)
+        except (OSError, UnicodeError, RuntimeFailure):
+            worker._unsafe = True
+            raise ResolutionIsolationFailure() from None
+
+    def discard_resolution(self) -> None:
+        isolated = [key for key, page in self.resolver_pages.items() if self.worker._pages.get(key) != page]
+        if isolated:
+            record("隔离解疑未交付文件", page_ids=sorted(isolated),
+                   work_revisions={key: self.resolver_revisions[key] for key in isolated})
 
 
 class KnowledgeWorker:
@@ -78,6 +254,8 @@ class KnowledgeWorker:
     _public_file_tools = True
 
     def __init__(self, loop: ToolLoop, run: PreparedRun, raw_root: Path, wiki_root: Path, emit: EventSink) -> None:
+        from .build_files import fragment_file_key
+
         self._loop = loop  # 角色使用已注入的运行时模型适配器。
         self._run = run  # 外发确认后的本次构建快照。
         self._raw_root = raw_root.absolute()  # 本次中文标准文本的受控根目录。
@@ -91,11 +269,13 @@ class KnowledgeWorker:
         self._issue_revisions: dict[str, int] = {}  # 每个已提交的共享疑问修订号。
         self._pages: dict[str, PageSnapshot] = {}  # 已写盘并回读的候选快照。
         self._issues: dict[str, Issue] = {}  # 成功合入的疑问，按发现次序保存。
+        self._new_discoveries: set[str] = set()  # 仅本轮草稿首次登记的编号，排除继承条目和既有处置。
         self._selected: frozenset[str] = frozenset()  # 集中解疑实际选中的疑问编号。
         self._resolved_counts: tuple[int, int, int] = (0, 0, 0)  # 集中解疑结束时三类处置数量。
         self._resolver_interruption: str | None = None  # 只保存可公开的中断原因。
         self._resolver_finished = False  # 只有解疑成功完成才按完成口径汇总。
         self._resolver_started = False  # 集中解疑只进入一次，失败也不重新打开。
+        self._resolver_frozen: frozenset[str] = frozenset()  # 解疑阶段开始时的完整逐号对账范围。
         self._organizer_started = False  # 整理不重复进入。
         self._before_organizing: dict[str, PageSnapshot] = {}  # 整理开始时的不可变快照，供拆分查证。
         self._organized = False  # 整理已通过工具及文件核验。
@@ -109,18 +289,41 @@ class KnowledgeWorker:
         self._batches: dict[str, frozenset[str]] = {}  # 本次准备阶段确认的批次及正文片段编号。
         self._retry_errors: dict[tuple[Stage, str], str | BatchDiagnostic] = {}  # 首轮失败的固定原因或脱敏位置。
         self._documents = self._bind_documents()
+        self._issue_sources = {part.id: fragment_file_key(doc, part) for doc in self._documents for part in doc.fragments}
+        draft_root = self._files.root.parent / "question_drafts"
+        if (self._files.root == draft_root or self._raw_root.is_relative_to(draft_root)
+                or draft_root.is_relative_to(self._raw_root)):
+            raise RuntimeFailure("FORBIDDEN")
+        self._drafts = QuestionDraftFiles(draft_root, tuple(self._issue_sources.values()))
         self._expected = frozenset(part.id for doc in self._documents for part in doc.fragments)
-        self.saved: SavedExtraction | None = None  # 仅显式指定复测来源时使用。
+        self.saved: SavedExtraction | None = None  # 当前任务核验通过的提取快照。
+        self.review_overlay: RestoredReview | None = None  # 只由服务端受理时核准。
+        self.resume_committed: dict[str, str] | None = None  # 当前事务核实的原段逐题提交副本。
+        self.resume_root: Path | None = None  # 仅由受理后的服务按同库任务编号派生。
 
     def restore_extraction(self, source: Path) -> SavedExtraction:
         """只给新任务装入一份候选。批次覆盖由图节点逐批核对后再登记。"""
         if self.saved is not None or self._pages or self._active:
             raise RuntimeFailure("FORBIDDEN")
         self._check_raw()
-        saved, pages, issues = load_extraction(source, self._files.root.parent, self._run)
+        saved, pages, issues = load_extraction(source, self._files.root.parent, self._run,
+                                               general_materials=self._loop.general_materials, committed=self.resume_committed)
+        if self._run.resume_segment:
+            overlay = self.review_overlay
+            if (not overlay or overlay.stamp != self._run.segment_stamp
+                    or tuple(sorted(overlay.checks)) != self._run.resumed_checks):
+                raise RuntimeFailure("INVALID_RESULT")
+            pages, issues = overlay.pages, overlay.issues
+        # 原汇合点已按旧文本和摘要逐件核实。运行规范只在新副本更新，
+        # 防止核查回读历史规范时又收到已经撤销的草稿分列提示。
+        current_schema = initial_pages(general_materials=self._loop.general_materials)["_schema"]
+        if pages["_schema"] != current_schema:
+            record("续接规范更新", previous=digest(snapshot_bytes(pages["_schema"])),
+                   current=digest(snapshot_bytes(current_schema)))
+            pages = {**pages, "_schema": current_schema}
         self._files.initialize()
         self._commit(pages, issues, "复用已提交候选")
-        record("复用候选", source=saved.source, touched=saved.touched, issues=[
+        record("复用候选", source=saved.source, touched=saved.touched, frozen_question_text=True, issues=[
             {"id": issue.id, "batch": issue.batch_id, "arguments": {
                 "fragment_id": issue.fragment_id, "question": issue.question,
                 "citations": list(issue.citations), "needed": issue.needed,
@@ -148,7 +351,12 @@ class KnowledgeWorker:
         checkpoint = load_resolved(source.absolute(), target, self._run, organizing=organizing)
         files = candidate_bytes(checkpoint.pages)
         self._files.initialize()
+        group = stage_operation({}, {}, checkpoint.pages, checkpoint.issues,
+                                {k: n - 1 for k, n in checkpoint.page_revisions.items()},
+                                {k: n - 1 for k, n in checkpoint.issue_revisions.items()}, "复用已解疑候选", None)
         self._files.commit({}, files)
+        if group:
+            record("提交候选操作", group_id=group)
         try:
             # 原记录保留各次提交及其前后内容。装入本机隔离目录仅登记对原操作的引用。
             handoff = checkpoint.organizer
@@ -245,7 +453,9 @@ class KnowledgeWorker:
             covered = self._extracted if role == "extractor" else self._checked
             if covered.intersection(expected) or (role == "extractor" and self._resolver_started):
                 raise RuntimeFailure("INVALID_RESULT")
-            if role == "analyzer" and (not self._resolver_started or self._organizer_started):
+            if role == "analyzer" and (not self._resolver_started or self._organizer_started
+                                       or (not BANK_EVAL and not self._resolver_finished)
+                                       or ("resolver", None) in self._active):
                 raise RuntimeFailure("INVALID_RESULT")
             return expected
         if stage.batch is not None or stage.attempt != 1 or self._extracted != self._expected:
@@ -258,17 +468,23 @@ class KnowledgeWorker:
             return frozenset()
         raise RuntimeFailure("INVALID_RESULT")
 
-    def _authorized_pages(self) -> tuple[Page, ...]:
+    def _authorized_pages(
+        self, working: Mapping[str, PageSnapshot] | None = None, revisions: Mapping[str, int] | None = None,
+    ) -> tuple[Page, ...]:
         pages: list[Page] = []
-        for item in self._pages.values():
+        for item in (self._pages if working is None else {**self._pages, **working}).values():
             category = item.info.category
             writers = (_GUIDE_WRITERS if category in ("index", "guide") else
                        frozenset() if category in ("schema", "open_questions") else _KNOWLEDGE_WRITERS)
             evidence = () if category == "open_questions" else item.evidence
             pages.append(Page(item.info, self._run.run_id, "candidate", path_for(item.info, item.source_doc_id),
                               evidence, writers, item.source_doc_id, content_digest=digest(snapshot_bytes(item)),
-                              revision=self._revisions.get(item.info.id, 1)))
+                              revision=(revisions or {}).get(item.info.id, self._revisions.get(item.info.id, 1))))
         return tuple(pages)
+
+    def _resolution_groups(self) -> dict[str, list[str]]:
+        return {outcome: sorted(key for key in self._resolver_frozen if self._issues[key].outcome == outcome)
+                for outcome in ("resolved", "unresolvable", "still_open")}
 
     def _task_text(self, stage: StageTask, handoff: OrganizerHandoff | None = None) -> str:
         verified = [batch for batch, parts in self._batches.items() if parts.issubset(self._checked)]
@@ -285,12 +501,25 @@ class KnowledgeWorker:
         if stage.batch is not None or stage.agent == "resolver":
             task["原文目录"] = directory
         if stage.agent == "resolver":
-            task["实际冻结疑问数"] = len(self._issues)
+            task["实际冻结疑问数"] = len(self._resolver_frozen)
+            if any(self._issues[key].outcome != "still_open" for key in self._resolver_frozen):
+                task["原轮续接"] = "保留已核实的处置，只查仍待解决的题目，收尾按全部冻结编号统计。"
         if stage.agent == "analyzer":
             task["解疑状态"] = resolution
+            if stage.batch and ("analyzer", stage.batch) in self._retry_errors:
+                task["前次失败续作"] = (
+                    "保留已提交的更正。按原任务核查本批原文及当前页，发现错漏才修改并回读。"
+                )
+            if self._resolver_frozen and not self._resolver_finished:
+                task["按已生效处置实核数量"] = {outcome: len(ids) for outcome, ids in self._resolution_groups().items()}
         if stage.agent == "organizer":
             task["核查总数"] = len(self._batches)
             task["实际完成数"] = len(verified)
+            if self._public_file_tools and not BANK_EVAL:
+                task["原文目录"] = directory
+                task["原文查阅"] = "仅按需查读本次获准挂载的原件。"
+            if self.review_overlay:
+                task["接续整理"] = "从现有候选接续，遵守全部整理要求。已完整准确的内容无需为改写措辞而重写。"
             if handoff is not None:
                 task["同一整理尝试接续"] = {
                     "已提交编辑的页面": handoff.writes,
@@ -307,7 +536,7 @@ class KnowledgeWorker:
         if stage.batch is not None and stage.attempt == 2:
             key = (stage.agent, stage.batch)
             error = self._retry_errors.get(key)
-            guidance = ("前次尝试已关闭，已经提交的页面、事实和疑问仍在当前候选中。"
+            guidance = ("前次尝试已关闭，已提交的页面和事实仍在。请按原文回执核对本批已有疑问草稿，编辑或撤销误写。"
                         "重新读取规范、本批正文和相关页，核对已有内容，只补写或纠正缺项，局部编辑后回读。")
             if isinstance(error, BatchDiagnostic):
                 task["上次中止原因"] = str(error)
@@ -319,7 +548,7 @@ class KnowledgeWorker:
 
     def _commit(
         self, changes: Mapping[str, PageSnapshot | None], issues: Mapping[str, Issue | None],
-        operation: str, call_id: str | None = None,
+        operation: str, call_id: str | None = None, reads: object = (), evidence: object = (),
     ) -> None:
         from .archive import record_change
 
@@ -338,6 +567,8 @@ class KnowledgeWorker:
         previous, following = candidate_bytes(self._pages), candidate_bytes(next_pages)
         if len(following) != len(next_pages):
             raise RuntimeFailure("INVALID_RESULT")
+        group = stage_operation(self._pages, self._issues, next_pages, next_issues, self._revisions,
+                                self._issue_revisions, operation, call_id, reads, evidence)
         if previous != following:
             try:
                 self._files.commit(previous, following)
@@ -349,6 +580,12 @@ class KnowledgeWorker:
                     self._unsafe = True
                     raise RuntimeFailure("FORBIDDEN") from None
                 raise
+        if group:
+            try:
+                record("提交候选操作", group_id=group)
+            except (OSError, RuntimeFailure):
+                self._unsafe = True
+                raise RuntimeFailure("FORBIDDEN") from None
         for key in changes:
             if self._pages.get(key) != next_pages.get(key):
                 self._revisions[key] = self._revisions.get(key, 0) + 1
@@ -382,6 +619,14 @@ class KnowledgeWorker:
                     self._resolver_interruption = "任务已取消"
                 else:
                     self._resolver_interruption = "执行中断，请查阅构建记录"
+                if sharing.resolving:
+                    try:
+                        sharing.discard_resolution()
+                        record("解疑中断实核", groups=self._resolution_groups(), reason=self._resolver_interruption)
+                    except (OSError, UnicodeError):
+                        self._unsafe = True
+                    if self._unsafe:
+                        raise ResolutionIsolationFailure() from None
             if stage.attempt == 1 and stage.batch is not None and isinstance(failure, RuntimeFailure):
                 reason: str | BatchDiagnostic
                 if isinstance(failure, BatchDraftFailure):
@@ -399,42 +644,101 @@ class KnowledgeWorker:
             self._active.discard(key)
 
     async def _execute(self, stage: StageTask, stop: asyncio.Event, sharing: _SharedAttempt) -> None:
-        from .build_files import fragment_file_key
-
         self._checkpoint(stop)
         expected = self._authorize(stage)
+        if stage.agent == "analyzer" and stage.attempt == 1 and stage.batch and stage.batch in self._run.resumed_checks:
+            proof = self.review_overlay.checks[stage.batch] if self.review_overlay else None
+            if not proof or set(proof.result.fragments) != expected:
+                raise RuntimeFailure("INVALID_RESULT")
+            record("核查提交依据", proof=proof.payload())
+            self._no_facts.update({("analyzer", gap.fragment_id): gap.reason for gap in proof.result.no_facts})
+            self._checked.update(expected)
+            return
+        prior = (self.saved.completed.get(stage.batch)
+                 if stage.agent == "extractor" and stage.batch and self.saved is not None else None)
+        if prior is not None and self._run.resume_stage == "resolver":
+            # 已验证并装入完整提取汇合点。解疑开始前再整体核对一次。
+            if set(prior.fragments) != expected or stage.attempt != 1:
+                raise RuntimeFailure("INVALID_RESULT")
+            self._no_facts.update({(stage.agent, gap.fragment_id): gap.reason for gap in prior.no_facts})
+            self._extracted.update(expected)
+            return
         self._check_raw()
         if not self._pages:
-            starting = (render_pages if self._public_file_tools else legacy_render_pages)(initial_pages(), {}, frozenset(), self._source_names)
+            starting = (render_pages if self._public_file_tools else legacy_render_pages)(
+                initial_pages(general_materials=self._loop.general_materials), {}, frozenset(), self._source_names,
+            )
             self._files.initialize()
             self._commit(starting, {}, "初始化候选")
         self._files.check(candidate_bytes(self._pages))
-        if stage.agent == "extractor" and stage.batch and self.saved is not None:
-            prior = self.saved.completed.get(stage.batch)
-            if prior is not None:
-                if set(prior.fragments) != expected or stage.attempt != 1:
-                    raise RuntimeFailure("INVALID_RESULT")
-                self._no_facts.update({(stage.agent, gap.fragment_id): gap.reason for gap in prior.no_facts})
-                self._extracted.update(expected)
-                return
+        if prior is not None:
+            if set(prior.fragments) != expected or stage.attempt != 1:
+                raise RuntimeFailure("INVALID_RESULT")
+            self._no_facts.update({(stage.agent, gap.fragment_id): gap.reason for gap in prior.no_facts})
+            self._extracted.update(expected)
+            return
         frozen: dict[str, Issue] = {}
         if stage.agent == "resolver":
+            try:
+                frozen = freeze({k: item for k, item in self._issues.items() if item.stage == "extractor"}
+                                if self.review_overlay else self._issues).pending
+            except ValueError as error:
+                raise RuntimeFailure("INVALID_RESULT") from error
+            self._resolver_frozen = frozenset(frozen)
             self._resolver_started = True
-            frozen = self._issues.copy()
             if self._public_file_tools:
                 self._selected = frozenset(frozen)
+            if self._public_file_tools or not frozen:
+                record("解疑冻结清单", issue_ids=sorted(self._resolver_frozen))
             self._update_views(sharing, organized=False)
             if not frozen:
-                await self._emit(Progress("解疑", "冻结的疑问队列为空，已在本地完成，无需请求模型。", "resolver"))
+                await self._emit(Progress("解疑", EMPTY_RESOLUTION_COMPLETE, "resolver"))
                 self._checkpoint(stop)
                 self._resolver_finished = True
                 return
+            if self._public_file_tools:
+                sharing.resolving = True
+                if self._run.resume_complete:
+                    groups = self._resolution_groups()
+                    if groups["still_open"] or not (self.review_overlay or (
+                            self._run.resume_receipt and self.resume_committed)):
+                        raise RuntimeFailure("INVALID_RESULT")
+                    if self.review_overlay:
+                        record("解疑完成实核", groups=groups, source=self._run.resume_segment)
+                    else:
+                        sharing.finish_resolution(groups)
+                    self._resolved_counts = (len(groups["resolved"]), len(groups["unresolvable"]), 0)
+                    self._resolver_finished = True
+                    await self._emit(Progress("解疑", "已复核全部逐题提交，本地补齐收尾。", "resolver"))
+                    return
         handoff = self._organizer_handoff if stage.agent == "organizer" else None
         if stage.agent == "organizer":
             self._organizer_handoff = None
             self._organizer_started = True
             self._before_organizing = handoff.baseline if handoff and handoff.baseline else self._pages.copy()
-            if handoff is None:
+            edits = self.review_overlay.organized if self.review_overlay else None
+            if edits:
+                if handoff or edits.issues.keys() != self._issues.keys():
+                    raise RuntimeFailure("INVALID_RESULT")
+                if edits.sealed:
+                    retired = {key: None for key in self._pages.keys() - edits.pages.keys()}
+                    self._commit({**edits.pages, **retired}, edits.issues, "复原整理封存稿")
+                    self._seal_organizer(stop)
+                    await self._emit(Progress("整理", "已在本机复验封存稿，无需重复请求。", "organizer"))
+                    return
+                if self._pages.keys() - edits.pages.keys():
+                    raise RuntimeFailure("INVALID_RESULT")
+                self._commit(edits.pages, edits.issues, "复原整理独占编辑")
+                if edits.moves is not None:
+                    record("整理交付", moves=edits.moves)
+                    self._finish_organizer(sharing, edits.moves)
+                    self._seal_organizer(stop)
+                    await self._emit(Progress("整理", "已在本机复核整理交付和迁移两端，无需重复请求。", "organizer"))
+                    return
+                handoff = OrganizerHandoff(0, edits.writes, {}, None, baseline=self._before_organizing)
+                if edits.interrupted_move:
+                    record("恢复未完成迁移前态", agent="organizer")
+            elif handoff is None:
                 self._update_views(sharing, organized=False)
 
         pages = self._authorized_pages()
@@ -454,23 +758,34 @@ class KnowledgeWorker:
         if stage.agent == "organizer":
             source_parts = {doc.id: frozenset(part.segment if part.segment_count > 1 else None for part in doc.fragments)
                             for doc in self._documents}
+        mount_raw = stage.agent != "organizer" or self._public_file_tools and not BANK_EVAL
         files = FileTools(RuntimeContext(stage.agent, self._run.run_id, True, stage.batch),
-                          raw_root=self._raw_root if stage.agent != "organizer" else None, wiki_root=self._files.root,
-                          documents=self._documents if stage.agent != "organizer" else (), pages=pages, editor=editor,
+                          raw_root=self._raw_root if mount_raw else None, wiki_root=self._files.root,
+                          documents=self._documents if mount_raw else (), pages=pages, editor=editor,
                           issues=tuple(self._issues.values()), selected_issues=frozenset(frozen), shared=sharing,
                           source_parts=source_parts,
                           public_build=self._public_file_tools,
-                          issue_sources={part.id: fragment_file_key(doc, part)
-                                         for doc in self._documents for part in doc.fragments},
-                          resume_writes=handoff.writes if handoff is not None else (),
+                          issue_sources=self._issue_sources,
                           resume_migrations=handoff.migrations if handoff is not None else (),
                           prior_pages=self.saved.touched[stage.batch] if (
                               self.saved and stage.agent == "extractor" and stage.batch) else ())
         if stage.agent == "organizer":
             files.organizer_baseline = self._before_organizing
+        if sharing.resolving:
+            files.resolver_pages = sharing.resolver_pages
+            files.submit_resolution = sharing.submit_resolution
         try:
+            if self._public_file_tools and not BANK_EVAL:
+                system = product.SYSTEM[stage.agent]
+            else:
+                system = SYSTEM[stage.agent]
+                if self._loop.general_materials:
+                    system = general_prompt(system)
+            task = self._task_text(stage, handoff)
+            if stage.agent == "resolver" and (meter := current_meter()) is not None:
+                await meter.before_attempt()
             attempt = await self._loop.run_tools(
-                files, system=SYSTEM[stage.agent], task=self._task_text(stage, handoff), stop=stop, on_tool=on_tool,
+                files, system=system, task=task, stop=stop, on_tool=on_tool,
             )
         finally:
             if stage.agent == "resolver" and not self._public_file_tools:
@@ -493,28 +808,12 @@ class KnowledgeWorker:
                 raise RuntimeFailure("INVALID_RESULT")
             reasons = {(stage.agent, gap.fragment_id): gap.reason for gap in result.no_facts}
         if stage.agent == "organizer":
-            issues = self._redirect_issues(self._issues.copy(), editor, attempt.changes.deleted_pages)
-            sharing.commit((), attempt.changes.deleted_pages, tuple(issue for key, issue in issues.items()
-                           if issue != self._issues[key]), "移除已合并入口", None)
-            for source, related in observed_splits(self._before_organizing, self._pages).items():
-                if source in self._before_organizing:
-                    record("模型拆分知识页", source=source, targets=sorted(related))
-            if self._public_file_tools:
-                lost = unlocatable_resolutions(self._pages, self._issues, self._before_organizing)
-                review = []
-                for key in lost:
-                    item = self._issues[key]
-                    if not (item.resolution_trace and item.resolution_calls and item.resolution_citations
-                            and set(item.resolution_citations) <= self._evidence_text.keys()):
-                        raise RuntimeFailure("INVALID_RESULT")
-                    if not item.review_required:
-                        review.append(replace(item, review_required=True))
-                if review:
-                    sharing.commit((), (), tuple(review), "终稿复核解疑回链", None)
-                    record("解疑回链复核", review={item.id: True for item in review})
-            self._update_views(sharing, organized=True)
-            manifest(self._pages, self._run.run_id, {cid: source for cid, (source, _) in self._evidence_text.items()})
-        await self._emit(Progress(_STAGE_TITLE[stage.agent], "已核对工具轨迹、正文覆盖和回读结果。", stage.agent, stage.batch,
+            removed = attempt.changes.deleted_pages
+            moves = {k: editor.merged_into[k] for k in removed}
+            if self._public_file_tools and not BANK_EVAL:
+                record("整理交付", moves=moves)
+            self._finish_organizer(sharing, moves)
+        await self._emit(Progress(_STAGE_TITLE[stage.agent], "已核对工具轨迹、实际查读和提交结果。", stage.agent, stage.batch,
                                   elapsed_ms=sum(reply.elapsed_ms for reply in attempt.requests),
                                   attempt=stage.attempt if stage.batch is not None else None))
         self._checkpoint(stop)
@@ -522,17 +821,61 @@ class KnowledgeWorker:
             raise RuntimeFailure("FORBIDDEN")
         self._check_raw()
         self._files.check(candidate_bytes(self._pages))
+        if self._public_file_tools and stage.agent in ("extractor", "analyzer"):
+            from .build_files import commit_question_drafts
+
+            self._new_discoveries.update(commit_question_drafts(files))
         self._no_facts.update(reasons)
         if stage.agent == "resolver":
-            outcomes = [self._issues[key].outcome for key in frozen]
-            self._resolved_counts = (outcomes.count("resolved"), outcomes.count("unresolvable"), outcomes.count("still_open"))
+            groups = self._resolution_groups()
+            if sharing.resolving:
+                if groups["still_open"] and not BANK_EVAL:
+                    raise RuntimeFailure("INVALID_RESULT")
+                sharing.finish_resolution(groups)
+            self._resolved_counts = (len(groups["resolved"]), len(groups["unresolvable"]), len(groups["still_open"]))
             self._resolver_finished = True
         if stage.agent == "extractor":
             self._extracted.update(expected)
         if stage.agent == "analyzer":
+            if stage.batch and self._public_file_tools and not BANK_EVAL:
+                proof = ReviewProof(AnalyzerResult.model_validate(attempt.result), tuple(sharing.review_reads))
+                record("核查提交依据", proof=proof.payload())
             self._checked.update(expected)
         if stage.agent == "organizer":
-            self._organized = True
+            self._seal_organizer(stop)
+
+    def _seal_organizer(self, stop: asyncio.Event) -> None:
+        self._checkpoint(stop)
+        files = candidate_bytes(self._pages)
+        self._files.check(files)
+        manifest(self._pages, self._run.run_id, {cid: source for cid, (source, _) in self._evidence_text.items()},
+                 model_catalog=self._public_file_tools)
+        if self._public_file_tools and not BANK_EVAL:
+            record("整理封存", snapshot={f"wiki/{path.as_posix()}": digest(content) for path, content in files.items()})
+        self._organized = True
+
+    def _finish_organizer(self, sharing: _SharedAttempt, moves: dict[str, str]) -> None:
+        removed = tuple(moves)
+        issues = redirect_issue_resolutions(self._issues, moves, removed)
+        sharing.commit((), removed, tuple(issue for key, issue in issues.items()
+                       if issue != self._issues[key]), "移除已合并入口", None)
+        for source, related in observed_splits(self._before_organizing, self._pages).items():
+            if source in self._before_organizing:
+                record("模型拆分知识页", source=source, targets=sorted(related))
+        if self._public_file_tools:
+            lost = unlocatable_resolutions(self._pages, self._issues, self._before_organizing)
+            review = []
+            for key in lost:
+                item = self._issues[key]
+                if not (item.resolution_trace and item.resolution_calls and item.resolution_citations
+                        and set(item.resolution_citations) <= self._evidence_text.keys()):
+                    raise RuntimeFailure("INVALID_RESULT")
+                if not item.review_required:
+                    review.append(replace(item, review_required=True))
+            if review:
+                sharing.commit((), (), tuple(review), "终稿复核解疑回链", None)
+                record("解疑回链复核", review={item.id: True for item in review})
+        self._update_views(sharing, organized=True)
 
     def _update_views(self, sharing: _SharedAttempt, *, organized: bool) -> None:
         if self._public_file_tools:
@@ -554,6 +897,14 @@ class KnowledgeWorker:
             covered.intersection_update(part for batch in completed.get(agent, ()) for part in self._batches[batch])
         self._no_facts = {key: reason for key, reason in self._no_facts.items()
                           if key[1] in (self._extracted if key[0] == "extractor" else self._checked)}
+        # 图在角色返回后仍可收到停止。与片段覆盖使用同一完成口径，保留草稿和原始调用供追溯。
+        unconfirmed = sorted(key for key in self._new_discoveries
+                             if self._issues[key].batch_id not in completed.get(self._issues[key].stage, ()))
+        if unconfirmed:
+            record("排除未确认批次的新增疑问", issue_ids=unconfirmed)
+            for key in unconfirmed:
+                self._issues.pop(key)
+                self._new_discoveries.discard(key)
 
     def audit(self) -> CandidateAudit:
         checks = [f"提取已完整处理 {len(self._extracted)} / {len(self._expected)} 个正文片段",
@@ -565,9 +916,12 @@ class KnowledgeWorker:
         if self._resolver_finished:
             checks.append(f"集中解疑完成时已解决 {resolved} 项、材料不足 {insufficient} 项、未处理 {open_issues} 项")
         elif self._resolver_started:
-            pending_count = sum(i.stage == "extractor" and i.outcome == "still_open" for i in self._issues.values())
             reason = self._resolver_interruption or "任务中断"
-            checks.append(f"集中解疑未完成，尚有 {pending_count} 项未处理。{reason}。已提交的处置保留在构建记录中。")
+            actual = self._resolution_groups()
+            checks.append(f"集中解疑未完成。{reason}。按实际有效处置核对，已解决 {len(actual['resolved'])} 项，"
+                          f"材料不足 {len(actual['unresolvable'])} 项，未处理 {len(actual['still_open'])} 项。")
+        if self._run.resumed_checks:
+            checks.append("已复用并核对的核查批次为 " + "、".join(self._run.resumed_checks) + "。")
         analyzer_issues = sum(issue.stage == "analyzer" for issue in self._issues.values())
         checks.append(f"核查新增有效疑问 {analyzer_issues} 项")
         failures: list[str] = []
@@ -598,6 +952,9 @@ class KnowledgeWorker:
                 valid_entries = len((entries & self._pages.keys()) - {"_index"})
                 checks.append(f"索引链接核对完成，实际列入 {valid_entries} 个不同有效入口")
                 checks.append("候选知识文件已逐字节回读，证据行段已核对")
+                if self._organized and not any(page.evidence for page in self._pages.values()
+                                               if page.info.category in ("entities", "metrics", "relations", "risks")):
+                    checks.append("本次未形成可查证的业务事实")
                 owners: dict[str, set[str]] = {}
                 for key, page in self._pages.items():
                     if page.info.category in ("entities", "metrics", "relations"):

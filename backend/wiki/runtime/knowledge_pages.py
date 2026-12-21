@@ -16,7 +16,9 @@ from .knowledge_editor import (
     safe_label,
 )
 from .prompts.knowledge import SCHEMA
-from ..domain.wiki_layout import fact_key
+from .prompts import product
+from ..domain.materials import digest
+from ..domain.wiki_layout import QUESTION_READ_BODY, QUESTION_READ_PAGE, fact_key
 from .knowledge_editor import frontmatter_end
 from .protocol import RuntimeFailure
 
@@ -35,8 +37,9 @@ def _page(info: PageInfo, lines: Sequence[str] = (), source: str | None = None) 
     return PageSnapshot(info, full, () if info.category == "schema" else references(full), source)
 
 
-def initial_pages() -> dict[str, PageSnapshot]:
-    schema = SCHEMA.splitlines()[1:]
+def initial_pages(*, general_materials: bool = False) -> dict[str, PageSnapshot]:
+    schema_text = product.SCHEMA if general_materials else SCHEMA
+    schema = schema_text.splitlines()[1:]
     if (len(schema) >= 4 and schema[0] == schema[3] == "---" and schema[1] == "name: _schema"
             and schema[2].startswith("description: ")):
         # 文件已有程序维护的页首，保留官方说明文字，不重复写入第二段页首。
@@ -373,10 +376,61 @@ def issue_summaries(issues: Mapping[str, Issue], selected: frozenset[str]) -> tu
                  for status, reason in (issue_status(issue, selected, challenged.get(issue.id, ())),))
 
 
+def question_read_info(key: str, source_name: str) -> PageInfo:
+    match = QUESTION_READ_PAGE.fullmatch(key)
+    if match is None:
+        raise RuntimeFailure("INVALID_RESULT")
+    _, issue_id, number = match.groups()
+    title = f"构建疑问 · {safe_label(source_name)} · 疑问 {issue_id} 续页 {number}"
+    return PageInfo(key, "open_questions", title)
+
+
+def _question_read_parts(payload: bytes) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    while start < len(payload):
+        end = min(start + _PAGE_BODY_TARGET, len(payload))
+        if end < len(payload):
+            newline = payload.rfind(b"\n", start + _PAGE_BODY_TARGET // 2, end)
+            if newline != -1:
+                end = newline + 1
+            else:
+                # 只有同一题的长行才按字符分段。生成的证据和链接之间有空格。
+                space = payload.rfind(b" ", max(start, end - 256), end)
+                if space != -1:
+                    end = space + 1
+                else:
+                    while payload[end] & 0xC0 == 0x80:
+                        end -= 1
+        parts.append(payload[start:end].decode("utf-8"))
+        start = end
+    return parts
+
+
+def _question_read_pages(
+    issue: Issue, lines: Sequence[str], parent: str, source_name: str,
+) -> tuple[tuple[str, ...], tuple[PageSnapshot, ...]]:
+    payload = "\n".join(lines).encode("utf-8")
+    parts = _question_read_parts(payload)
+    keys = [f"questions-read-{issue.doc_id}-{issue.id}-{index}" for index in range(1, len(parts) + 1)]
+    pages: list[PageSnapshot] = []
+    for index, (key, body) in enumerate(zip(keys, parts, strict=True)):
+        links = [f"- 返回疑问分册：[[{parent}]]"]
+        if index:
+            links.append(f"- 上一段：[[{keys[index - 1]}]]")
+        if index + 1 < len(keys):
+            links.append(f"- 下一段：[[{keys[index + 1]}]]")
+        pages.append(_page(question_read_info(key, source_name),
+                           ("", f"- 疑问编号：{issue.id}", *links, QUESTION_READ_BODY, *body.split("\n")), issue.doc_id))
+    entry = ("", f"## 疑问 {issue.id}", f"- 疑问编号：{issue.id}",
+             f"- 查看完整疑问：[[{keys[0]}]] <!-- 正文摘要：{digest(payload)} -->")
+    return entry, tuple(pages)
+
+
 def _issue_pages(
     pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue], selected: frozenset[str],
     source_names: Mapping[str, str], located: Mapping[str, _ResolutionLocation],
-    *, public: bool = False,
+    *, public: bool = False, question_details: bool = True,
 ) -> tuple[PageSnapshot, ...]:
     grouped: defaultdict[str, list[Issue]] = defaultdict(list)
     challenged = challenged_issues(issues)
@@ -388,7 +442,9 @@ def _issue_pages(
         suffix = f" · {part[len(doc_id)+1:]}" if part != doc_id else ""
         info = PageInfo(f"questions-{part}", "open_questions", f"构建疑问 · {safe_label(source_names[doc_id])}{suffix}")
         lines: list[str] = []
+        starts: list[int] = []
         for issue in group:
+            starts.append(len(lines))
             status, reason = issue_status(issue, selected, challenged.get(issue.id, ()))
             discovery = "提取" if issue.stage == "extractor" else "核查"
             lines.extend((
@@ -434,7 +490,22 @@ def _issue_pages(
                         lines.append(f"- 原处置证据（历史）：{historical}")
                 else:
                     lines.append(f"- 原处置回链：[[{page_id}]] {historical}".rstrip())
-        issue_pages.append(_page(info, lines, doc_id))
+        entry = _page(info, lines, doc_id)
+        if not public or not question_details or len(snapshot_bytes(entry)) <= _MAX_PAGE_BYTES:
+            issue_pages.append(entry)
+            continue
+        catalog: list[str] = []
+        details: list[PageSnapshot] = []
+        ends = (*starts[1:], len(lines))
+        for issue, start, end in zip(group, starts, ends, strict=True):
+            section = lines[start:end]
+            if len(snapshot_bytes(_page(info, section, doc_id))) <= _MAX_PAGE_BYTES:
+                catalog.extend(section)
+                continue
+            teaser, pages_for_issue = _question_read_pages(issue, section, info.id, source_names[doc_id])
+            catalog.extend(teaser)
+            details.extend(pages_for_issue)
+        issue_pages.extend((_page(info, catalog, doc_id), *details))
     return tuple(issue_pages)
 
 
@@ -562,7 +633,7 @@ def legacy_render_pages(
 def render_pages(
     pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue], selected: frozenset[str],
     source_names: Mapping[str, str], *, organized: bool = False,
-    baseline: Mapping[str, PageSnapshot] | None = None,
+    baseline: Mapping[str, PageSnapshot] | None = None, question_details: bool = True,
 ) -> dict[str, PageSnapshot]:
     """保留模型文件，只从结构化处置生成疑问视图。内部调用编号留在构建档案。"""
     output = {key: page for key, page in pages.items() if page.info.category != "open_questions"}
@@ -570,7 +641,10 @@ def render_pages(
     if any(not issues[key].review_required or not issues[key].resolution_trace or not issues[key].resolution_calls
            or not issues[key].resolution_citations for key in missing):
         raise RuntimeFailure("INVALID_RESULT")
-    for item in _issue_pages(output, issues, selected, source_names, located, public=True):
+    for item in _issue_pages(output, issues, selected, source_names, located, public=True,
+                             question_details=question_details):
+        if item.info.id in output:
+            raise RuntimeFailure("INVALID_RESULT")
         output[item.info.id] = item
     return output
 

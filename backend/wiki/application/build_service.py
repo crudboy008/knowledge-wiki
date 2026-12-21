@@ -157,6 +157,9 @@ class BuildService:
         self._signal()
         return state
 
+    async def preview(self, library_id: str, run_id: str) -> dict[str, object]:
+        return await asyncio.to_thread(self._intake.preview, library_id, run_id)
+
     async def detail(self, run_id: str) -> dict[str, object]:
         return await asyncio.to_thread(self._repository.detail, run_id)
 
@@ -200,8 +203,9 @@ class BuildService:
         try:
             trail = BuildTrail(self._repository.records(run_id))
             with recording(trail):
-                record("构建请求", confirmed=selection.confirmed, sample_id=selection.sample_id,
+                record("构建请求", archive_version=2, confirmed=selection.confirmed, sample_id=selection.sample_id,
                        base_run_id=selection.base_run_id, keep_ids=selection.keep_ids, version_name=selection.version_name,
+                       resume_run_id=selection.resume_run_id, resume_stage=selection.resume_stage,
                        files=[item.display_name for item in selection.files], selection="selection.json")
                 await self._execute(run_id, active, trail)
                 state = await asyncio.to_thread(self._repository.current, run_id)

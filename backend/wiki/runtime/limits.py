@@ -15,6 +15,7 @@ from uuid import uuid4
 from ..domain.build_usage import BUILD_ROLES, BuildRole, BuildUsage, RoleUsage
 from ..model_route import BANK_EVAL
 from .build_funds import BuildFunds, BuildFundsError, MemoryBuildFunds
+from .context_budget import MODEL_WINDOW, MODEL_OUTPUT
 from .protocol import ModelReply, ModelRequest, RejectedModelReply, Role, RuntimeFailure, Usage
 from ..application.build_records import record
 
@@ -28,9 +29,9 @@ ROLE_LIMITS: dict[Role, RoleLimit] = {
     "analyst": RoleLimit(3600),
     "baseline": RoleLimit(3600),
 }
-_DEFAULT_OUTPUT_TOKENS = 65_536  # 官方默认输出上限，含推理，用于费用预留。
+_DEFAULT_OUTPUT_TOKENS = MODEL_OUTPUT  # 官方默认输出上限，含推理，用于费用预留。
 # 项目尚未校准同版分词器。预留最大可计费输入，不把费用估算当作容量拒绝依据。
-MAX_INPUT_TOKENS = 1_000_000  # 官方快速模型的上下文容量，单位词元。
+MAX_INPUT_TOKENS = MODEL_WINDOW  # 官方快速模型的上下文容量，单位词元。
 _INPUT_MICRO_CNY = 2  # 高峰时段缓存未命中，每个输入词元的微元数。
 _OUTPUT_MICRO_CNY = 8  # 高峰时段每个输出词元的微元数，输出已含推理。
 _CLOSE_SECONDS = 1.0  # 在调度下一次尝试前确认前次传输已退出的最大等待秒数
@@ -114,10 +115,14 @@ class _RoleMeter:
 
 
 class BuildMeter:
-    def __init__(self, limits: BuildLimits, *, funds: BuildFunds | MemoryBuildFunds | None = None) -> None:
+    def __init__(
+        self, limits: BuildLimits, *, funds: BuildFunds | MemoryBuildFunds | None = None,
+        subscription_metered: bool = False,
+    ) -> None:
         self.limits = limits  # 仅本次图执行使用的不可变上限
         self.started = monotonic()  # 墙钟间隔使用单调时钟，单位秒
-        self._funds = funds if funds is not None else MemoryBuildFunds()  # 跨图累计费用账本。
+        self._subscription_metered = BANK_EVAL or subscription_metered  # 专用渠道核实订阅，仍保留整图次数及时间。
+        self._funds = None if self._subscription_metered else (funds if funds is not None else MemoryBuildFunds())
         self._funds_unavailable = False  # 本图遇到账本错误后不能继续发送模型请求。
         self._cost_overdrawn = False  # 是否收到超过累计费用上限的实际计量。
         self._dispatch_closed = False  # 已关闭的构建只接收在途回执，禁止新增模型和工具调用。
@@ -191,7 +196,7 @@ class BuildMeter:
                 raise RuntimeFailure("CANCELLED")
             await self.before_attempt()
             self.check_dispatch()
-            if BANK_EVAL:
+            if self._funds is None:
                 # 订阅由专用网关在实际发出前检查，构建和问答共享同一份配额及停止信号。
                 self._pending[reservation.charge_id] = reservation
                 return
@@ -255,7 +260,7 @@ class BuildMeter:
             raise BuildLimitReached("词元")
         role = self._roles[reservation.request.role]
         try:
-            covered = BANK_EVAL or self._funds.reserve(
+            covered = self._funds is None or self._funds.reserve(
                 reservation.charge_id, reservation.input_tokens * _INPUT_MICRO_CNY,
                 reservation.output_tokens * _OUTPUT_MICRO_CNY,
             )
@@ -273,10 +278,10 @@ class BuildMeter:
             raise ValueError("尚未实际发送的请求不能结算")
         # 完成用量采集后才由调用方裁决用户取消和整图预算。
         self._roles[reservation.request.role].settle(reservation, usage)
-        input_cost = None if BANK_EVAL or usage.input_tokens is None else usage.input_tokens * _INPUT_MICRO_CNY
-        output_cost = None if BANK_EVAL or usage.output_tokens is None else usage.output_tokens * _OUTPUT_MICRO_CNY
+        input_cost = None if self._funds is None or usage.input_tokens is None else usage.input_tokens * _INPUT_MICRO_CNY
+        output_cost = None if self._funds is None or usage.output_tokens is None else usage.output_tokens * _OUTPUT_MICRO_CNY
         # 构建档案磁盘写入失败不能抹去已经收到的用量或延迟释放额度。
-        if input_cost is not None or output_cost is not None:
+        if self._funds is not None and (input_cost is not None or output_cost is not None):
             try:
                 balance = self._funds.settle(reservation.charge_id, input_cost, output_cost)
             except BuildFundsError:
@@ -293,7 +298,7 @@ class BuildMeter:
     def snapshot(self) -> BuildUsage:
         self._sampled_requests = self.requests
         try:
-            balance = None if BANK_EVAL else self._funds.balance()
+            balance = self._funds.balance() if self._funds is not None else None
         except BuildFundsError:
             self._funds_unavailable = True
             balance = None

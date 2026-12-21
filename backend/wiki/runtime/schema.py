@@ -3,7 +3,7 @@
 from typing import Annotated, Literal
 from unicodedata import name as unicode_name
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, field_validator, model_validator
 
 from .protocol import JsonObject, Role, Scope, parse_object
 
@@ -14,6 +14,11 @@ class Strict(BaseModel):
 
 NAVIGATION_GUIDANCE = (
     "导航主题由你编写。links（入口页编号列表）填写已有页号。citations（证据编号列表）传空数组。"
+)
+DRAFT_QUESTION_FORMAT = 2  # 归集回执第二版，记录一行一问的原题。
+DRAFT_QUESTION_GUIDANCE = (
+    "每行写一个从该来源发现的问题，可提及其他资料或链接待补的知识页。"
+    "例如“乙附录的例外是否适用于甲？见 [[annex]]”。"
 )
 
 
@@ -141,7 +146,7 @@ class NoFact(Strict):
 
 class ExtractorResult(Strict):
     fragments: list[str]  # 已读取片段编号
-    pages: list[str]  # 已写入并回读的页面编号
+    pages: list[str]  # 实际写入的页面编号
     issues: list[str] | None  # 已登记疑问编号，允许空值
     no_facts: list[NoFact] = Field(default_factory=list)  # 没有可用事实的片段及原因
 
@@ -172,18 +177,38 @@ class BuildRead(Strict):
     view_range: Annotated[list[int], Field(min_length=2, max_length=2)] | None = Field(
         default=None, description="从 1 开始的起止行，包含两端。省略或末行为非正数时读到文件末尾。"
     )
+    question_offset: Annotated[int, Field(ge=0)] | None = Field(
+        default=None, description="仅对超长疑问行，传上一回执的 next_offset（续读字符位置），并在 view_range（行范围）指定该单行。"
+    )
 
 
 class BuildWrite(Strict):
-    file_path: str = Field(description="新候选文件相对路径，或符合整理规则的迁移旧页路径。")
-    content: str = Field(description="完整知识文件，页首名称与文件裸名一致，正文保留标题和段落，业务事实逐行引用已读证据。疑问文件可一次写多行，每行一问，待核事项与证据可选。")
+    file_path: str = Field(description="新候选文件、本批疑问草稿或符合整理迁移规则的旧页相对路径。")
+    content: str = Field(description="完整知识文件，页首名称与文件裸名一致，业务事实逐行引用已读证据。"
+                                     "也可整份写入自己负责的疑问草稿。" + DRAFT_QUESTION_GUIDANCE + "写后读回核对。")
+
+
+class QuestionEditPart(Strict):
+    issue_id: str  # 从疑问分段回执复制的编号。
+    line: Annotated[int, Field(ge=1)]  # 当前疑问文件中的行号。
+    revision: str  # 绑定本次已读疑问原行的修订凭据。
+    old_offset: Annotated[int, Field(ge=0)]  # 旧文从零计的字符偏移。
+    new_offset: Annotated[int, Field(ge=0)]  # 新文从零计的字符偏移。
+    final: bool = False  # 最后一段核齐两边后才原子写入。
 
 
 class BuildEdit(Strict):
-    file_path: str = Field(description="已读候选文件的相对路径。")
-    old_string: str = Field(min_length=1, description="从实际已读正文原样复制要替换的文字，可为行内文字、整行或多行。默认须唯一匹配。")
-    new_string: str = Field(description="替换后的文字。用已读证据更正错误，保留有效历史、冲突及限定条件。整理可修订已读页首。疑问可在已读末行后一次追加多行。写后回读。")
-    replace_all: bool = Field(default=False, description="为真则一次替换全部精确命中，各位置均须先读取并获得编辑权限。")
+    file_path: str = Field(description="当前授权文件的相对路径。")
+    old_string: str = Field(description="原样复制已读或自己刚写的文字。疑问分段仅在旧文已传完时允许该段为空。")
+    new_string: str = Field(description="替换后的文字。保留有效历史、冲突及限定条件。仅自己的本批疑问草稿可用空文本删除误写片段或整份草稿。编辑后读回核对。")
+    replace_all: bool = Field(default=False, description="为真则一次替换全部精确命中，各位置均须具有当前版本的编辑权限。")
+    question_part: QuestionEditPart | None = Field(default=None, description="仅用于超长疑问整行编辑。按回执逐段上传，最后一段核齐后才保存。")
+
+    @model_validator(mode="after")
+    def _old_text(self) -> "BuildEdit":
+        if not self.old_string and self.question_part is None:
+            raise ValueError("旧文不能为空。")
+        return self
 
 
 class BuildGlob(Strict):
@@ -228,8 +253,8 @@ BUILD_RESULTS: dict[Role, type[Strict]] = {
 
 BUILD_FILE_TOOLS: dict[str, tuple[str, type[Strict]]] = {
     "read": ("从实际授权目录读取文件正文，可指定行段。", BuildRead),
-    "write": ("按授权写入整份新文件。仅整理可按规则为已完全迁移的旧页写迁移标记。", BuildWrite),
-    "edit": ("在已读文件中执行文字替换，默认要求原文字唯一。", BuildEdit),
+    "write": ("按授权写入新文件或替换自己负责的疑问草稿。仅整理可为已完全迁移的旧页写迁移标记。", BuildWrite),
+    "edit": ("在当前授权范围内执行文字替换，默认要求原文字唯一。", BuildEdit),
     "glob": ("按名称模式发现授权文件。", BuildGlob),
     "grep": ("按内容查找匹配行。命中是定位，引用前仍须读原书证。", BuildGrep),
 }
@@ -237,17 +262,17 @@ BUILD_FILE_TOOLS: dict[str, tuple[str, type[Strict]]] = {
 
 def build_tool_definitions(role: Role) -> tuple[JsonObject, ...]:
     definitions = dict(BUILD_FILE_TOOLS)
-    if role == "resolver":
-        definitions["resolve_issue"] = ("逐项提交处置证据和实际使用的查读回执。", ResolveIssue)
     definitions["finish"] = ("结束本角色的任务并提交实际结果。", Finish)
     result: list[JsonObject] = []
     for name, (description, args) in definitions.items():
         parameters = args.model_json_schema()
         if name == "finish":
             parameters["properties"] = {"result": BUILD_RESULTS[role].model_json_schema()}
-        elif name == "grep" and role == "resolver":
-            description += "解疑省略路径时只搜索 wiki/（知识区）；查原文须明确指定 batches/（原文批次目录）或其授权文件。"
+        elif name == "grep" and role in ("resolver", "organizer"):
+            description += "省略路径时只搜索 wiki/（知识区）。查原文须明确指定 batches/（原文批次目录）或其授权文件。"
             parameters["properties"]["path"]["description"] = "从指定授权文件或目录开始。省略时只搜索 wiki/（知识区）。"
+        elif name == "edit" and role == "resolver":
+            description += "处置疑问时从已读冻结疑问文件逐字复制原行，只替换单行的处置列，格式见读取回执。"
         result.append({"type": "function", "function": {
             "name": name, "description": description, "parameters": parameters,
         }})
@@ -258,8 +283,6 @@ def parse_build_arguments(role: Role, name: str, raw: str) -> Strict:
     kind: type[Strict]
     if name == "finish":
         kind = Finish
-    elif name == "resolve_issue" and role == "resolver":
-        kind = ResolveIssue
     elif name in BUILD_FILE_TOOLS:
         kind = BUILD_FILE_TOOLS[name][1]
     else:

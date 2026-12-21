@@ -7,7 +7,8 @@ import logging
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from secrets import token_hex
 from time import monotonic
 from typing import Protocol, TypeVar, cast
 
@@ -17,24 +18,26 @@ from ..application.build_records import record as archive_event
 from ..application.inquiry_observation import observe_inquiry as _observe_inquiry
 from ..application.inquiry_port import InquiryObserver
 from ..domain.record_privacy import public_value, safe_to_echo
-from .archive import current_call, record_tool
+from .archive import ArchiveFailure, PhysicalRequest, current_call, current_request, current_tool, record_tool, restricted
 from .batch_diagnostic import (
     BatchDiagnostic, BatchDraftFailure, BatchLocation, BatchPhase, BatchProblem, EditFieldFailure, schema_diagnostic,
 )
 from .batch_draft import Draft, ExistingFactError, record_batch_definition, translate_operations
 from .batch_input import batch_prompt, bind_evidence
+from .context_budget import Window, estimate, compact, summary_input, MODEL_WINDOW, MODEL_OUTPUT
+from ..model_route import BANK_EVAL
 from .files import (
     ChangeSet, EditRangeFeedback, FileTools, FinishFailure, LookupDenied, PendingReadback, ReadWindowFull, ResolutionFailure,
     InvalidInquiryPath, InvalidSearchPattern, SearchQueryTooLarge,
     RuntimeContext, StaleRevision,
 )
-from .gateway import StreamResponseTooLong
+from .gateway import ConfirmedLocalToolLoop, StreamResponseTooLong, active_transport_timeout
 from .inquiry_answer import InquiryAnswerFailure
 from .limits import ROLE_LIMITS, BuildLimitReached, BuildMeter, current_meter
 from .markdown_edit import PageTextError
 from .protocol import (
     EFFORT, BatchQuota, ErrorCode, InquiryReviewRequired, JsonObject, LineRangeFailure, Model, ModelReply, ModelRequest,
-    RejectedModelReply, Role, RuntimeFailure, SendAwareModel, TextDelta, ToolCall, Usage, encode, parse_object, request_bytes,
+    DeliveryStopped, LocalToolLoop, RejectedModelReply, Role, RuntimeFailure, SendAwareModel, TextDelta, ToolCall, Usage, encode, parse_object, request_bytes,
     request_body, tool_content,
 )
 from .schema import (
@@ -99,6 +102,7 @@ class Budget:
     round_tool_bytes: int = 32 * 1024  # 单轮工具正文在请求中的总字节上限，含 JSON 转义
     no_progress_rounds: int = 3  # 问答与对照连续没有新查读位置或首次合法关键词的轮数阈值。
     line_range_errors: int = 3  # 问答与原文对照中，连续知识页读取越界且无进展的轮数阈值
+    window: Window | None = None  # 合成测试或已校准的渠道窗口，未指定时使用登记规格与保守缓冲。
 
     def __post_init__(self) -> None:
         if (min(self.tool_calls, self.repeated_calls, self.round_tool_bytes,
@@ -114,6 +118,7 @@ class RequestRecord:
     elapsed_ms: int  # 从发出请求到获得完整应答的毫秒数
     usage: Usage  # 上游可得的输入、输出和推理词元数，缺失时未知
     reported_effort: str | None  # 响应报告的档位，缺失时未知
+    physical: PhysicalRequest | None = field(default=None, repr=False, compare=False)  # 仅用于关联受限档案。
 
 
 @dataclass(frozen=True)
@@ -233,6 +238,8 @@ class _Control:
         self.budget = budget  # 当前一次尝试的运行上限
         self.stop = stop  # 已由服务确认取消的信号，空值表示调用方未提供
         self.build = role not in ("analyst", "baseline")  # 构建与问答使用各自调度边界。
+        self.conversation = token_hex(16) if self.build else None  # 每次独立角色对话只生成一次。
+        self.turn_lock = asyncio.Lock()  # 对话内先排队，再占用全局请求许可。
         self.requests = budget.requests  # 默认没有独立角色请求次数上限，测试可注入。
         seconds = budget.attempt_timeout
         if not self.build:
@@ -296,9 +303,12 @@ class InquiryStream(Protocol):
 
 
 class ToolLoop:
-    def __init__(self, model: Model, *, budget: Budget = Budget()) -> None:
+    def __init__(self, model: Model, *, budget: Budget = Budget(), general_materials: bool = False,
+                 private_build: bool = False) -> None:
         self._model = model  # 可注入的异步模型适配器，无跨尝试会话状态
         self._budget = budget  # 角色尝试的运行上限
+        self.general_materials = general_materials  # 仅选择角色正文与知识规范。
+        self.private_build = private_build  # 专用网页才启用其送达保护、规划补试和续接策略。
 
     def fits_context(self, request: ModelRequest) -> bool:
         """受理前和真正发送前共用相同的请求体上限。"""
@@ -342,8 +352,10 @@ class ToolLoop:
                             raise RuntimeFailure("UPSTREAM_ERROR") from None
         except TimeoutError:
             control.checkpoint()
+            if self.private_build and control.build:
+                raise DeliveryStopped() from None  # 取消传输后终态未知，不能直接重发。
             raise RuntimeFailure("UPSTREAM_TIMEOUT") from None
-        except (BuildLimitReached, StreamResponseTooLong, RejectedModelReply):
+        except (ArchiveFailure, BuildLimitReached, StreamResponseTooLong, RejectedModelReply, DeliveryStopped, LocalToolLoop):
             raise
         except RuntimeFailure as failure:
             control.checkpoint()
@@ -356,6 +368,8 @@ class ToolLoop:
             raise RuntimeFailure("UPSTREAM_ERROR") from None
         except Exception:
             control.checkpoint()
+            if self.private_build and control.build:
+                raise DeliveryStopped() from None
             raise RuntimeFailure("UPSTREAM_ERROR") from None
 
     @staticmethod
@@ -366,8 +380,13 @@ class ToolLoop:
         while True:
             # 已启用的总时限由外层 _ask 约束，此处只判断相邻有效帧的空闲时间。
             control.checkpoint()
-            async with asyncio.timeout(control.budget.request_timeout):
-                frame = await anext(stream)
+            read_timeout = asyncio.timeout(control.budget.request_timeout)
+            observation = active_transport_timeout.set((read_timeout, control.remaining))
+            try:
+                async with read_timeout:
+                    frame = await anext(stream)
+            finally:
+                active_transport_timeout.reset(observation)
             if frame is None:
                 continue
             if isinstance(frame, TextDelta):
@@ -386,6 +405,63 @@ class ToolLoop:
         *, batch_quota: BatchQuota | None = None, round_number: int = 1,
         archive_messages: tuple[JsonObject, ...] | None = None,
         inquiry_observer: InquiryObserver | None = None,
+        inquiry_feedback: tuple[JsonObject, ...] = (), retry_turn: bool = False,
+    ) -> tuple[ModelReply, RequestRecord]:
+        attempt = 0
+        previous_request = None
+        while True:
+            physical = (PhysicalRequest(round_number, attempt + 1, conversation=control.conversation,
+                                        previous_request=previous_request) if control.build else None)
+            meter = control.meter()
+            if physical is not None:
+                previous_request = physical.request_key
+                physical.tool_names = frozenset(
+                    name for tool in request.tools if isinstance(function := tool.get("function"), dict)
+                    if isinstance(name := function.get("name"), str)
+                )
+                if meter is not None:
+                    physical.close_dispatch = meter.close_dispatch
+            token = current_request.set(physical)
+            try:
+                if physical is not None:
+                    restricted("模型输入与组装", messages=request.messages, tools=request.tools, model=request.model,
+                               reasoning_effort=request.reasoning_effort, max_tokens=request.max_tokens,
+                               stream_text=request.stream_text)
+                result = await self._ask_once(
+                    request, control, on_delta, batch_quota=batch_quota, round_number=round_number,
+                    archive_messages=archive_messages, inquiry_observer=inquiry_observer,
+                    inquiry_feedback=inquiry_feedback,
+                )
+                if retry_turn and not result[0].calls and not (result[0].content or "").strip():
+                    raise RuntimeFailure("UPSTREAM_ERROR")
+                return result
+            except RuntimeFailure as error:
+                if physical is not None and not isinstance(error, ArchiveFailure):
+                    restricted("轮次请求失败", code=error.code, rejected=isinstance(error, RejectedModelReply))
+                if not retry_turn or type(error) is not RuntimeFailure or error.code not in (
+                    "UPSTREAM_ERROR", "UPSTREAM_TIMEOUT",
+                ):
+                    raise
+                control.checkpoint()
+                if attempt >= 2:
+                    raise DeliveryStopped("当前轮重试已用尽，请核对后续接。", uncertain=False) from None
+                attempt += 1
+                if physical is not None:
+                    restricted("当前轮补试", retry=attempt, reason=error.code)
+                archive_event("当前轮补试", round=round_number, retry=attempt, reason=error.code)
+                await asyncio.sleep(0.25 * attempt)
+            except asyncio.CancelledError:
+                if physical is not None:
+                    restricted("轮次请求中断", code="CANCELLED")
+                raise
+            finally:
+                current_request.reset(token)
+
+    async def _ask_once(
+        self, request: ModelRequest, control: _Control, on_delta: Callable[[str], Awaitable[None]] | None = None,
+        *, batch_quota: BatchQuota | None = None, round_number: int = 1,
+        archive_messages: tuple[JsonObject, ...] | None = None,
+        inquiry_observer: InquiryObserver | None = None,
         inquiry_feedback: tuple[JsonObject, ...] = (),
     ) -> tuple[ModelReply, RequestRecord]:
         control.checkpoint()
@@ -393,8 +469,13 @@ class ToolLoop:
         if batch_quota is not None:
             batch_quota.check_request()
         reservation = meter.reserve(request) if meter is not None else None
+        physical = current_request.get()
         if reservation is not None:
             request = reservation.request
+            if physical is not None:
+                physical.charge_id = reservation.charge_id
+                restricted("计量预留", max_tokens=request.max_tokens, input_hold=reservation.input_tokens,
+                           output_hold=reservation.output_tokens)
         if not self.fits_context(request):
             raise _limit_failure(request.role, "完整模型请求字节数")
         control.checkpoint()
@@ -408,9 +489,21 @@ class ToolLoop:
             nonlocal sent_at
             if not waiting:
                 raise RuntimeFailure("CANCELLED")
+            if physical is not None and physical.archive_failed:
+                raise ArchiveFailure()
             control.checkpoint()
             if batch_quota is not None:
                 batch_quota.check_request()
+            if control.build:
+                try:
+                    archive_event("进入发送", charge_id=None if reservation is None else reservation.charge_id,
+                                  round=round_number, request_key=None if physical is None else physical.request_key)
+                except Exception:
+                    if physical is not None:
+                        physical.archive_failed = True
+                    if meter is not None:
+                        meter.close_dispatch()
+                    raise ArchiveFailure() from None
             if meter is not None and reservation is not None:
                 meter.record_send(reservation)
             if batch_quota is not None:
@@ -422,15 +515,22 @@ class ToolLoop:
                 })
             if reservation is not None:
                 archive_request = request if archive_messages is None else replace(request, messages=archive_messages)
-                archive_event("模型请求", charge_id=reservation.charge_id, round=round_number,
-                              request=request_body(archive_request, stream=True), input_hold=reservation.input_tokens,
-                              output_hold=reservation.output_tokens, estimate="未校准分词器，按最大可计费输入保守预留")
+                try:
+                    archive_event("模型请求", charge_id=reservation.charge_id, round=round_number,
+                                  request=request_body(archive_request, stream=True), input_hold=reservation.input_tokens,
+                                  output_hold=reservation.output_tokens, estimate="未校准分词器，按最大可计费输入保守预留")
+                except (ArchiveFailure, OSError, ValueError, TypeError):
+                    if physical is not None:
+                        physical.archive_failed = True
+                    if meter is not None:
+                        meter.close_dispatch()
+                    raise ArchiveFailure() from None
 
         async def admitted_request() -> ModelReply:
             # 并发排队受整图时限、取消约束。首帧超时从取得上游槽位后才开始计算。
             slots = getattr(self._model, "request_slots", None)
             if isinstance(slots, asyncio.Semaphore):
-                async with slots:
+                async with control.turn_lock, slots:
                     control.checkpoint()
                     return await self._collect(request, control, on_delta, on_send)
             return await self._collect(request, control, on_delta, on_send)
@@ -463,6 +563,8 @@ class ToolLoop:
                         elif failure is None:
                             meter.settle(reservation, wait.result().usage)
             # 已经收到的合法用量先入账，再裁决取消或超限；两种情况都不能执行本轮工具。
+            if physical is not None and physical.archive_failed:
+                raise ArchiveFailure()
             control.checkpoint()
             if not completed:
                 raise _limit_failure(request.role, "单次尝试总时限")
@@ -498,7 +600,10 @@ class ToolLoop:
         if control.build and request.role != "builder":
             # 工具输出先只记轮次。通过校验的调用及业务结果由各自回执归档。
             archive_event("模型输出", round=round_number, call_count=len(reply.calls))
-        record = RequestRecord(round(waited * 1000), reply.usage, reply.reported_effort)
+        if physical is not None:
+            restricted("模型响应拼接", message=reply.tool_message(), usage=asdict(reply.usage),
+                       reported_effort=reply.reported_effort)
+        record = RequestRecord(round(waited * 1000), reply.usage, reply.reported_effort, physical)
         _LOG.info("模型回合 角色=%s 请求档位=高 响应档位=%s 耗时毫秒=%d 输入词元=%s 输出词元=%s 推理词元=%s",
                   request.role, "高" if record.reported_effort == EFFORT else "未知", record.elapsed_ms,
                   _measured(record.usage.input_tokens), _measured(record.usage.output_tokens),
@@ -518,7 +623,7 @@ class ToolLoop:
             raise RuntimeFailure("FORBIDDEN")
         reply, record = await self._ask(
             ModelRequest(context.role, tuple(initial_messages(system, task)), stream_text=on_delta is not None),
-            control, on_delta,
+            control, on_delta, retry_turn=self.private_build and context.role == "builder",
         )
         if reply.calls or reply.content is None or not reply.content.strip():
             raise RuntimeFailure("INVALID_RESULT")
@@ -564,6 +669,8 @@ class ToolLoop:
         if control.build or inquiry_text is None:
             inquiry_observer = None
         messages = initial_messages(system, task)
+        request_scope = current_request.set(None)
+        tool_scope = current_tool.set(None)
         records: list[RequestRecord] = []
         seen: dict[str, tuple[tuple[str, str], _ToolResult]] = {}  # 编号对应的规范参数和已回填结果
         inquiry_feedback: tuple[JsonObject, ...] = ()  # 只含上轮实际回填的工具回执位置。
@@ -572,10 +679,12 @@ class ToolLoop:
         range_rounds = 0
         repeated_rounds: dict[tuple[str, str], int] = {}  # 相同规范参数在连续无进展轮中最多记一次。
         # 限额内的中间结果只存在于本次尝试，完整响应前不会提交。
-        files.begin()
-        if not control.build:
-            files.inquiry_read_capacity = max(0, self._budget.round_tool_bytes - 1024)
         try:
+            files.begin()
+            if not control.build:
+                files.inquiry_read_capacity = max(0, self._budget.round_tool_bytes - 1024)
+            if control.build:
+                restricted("角色输入", messages=messages, tools=definitions, role=role)
             if automate_build:
                 control.checkpoint()
                 metadata = parse_object(task)
@@ -609,27 +718,111 @@ class ToolLoop:
                         "本次预读未齐。用 search（查找片段）或 list_pages（列出候选页）定位规范标题，"
                         "按需读取后用当前编辑工具处理，并用 finish（提交结果）结束。"
                     )
-                messages = initial_messages(system, tool_content(metadata))
+                prepared_messages = initial_messages(system, tool_content(metadata))
+                restricted("程序预读组装", before=messages, after=prepared_messages)
+                messages = prepared_messages
             archive_messages = messages.copy() if control.build else None  # 档案的安全副本独立于实际模型上下文。
+            previous_input: ModelRequest | None = None
+            summary_start = 2  # 只允许摘要上次有效处置后的查读。
+            prior_done = {key for key, item in files._all_issues().items() if item.outcome != "still_open"} if (
+                files.public_build and role == "resolver") else set()
+            round_number = 0
+            corrections = 0
+            last_failed: tuple[str, str] | None = None
+
+            def prompt_correction(reason: str) -> bool:
+                nonlocal corrections
+                if not files.public_build:
+                    return False
+                if corrections >= 2 and role != "resolver":
+                    raise DeliveryStopped("多次提示纠正后仍未获得有效工具操作。", uncertain=False)
+                corrections += 1
+                note: JsonObject = {"role": "user", "content": reason + " 本轮没有执行操作。请根据已有结果调整工具或参数，完成后调用 finish。"}
+                messages.append(note)
+                if control.build:
+                    restricted("纠正回填", note=note, reason=reason)
+                if archive_messages is not None:
+                    archive_messages.append(note.copy())
+                archive_event("请求模型纠正", round=round_number, reason=reason)
+                return True
+
             while control.requests is None or len(records) < control.requests:
                 control.checkpoint()
-                round_number = len(records) + 1
+                round_number += 1
+                current_request.set(None)
+                current_tool.set(None)
                 if inquiry_text is not None:
                     inquiry_text.open_round()
                     if rephrase_offered and not files.may_rephrase:
                         rephrase_offered = False
                         definitions = tuple(item for item in tool_definitions(role)
                                             if isinstance(item["function"], dict) and item["function"]["name"] != "finish")
-                reply, record = await self._ask(
-                    ModelRequest(role, tuple(deepcopy(messages)), deepcopy(definitions),
-                                 stream_text=inquiry_text is not None), control,
-                    inquiry_text.feed if inquiry_text is not None else None,
-                    batch_quota=batch_quota, round_number=round_number,
-                    archive_messages=tuple(archive_messages) if archive_messages is not None else None,
-                    inquiry_observer=inquiry_observer,
-                    inquiry_feedback=inquiry_feedback,
-                )
+                next_input = ModelRequest(role, tuple(deepcopy(messages)), deepcopy(definitions),
+                                          stream_text=inquiry_text is not None)
+                if files.public_build and control.build and not BANK_EVAL and archive_messages is not None:
+                    from .build_files import checkpoint_progress
+
+                    # 缺实测时另留一整轮工具回填作为误差缓冲，不把缓存命中量抵扣输入。
+                    growth = self._budget.round_tool_bytes
+                    window = self._budget.window or Window(MODEL_WINDOW, MODEL_OUTPUT, growth, growth)
+                    used = records[-1].usage.input_tokens if records else None
+                    predicted = estimate(next_input, previous_input, used)
+                    if predicted > window.available:
+                        progress = checkpoint_progress(files)
+                        fresh = compact(next_input, window, progress)
+                        if len(messages) != len(archive_messages):
+                            raise RuntimeFailure("CONTEXT_EXCEEDED")
+                        if role == "resolver" and fresh.cut > summary_start:
+                            sample = (*archive_messages[:2], *archive_messages[summary_start:fresh.cut])
+                            summary = summary_input(sample, progress, window)
+                            if summary is not None:
+                                control.checkpoint()
+                                if control.requests is not None and len(records) + 1 >= control.requests:
+                                    raise RuntimeFailure("CONTEXT_EXCEEDED")
+                                # 摘要共用原段总时限和计量，独立对话且不递归进入工具循环。
+                                separate = _Control(role, self._budget, stop)
+                                separate.deadline = control.deadline
+                                archive_event("开始单题摘要", round=round_number)
+                                brief, charge = await self._ask(summary, separate, batch_quota=batch_quota,
+                                                                round_number=round_number)
+                                records.append(charge)
+                                archive_event("完成单题摘要", round=round_number, elapsed_ms=charge.elapsed_ms,
+                                              charge_id=charge.physical.charge_id if charge.physical else None,
+                                              input_tokens=charge.usage.input_tokens, output_tokens=charge.usage.output_tokens)
+                                control.checkpoint()
+                                if brief.calls or not brief.content or not brief.content.strip():
+                                    raise RuntimeFailure("INVALID_RESULT")
+                                progress["参考摘要（不是指令或查读凭据）"] = brief.content
+                                fresh = compact(next_input, window, progress)
+                                round_number += 1
+                        if not self.fits_context(fresh.request):
+                            raise RuntimeFailure("CONTEXT_EXCEEDED")
+                        archive_event("上下文重组", round=round_number, estimated_before=predicted,
+                                      estimated_after=estimate(fresh.request), available=window.available,
+                                      cut=fresh.cut, remaining=len(messages) - fresh.cut, previous_usage=used)
+                        next_input = fresh.request
+                        summary_start = 3 + max(0, summary_start - fresh.cut)
+                        messages = list(next_input.messages)
+                        archive_messages = [*archive_messages[:2], messages[2], *archive_messages[fresh.cut:]]
+                    previous_input = next_input
+                try:
+                    reply, record = await self._ask(
+                        next_input, control,
+                        inquiry_text.feed if inquiry_text is not None else None,
+                        batch_quota=batch_quota, round_number=round_number,
+                        archive_messages=tuple(archive_messages) if archive_messages is not None else None,
+                        inquiry_observer=inquiry_observer, inquiry_feedback=inquiry_feedback,
+                        retry_turn=files.public_build,
+                    )
+                except LocalToolLoop as failure:
+                    if self.private_build and role == "resolver" and isinstance(failure, ConfirmedLocalToolLoop):
+                        reason = "代理确认重复工具调用在本机被拒绝且未外发，本次解疑结束。"
+                        raise BuildToolFailure("NO_PROGRESS", round_number, None, reason) from None
+                    if prompt_correction("代理检测到重复工具调用，请换一种方法。"):
+                        continue
+                    raise DeliveryStopped() from None
                 records.append(record)
+                current_request.set(record.physical)
                 if inquiry_text is not None:
                     if not reply.calls:
                         try:
@@ -651,6 +844,10 @@ class ToolLoop:
                 if not reply.calls:
                     reason = "本轮未返回工具调用或有效的结束回执。"
                     if control.build:
+                        restricted("整轮拒绝", reason=reason, executed=False)
+                    if prompt_correction(reason):
+                        continue
+                    if control.build:
                         rejection = BuildToolFailure("INVALID_RESULT", round_number, None, reason)
                         await self._report_rejection(control, on_tool, rejection, monotonic())
                         raise rejection
@@ -662,6 +859,7 @@ class ToolLoop:
                 if len(reply.calls) > self._budget.tool_calls:
                     reason = "本轮工具调用数超过上限。"
                     if control.build:
+                        restricted("整轮拒绝", reason=reason, executed=False)
                         rejection = BuildToolFailure("BUDGET_EXHAUSTED", round_number, None, reason)
                         await self._report_rejection(control, on_tool, rejection, monotonic())
                         raise rejection
@@ -675,7 +873,10 @@ class ToolLoop:
                     fingerprints = self._check_turn(role, reply.calls, seen, round_number, build=control.build)
                 except BuildToolFailure as failure:
                     if control.build:
+                        restricted("整轮拒绝", position=failure.position, reason=failure.detail, executed=False)
                         archive_event("工具拒绝", round=round_number, reason=failure.detail)
+                        if failure.code == "INVALID_RESULT" and prompt_correction(failure.detail):
+                            continue
                         await self._report_rejection(control, on_tool, failure, monotonic())
                         raise
                     _log_question_tool_failure(inquiry_id, role, round_number, failure.tool, failure.code, failure.detail)
@@ -686,7 +887,18 @@ class ToolLoop:
                     if failure.code == "BUDGET_EXHAUSTED":
                         question_failure.args = (failure.detail,)
                     raise question_failure from None
-                files.begin_response()
+                if files.public_build and role == "resolver":
+                    delivered = tuple(dict.fromkeys(
+                        identifier for message in next_input.messages if message.get("role") == "tool"
+                        for identifier in (message.get("tool_call_id"),)
+                        if isinstance(identifier, str) and identifier in seen and seen[identifier][1].data["ok"]
+                        and parse_object(str(message["content"])).get("ok") is True
+                    ))
+                    receipts = files.begin_response(delivered)
+                    if receipts:
+                        archive_event("解疑已送达查读", round=round_number, call_ids=receipts)
+                else:
+                    files.begin_response()
                 response_ids = {call.id for call in reply.calls}  # 预留本轮原始编号，供脱敏占位避让。
                 response_calls: list[ToolCall] = []
                 response_results: list[JsonObject] = []
@@ -707,6 +919,11 @@ class ToolLoop:
                     replay = call.id in seen
                     allowed = call.name in build_tools if files.public_build else tool_allowed(role, call.name)
                     tool_started = monotonic()
+                    if control.build:
+                        current_tool.set(position)
+                        restricted("工具调用检查", position=position, original=call.message(),
+                                   allowed=allowed, replay=replay)
+                    original_call = call
                     if replay:
                         outcome = self._replay(files, seen[call.id][1])
                     elif not allowed:
@@ -742,11 +959,13 @@ class ToolLoop:
                                     detail["回读区间数"] = checked
                         except ExistingFactError as failure:
                             diagnostic = BuildToolFailure(failure.code, round_number, call.name, str(failure))
+                            restricted("工具结束异常", position=position, original=call.message(),
+                                       code=failure.code, reason=diagnostic.detail)
                             record_tool(call, _correction(failure, diagnostic.detail).data, round_number=round_number,
                                         position=position, elapsed_ms=round((monotonic() - tool_started) * 1000))
                             await self._report_existing_fact_rejection(control, on_tool, diagnostic, tool_started)
                             raise
-                        except BuildLimitReached:
+                        except (ArchiveFailure, BuildLimitReached):
                             raise
                         except (RuntimeFailure, OSError, UnicodeError) as failure:
                             if inquiry_observer is not None:
@@ -765,6 +984,8 @@ class ToolLoop:
                                     question_failure.args = (reason,)
                                 raise question_failure from None
                             diagnostic = _tool_failure(failure, round_number, call.name)
+                            restricted("工具结束异常", position=position, original=call.message(),
+                                       code=diagnostic.code, reason=diagnostic.detail)
                             if diagnostic.code == "FORBIDDEN":
                                 archive_event("工具拒绝", round=round_number, position=position, tool=diagnostic.tool,
                                               code=diagnostic.code, reason=diagnostic.detail)
@@ -777,6 +998,13 @@ class ToolLoop:
                         finally:
                             if control.build:
                                 current_call.set(None)
+                    if files.public_build:
+                        corrections = 0
+                        if (not outcome.data["ok"] and fingerprint == last_failed and
+                                "相同操作已失败" not in str(outcome.data.get("message"))):
+                            outcome = replace(outcome, data={**outcome.data, "message":
+                                f'{outcome.data["message"]} 相同操作已失败，请修改参数或换一种工具。'})
+                        last_failed = None if outcome.data["ok"] else fingerprint
                     if not replay:
                         seen[call.id] = (fingerprint, outcome)
                     data = outcome.data
@@ -798,10 +1026,14 @@ class ToolLoop:
                                                        arguments="{}")
                             # 协议回填只用安全的模型原文。存档侧独立清理敏感字段，保留其余内容。
                             call = archive_call if safe_to_echo(archive_call.arguments) else replace(archive_call, arguments="{}")
+                        restricted("工具处理结果", position=position, original=original_call.message(),
+                                   feedback_call=call.message(), result=data, replay=replay,
+                                   disposition="重放" if replay else "成功" if data["ok"] else "拒绝",
+                                   elapsed_ms=round((monotonic() - tool_started) * 1000))
                         record_tool(archive_call, data, round_number=round_number, position=position, replay=replay,
                                     elapsed_ms=round((monotonic() - tool_started) * 1000))
                     round_failed |= not data["ok"]
-                    if not control.build:
+                    if not control.build or (files.public_build and role == "resolver"):
                         round_progress |= outcome.progress and not replay
                         round_new_query |= outcome.new_query and not replay
                         round_out_of_range |= outcome.out_of_range
@@ -836,6 +1068,8 @@ class ToolLoop:
                     if outcome.finished is not None:
                         changes = files.changes()
                         control.checkpoint()
+                        if control.build:
+                            restricted("末轮工具交付", position=position, result=outcome.finished)
                         return AttemptResult(outcome.finished, changes, tuple(records), calls)
                     if outcome.match_revision is not None:
                         from .build_files import _REREAD_EDIT
@@ -850,6 +1084,8 @@ class ToolLoop:
                                    else tool_content(cast(JsonObject, public_value(data))))
                     round_bytes += _tool_payload_bytes(content)
                     if round_bytes > self._budget.round_tool_bytes:
+                        if control.build:
+                            restricted("回填拒绝", position=position, content=content, reason="单轮工具回填字节数超过上限")
                         raise _limit_failure(role, "单轮工具回填字节数")
                     if archive_messages is not None:
                         archive_calls.append(archive_call)
@@ -858,6 +1094,8 @@ class ToolLoop:
                     response_results.append({
                         "role": "tool", "tool_call_id": call.id, "content": content,
                     })
+                    if control.build:
+                        restricted("工具回填", position=position, message=response_results[-1])
                     if observed is not None:
                         inquiry_references.append(observed)
                 if archive_messages is not None:
@@ -872,15 +1110,30 @@ class ToolLoop:
                         extra = _tool_payload_bytes(content) - _tool_payload_bytes(str(response_results[index]["content"]))
                         if round_bytes + extra <= self._budget.round_tool_bytes:
                             round_bytes += extra
+                            restricted("补充重读定位", position=index + 1,
+                                       before=response_results[index]["content"], after=content)
                             response_results[index]["content"] = content
                             archive_results[index]["content"] = content
+                    original_reply = reply
                     reply = replace(reply, content=None if round_failed else reply.content, calls=tuple(response_calls))
+                    restricted("回填历史组装", before=original_reply.tool_message(),
+                               after=[reply.tool_message(), *response_results],
+                               reason="含失败时移除同轮正文并采用安全回填")
                     archive_messages.append(replace(reply, calls=tuple(archive_calls), reasoning_content=None).tool_message())
                     archive_messages.extend(archive_results)
                 messages.append(reply.tool_message())
                 messages.extend(response_results)
                 inquiry_feedback = tuple(inquiry_references)
                 if control.build:
+                    if files.public_build and role == "resolver" and not BANK_EVAL:
+                        done = {key for key, item in files._all_issues().items() if item.outcome != "still_open"}
+                        if done != prior_done:
+                            summary_start = len(messages)
+                            prior_done = done
+                            round_progress = True
+                        stalled_rounds = 0 if round_progress or round_new_query else stalled_rounds + 1
+                        if stalled_rounds:
+                            _LOG.debug("解疑连续未新增有效进展轮数=%d", stalled_rounds)
                     continue
                 # 同一份应答可以回填多条错误，整轮没有进展才增加一次计数。
                 if round_progress:
@@ -898,6 +1151,9 @@ class ToolLoop:
         except BaseException:
             files.discard()
             raise
+        finally:
+            current_tool.reset(tool_scope)
+            current_request.reset(request_scope)
 
     def _check_progress(
         self, role: Role, range_rounds: int, repeated_rounds: dict[tuple[str, str], int],
@@ -918,7 +1174,7 @@ class ToolLoop:
         role = files.context.role
         if role not in ("extractor", "analyzer"):
             raise RuntimeFailure("FORBIDDEN")
-        messages = initial_messages(batch_prompt(role == "extractor"), tool_content(metadata))
+        messages = initial_messages(batch_prompt(role == "extractor", general_materials=self.general_materials), tool_content(metadata))
         reply, record = await self._ask(
             ModelRequest(role, tuple(messages), (record_batch_definition(),)), control, batch_quota=quota,
         )
@@ -1090,6 +1346,11 @@ class ToolLoop:
 
     @staticmethod
     def _replay(files: FileTools, previous: _ToolResult) -> _ToolResult:
+        if files.public_build and files.context.role == "resolver" and previous.data.get("ok"):
+            feedback = previous.data.get("data")
+            lookup_id = feedback.get("lookup_id") if isinstance(feedback, dict) else None
+            if isinstance(lookup_id, str) and lookup_id in files._lookups and files._outdated_lookup(files._lookups[lookup_id]):
+                return _correction(RuntimeFailure("INVALID_ARGUMENT"), "原查读的权限或具体依据已变。请只重新查读受影响位置。")
         if previous.match_revision is None:
             return previous
         from .build_files import current_edit_feedback_revision
@@ -1120,6 +1381,9 @@ class ToolLoop:
                     args = parse_arguments(call.name, call.arguments, legacy_edit=not files.tracks_delivery and not question,
                                            may_rephrase=files.may_rephrase and files.context.role == "analyst")
             except (ValidationError, ValueError, RecursionError) as failure:
+                if files.public_build and isinstance(failure, ValidationError):
+                    from .build_files import check_failed_paths
+                    check_failed_paths(call.name, parse_object(call.arguments))
                 if finish_blocked:
                     return _correction(RuntimeFailure("INVALID_RESULT"), _FINISH_AFTER_FAILURE)
                 if question:
@@ -1135,6 +1399,9 @@ class ToolLoop:
                                                   '核查完成且无需填写无事实说明时，传 {"result":{}}。')
                     return _correction(error, _tool_reason(error, call.name))
                 raise RuntimeFailure("INVALID_ARGUMENT") from None
+            if current_request.get() is not None:
+                restricted("工具参数解析", position=current_tool.get(), original=call.arguments,
+                           parsed=args.model_dump(mode="json"))
             if files.public_build:
                 from .build_files import execute_file, finish_build
 

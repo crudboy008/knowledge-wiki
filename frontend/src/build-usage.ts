@@ -88,7 +88,7 @@ function tokenText(value: number | null) {
   return value === null ? '—' : integerFormat.format(value)
 }
 
-function durationText(ms: number) {
+export function durationText(ms: number) {
   if (ms > 0 && ms < 1000) return `${integerFormat.format(ms)} 毫秒`
   return `${secondsFormat.format(ms / 1000)} 秒`
 }

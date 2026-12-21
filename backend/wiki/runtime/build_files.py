@@ -6,33 +6,38 @@ import hashlib
 import json
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
+from itertools import islice
 from pathlib import PurePosixPath
 from typing import cast
 from typing import TYPE_CHECKING
 
-from ..domain.wiki_layout import catalog_entries, fact_key
+from ..domain.wiki_layout import QUESTION_READ_PAGE, catalog_entries, fact_key
 from . import schema
 from .files import (
     _CATALOG_ITEMS_BYTES, _MAX_LINES, _PAGE_SIZE, _PendingWrite, _covered, _normal, _serialized_item_bytes,
-    Document, FinishFailure, Fragment, Issue, LookupDenied, LookupReceipt, MigrationProof, PageChange, PageInfo, PageSnapshot,
+    Document, FinishFailure, Fragment, Issue, LookupDenied, MigrationProof, PageChange, PageInfo, PageSnapshot,
     PendingReadback, ReadWindowFull,
     Span, StaleRevision, ToolOutcome,
 )
 from ..application.build_records import record
+from ..model_route import BANK_EVAL
 from ..domain.page_names import is_deferred_link_name, markup_view, replace_markers
+from ..domain.record_privacy import safe_to_echo
 from .knowledge_editor import CITATION, LINK, KnowledgeEditor, frontmatter_end, header, links_for, path_for, redirect_name, references
 from .markdown_edit import (
     PageTextError, frontmatter, knowledge_section_base, page_info, page_title, source_of, validate_body, validate_removal,
     validate_safe_line,
 )
 from .protocol import Json, JsonObject, LineRangeFailure, RuntimeFailure, Scope
+from .question_drafts import DraftEntry, draft_entries, validate_draft
+from .resolution_receipts import content_version, search_receipt, search_signature
 
 if TYPE_CHECKING:
-    from .files import FileTools
+    from .files import FileTools, QuestionDraft
 
 MOVED = re.compile(r"MOVED TO \[\[([a-z0-9-]+)\]\]\Z")
 _QUESTIONS = "wiki/open_questions/"
@@ -75,16 +80,32 @@ def _path(value: str | None, *, directory: bool = False) -> str:
     return value
 
 
-def _inputs(files: FileTools) -> dict[str, _InputFile]:
+def check_failed_paths(tool: str, arguments: JsonObject) -> None:
+    """其他字段格式有误时，仍须在回填参数前检查路径。只检查虚拟路径，不探查磁盘。"""
+    if tool not in schema.BUILD_FILE_TOOLS:
+        return
+    for field in ("file_path", "path", "pattern"):
+        value = arguments.get(field)
+        if not isinstance(value, str) or not value or (field == "pattern" and tool != "glob"):
+            continue
+        path = _path(value, directory=field == "path")
+        if field != "pattern" and path and path.split("/", 1)[0] not in ("wiki", "batches"):
+            raise LookupDenied("file")
+
+
+def _inputs(files: FileTools, *, for_read: bool = False) -> dict[str, _InputFile]:
+    """默认只列本批交付项。只读工具可查当前构建挂载的其他批次。"""
+    if for_read and files._raw_root is None:
+        return {}
     return {
         f"batches/{part.batch_id}/{fragment_file_key(doc, part)}.txt": _InputFile(doc, part)
-        for doc in files._documents.values() for part in files._fragments(doc)
+        for doc in files._documents.values() for part in (doc.fragments if for_read else files._fragments(doc))
     }
 
 
 def fragment_file_key(doc: Document, part: Fragment) -> str:
     basename = part.source_key(doc.id)
-    if any(sibling.id != part.id and sibling.batch_id == part.batch_id and sibling.segment == part.segment
+    if any(sibling.id != part.id and sibling.source_key(doc.id) == basename
            for sibling in doc.fragments):
         return f"{basename}-fragment-{part.id}"
     return basename
@@ -96,6 +117,30 @@ def _question_path(doc_id: str) -> str:
 
 def _question_path_for_input(source: _InputFile) -> str:
     return _question_path(fragment_file_key(source.document, source.fragment))
+
+
+def _draft_path_for_input(source: _InputFile, *, review: bool) -> str:
+    key = fragment_file_key(source.document, source.fragment)
+    return _question_path(key + "-review" if review else key)
+
+
+def _draft_sources(files: FileTools) -> dict[str, _InputFile]:
+    if not files.public_build or files.context.role not in ("extractor", "analyzer"):
+        return {}
+    return {_draft_path_for_input(source, review=files.context.role == "analyzer"): source
+            for source in _inputs(files).values()}
+
+
+def _draft_snapshot(files: FileTools, path: str) -> QuestionDraft:
+    assert files._shared is not None
+    return files._shared.question_draft(path)
+
+
+def _draft_access(files: FileTools, path: str, revision: int) -> tuple[Span, ...]:
+    if files._draft_delivered is not None:
+        known_revision, spans = files._draft_delivered.get(path, (0, ()))
+        return spans if known_revision == revision else ()
+    return tuple(files._draft_reads.get(path, ())) if files._draft_versions.get(path, 0) == revision else ()
 
 
 def _questions(files: FileTools) -> dict[str, list[Issue]]:
@@ -119,19 +164,25 @@ def _pages(files: FileTools) -> dict[str, str]:
 def current_edit_feedback_revision(files: FileTools, path: str) -> int | None:
     """核实已回填位置的候选修订是否仍可用于编辑纠错。"""
     files._refresh()
+    if files._finished:
+        return None
     if path.startswith(_QUESTIONS):
+        if path in _draft_sources(files):
+            draft = _draft_snapshot(files, path)
+            if draft.content is not None:
+                return draft.revision if _draft_access(files, path, draft.revision) else None
         entries = _questions(files).get(path)
-        if files._finished or not entries or path in files._question_pending:
+        if not entries or path in files._question_pending:
             return None
         return _question_revision(entries)
     key = _pages(files).get(path)
-    if key is None or files._finished or key in files._pending:
+    if key is None or (not files.public_build and key in files._pending):
         return None
     try:
         files._check_write(key)
     except LookupDenied:
         return None
-    return files._pages[key].revision if files._editable_read(key) else None
+    return files._pages[key].revision if files._edit_access(key) else None
 
 
 def _glob_name(name: str, pattern: str) -> bool:
@@ -158,14 +209,20 @@ def _window(start: int, end: int, total: int) -> Span:
 def _read(files: FileTools, args: schema.BuildRead) -> ToolOutcome:
     path = _path(args.file_path)
     start, end = args.view_range or (1, 0)
+    if path.startswith(_QUESTIONS) and path in _draft_sources(files):
+        draft = _draft_snapshot(files, path)
+        if draft.content is not None:
+            return _read_question_draft(files, path, draft, start, end)
     key = _pages(files).get(path)
-    source = _inputs(files).get(path)
+    source = _inputs(files, for_read=True).get(path)
     questions = _questions(files).get(path) if path.startswith(_QUESTIONS) else None
     if questions is not None:
         span = _window(start, end, len(questions))
         chosen = questions[span.start - 1:span.end]
-        data = _read_questions(files, chosen, path, span, len(questions))
+        data = _read_questions(files, chosen, path, span, len(questions), offset=args.question_offset)
         return data
+    if args.question_offset is not None:
+        raise RuntimeFailure("INVALID_ARGUMENT")
     if source is not None:
         doc, part = source.document, source.fragment
         total = part.span.end - part.span.start + 1
@@ -186,6 +243,9 @@ def _read(files: FileTools, args: schema.BuildRead) -> ToolOutcome:
         outcome.data.update(source_key=part.source_key(doc.id), fragment_id=part.id,
                             original_start=span.start + offset, original_end=span.end + offset,
                             document_name=files._editor.source_names[doc.id], source_header=part.source_header)
+        if files.public_build and files.context.role in ("extractor", "analyzer") and part.batch_id == files.context.batch_id:
+            outcome.data["question_file_path"] = _draft_path_for_input(source, review=files.context.role == "analyzer")
+            outcome.data["question_file_guidance"] = schema.DRAFT_QUESTION_GUIDANCE
         if part.context and span.start == 1:
             text = files._read(files._raw_root, doc.path, doc.source_digest)
             context: list[Json] = [
@@ -200,10 +260,12 @@ def _read(files: FileTools, args: schema.BuildRead) -> ToolOutcome:
         span = _window(start, end, total)
         command = schema.ReadLines(scope="wiki", target=key, start=span.start, end=span.end)
         outcome = files.execute(command, lambda: None)
+    elif path.startswith(("wiki/", "batches/")):
+        raise PageTextError("当前构建目录中未找到该文件。请用 glob（查找文件）核对相对路径和文件名，再读取。")
     else:
         raise LookupDenied("file")
     if files.context.role == "resolver" and "lookup_id" in outcome.data:
-        _trace(files, "read_lines", command, outcome.data)
+        _trace(files, "read_lines", command, {**outcome.data, "lookup_format": 2})
     outcome.data.update(file_path=path, start=span.start, end=span.end, line_count=total,
                         next_start=span.end + 1 if span.end < total else None)
     return outcome
@@ -239,37 +301,149 @@ def _question_revision(entries: list[Issue]) -> int:
     return int.from_bytes(hashlib.sha256(content.encode()).digest(), "big")
 
 
-def _read_questions(files: FileTools, chosen: list[Issue], path: str, span: Span, total: int) -> ToolOutcome:
-    rows: list[Json] = [_question_line(issue) for issue in chosen]
+def _question_transfer_revision(files: FileTools, issue: Issue) -> str:
+    stored = getattr(files._shared, "issue_revision", None)
+    revision = stored(issue.id) if callable(stored) else None
+    return f"{revision if isinstance(revision, int) else 0}:{_question_revision([issue]):064x}"
+
+
+def _read_questions(
+    files: FileTools, chosen: list[Issue], path: str, span: Span, total: int, *, offset: int | None = None,
+) -> ToolOutcome:
+    rows: list[Json] = []
     data: JsonObject = {
         "file_path": path, "start": span.start, "end": span.end, "line_count": total,
         "next_start": span.end + 1 if span.end < total else None,
         "lines": rows,
     }
-    if files._read_room is not None and _serialized_item_bytes(data) > files._read_room:
-        raise ReadWindowFull()
+    if files.context.role == "resolver" and files.public_build:
+        data["编辑指引"] = (
+            "每查清一题就用 edit（编辑）提交并回读，再查下一题。"
+            "old_string（原文）逐字复制整行，从行首短横到行尾，不能只填编号。"
+            "new_string（新文）保留原题、编号、待核、发现依据和关联疑问，替换状态并补齐处置列。"
+            "已解决填：状态：已解决 | 说明：结论依据 | 回链：[[页面裸名]] | 依据行：8 | 处置依据：[证据编号] | 查读：回执甲、回执乙。"
+            "多行用逗号或顿号分隔，唯一命中时可省依据行。"
+            "资料不足填：状态：当前资料不足 | 说明：实际查询范围、结果和相关性判断 | 待补：具体缺件 | 查读：回执甲、回执乙。"
+            "查读填写实际回填的 lookup_id（查读回执编号），按先知识后原文排列。依据变更或无法唯一定位时，只补读受影响位置。未查完保持原行。"
+        )
+        observed = _recent_resolution_lookups(files)
+        if observed:
+            data["最近已交付查读回执"] = [*observed]
+    room = files._read_room if files._read_room is not None else _CATALOG_ITEMS_BYTES
+    if offset is not None and (len(chosen) != 1 or span.start != span.end):
+        raise RuntimeFailure("INVALID_ARGUMENT")
+    completed: list[Issue] = []
+    if offset is None:
+        for issue in chosen:
+            line = _question_line(issue)
+            rows.append(line)
+            if _serialized_item_bytes(data) > room:
+                rows.pop()
+                break
+            completed.append(issue)
+            files.question_feedback(path, issue, 0, len(line), len(line))
+    if not completed and chosen:
+        segment = _question_segment(files, chosen[0], data, span.start, offset or 0, room)
+        if segment is not None:
+            completed.append(segment)
+    elif completed and len(completed) < len(chosen):
+        data["end"] = span.start + len(completed) - 1
+        data["next_start"] = span.start + len(completed)
     progress = False
-    for issue in chosen:
+    for issue in completed:
         progress |= issue.id not in files._acknowledged_issues
         files._acknowledged_issues.add(issue.id)
         files._viewed_issues[issue.id] = issue
+        if files.public_build:
+            files._question_reads[path, issue.id] = issue
         assert files._shared is not None
         files._shared.observe_issue(issue, files._call_id)
     if path in files._question_pending:
         pending = files._question_pending[path]
-        pending.difference_update(issue.id for issue in chosen)
+        pending.difference_update(issue.id for issue in completed)
         if not pending:
             del files._question_pending[path]
     return ToolOutcome(data, progress)
 
 
-def _authorized_paths(files: FileTools) -> Iterator[tuple[str, str, list[Issue] | _InputFile]]:
-    for path, item in _inputs(files).items():
+def _question_segment(
+    files: FileTools, issue: Issue, data: JsonObject, row: int, offset: int, room: int,
+) -> Issue | None:
+    line = _question_line(issue)
+    revision = _question_transfer_revision(files, issue)
+    key = str(data["file_path"]), issue.id, revision
+    delivered = files._question_segments.get(key, 0)
+    if offset > delivered or offset >= len(line):
+        raise StaleRevision()
+    data.update(end=row, next_start=None, lines=[], question_segment={
+        "issue_id": issue.id, "line": row, "revision": revision, "offset": offset, "next_offset": None,
+        "instruction": "同一行继续传 question_offset（续读字符位置）。收齐后，edit（编辑）可使用 question_part（疑问上传段）。",
+    })
+    segment = cast(JsonObject, data["question_segment"])
+    lower, upper = offset, min(len(line), offset + room)
+    while lower < upper:
+        end = (lower + upper + 1) // 2
+        data["lines"] = [line[offset:end]]
+        segment["next_offset"] = end if end < len(line) else None
+        if _serialized_item_bytes(data) <= room:
+            lower = end
+        else:
+            upper = end - 1
+    if lower == offset:
+        raise ReadWindowFull()
+    data["lines"] = [line[offset:lower]]
+    segment["next_offset"] = lower if lower < len(line) else None
+    files._question_segments[key] = max(delivered, lower)
+    files.question_feedback(key[0], issue, offset, lower, len(line))
+    if lower == len(line):
+        total = cast(int, data["line_count"])
+        data["next_start"] = row + 1 if row < total else None
+        return issue
+    return None
+
+
+def _recent_resolution_lookups(files: FileTools) -> list[str]:
+    delivered = files._sent_lookups
+    valid = (call for call in reversed(files._lookups)
+             if (delivered is None or call in delivered) and not files._outdated_lookup(files._lookups[call]))
+    return list(reversed(list(islice(valid, 6))))
+
+
+def _read_question_draft(files: FileTools, path: str, draft: QuestionDraft, start: int, end: int) -> ToolOutcome:
+    assert draft.content is not None
+    lines = draft.content.split("\n")
+    span = _window(start, end, len(lines))
+    data: JsonObject = {"file_path": path, "start": span.start, "end": span.end, "line_count": len(lines),
+                        "next_start": span.end + 1 if span.end < len(lines) else None,
+                        "lines": list(lines[span.start - 1:span.end])}
+    if files._read_room is not None and _serialized_item_bytes(data) > files._read_room:
+        raise ReadWindowFull()
+    if files._draft_versions.get(path, 0) != draft.revision:
+        files._draft_reads[path] = []
+    ranges = files._draft_reads.setdefault(path, [])
+    progress = not _covered(ranges, span)
+    if progress:
+        ranges.append(span)
+    files._draft_versions[path] = draft.revision
+    record("读入疑问草稿修订", file_path=path, revision=draft.revision, start=span.start, end=span.end,
+           call_id=files._call_id)
+    return ToolOutcome(data, progress)
+
+
+def _authorized_paths(files: FileTools) -> Iterator[tuple[str, str, list[Issue] | str | _InputFile]]:
+    for path, item in _inputs(files, for_read=True).items():
         yield path, "raw", item
     for path in _pages(files):
         yield path, "wiki", []
+    draft_paths: set[str] = set()
+    for path in _draft_sources(files):
+        draft = _draft_snapshot(files, path)
+        if draft.content is not None:
+            draft_paths.add(path)
+            yield path, "draft", draft.content
     for path, items in _questions(files).items():
-        yield path, "questions", items
+        if path not in draft_paths:
+            yield path, "questions", items
 
 
 def _glob(files: FileTools, args: schema.BuildGlob) -> ToolOutcome:
@@ -321,14 +495,21 @@ def _match_excerpt(line: str, start: int, end: int) -> tuple[str, int, bool]:
 
 
 def _grep(files: FileTools, args: schema.BuildGrep, checkpoint: Callable[[], None]) -> ToolOutcome:
-    root = _path(args.path, directory=True) or ("wiki" if files.context.role == "resolver" else "")
+    root = _path(args.path, directory=True) or ("wiki" if files.context.role in ("resolver", "organizer") else "")
     expression = _compile(args.pattern, literal=args.literal)
     key = f"build-grep:{root}:{args.literal}:{args.pattern}"
     start = files._cursor_start(key, args.cursor)
-    if root.startswith("batches/") and not any(path == root or path.startswith(root + "/") for path in _inputs(files)):
-        raise LookupDenied("file")
+    if root.startswith("batches/") and not any(
+        path == root or path.startswith(root + "/") for path in _inputs(files, for_read=True)
+    ):
+        raise PageTextError("本次构建没有该原文路径。请先查找已挂载的文件。")
     paths = _pages(files)
     hits: list[Json] = []
+    resolver = files.context.role == "resolver" and files._call_id is not None
+    coverage: list[str] = []
+    versions: list[tuple[str, str]] = []
+    signatures: list[tuple[str, str]] = []
+    locations: list[tuple[str, int]] = []
     offset = 0
     used = 0
     cursor = None
@@ -336,11 +517,21 @@ def _grep(files: FileTools, args: schema.BuildGrep, checkpoint: Callable[[], Non
         if root and path != root and not path.startswith(root + "/"):
             continue
         checkpoint()
+        if resolver and kind not in ("wiki", "raw") and not root.startswith(_QUESTIONS):
+            continue
+        lines: Sequence[str]
         if isinstance(content, _InputFile):
-            doc, part = content.document, content.fragment
+            doc = files._document(content.document.id)
+            part = content.fragment
             lines = files._read(files._raw_root, doc.path, doc.source_digest)[part.span.start - 1:part.span.end]
+        elif isinstance(content, str):
+            lines = content.split("\n")
         else:
             lines = files._page(paths[path]).lines if kind == "wiki" else tuple(map(_question_line, content))
+        if resolver and kind in ("wiki", "raw"):
+            coverage.append(path)
+            versions.append((path, content_version(lines)))
+            signatures.append((path, search_signature(lines, expression)))
         for row, line in enumerate(lines, 1):
             match = expression.search(line)
             if match is None:
@@ -356,17 +547,27 @@ def _grep(files: FileTools, args: schema.BuildGrep, checkpoint: Callable[[], Non
                 cursor = files._next_cursor(key, offset)
                 break
             hits.append(item)
+            if resolver and kind in ("wiki", "raw"):
+                location = ((content.document.id, content.fragment.span.start + row - 1)
+                            if isinstance(content, _InputFile) else (paths[path], row))
+                locations.append(location)
             offset += 1
             used += size
         if cursor is not None:
             break
     files._searched_wiki |= not root or root == "wiki" or root.startswith("wiki/")
     data: JsonObject = {"hits": hits, "cursor": cursor, "search_path": root or "."}
-    if files.context.role == "resolver" and files._call_id is not None:
+    if resolver and files._call_id is not None and not root.startswith(_QUESTIONS):
         scope: Scope = "raw" if root == "batches" or root.startswith("batches/") else "wiki"
-        files._lookups[files._call_id] = LookupReceipt(scope, target=root or None, query=args.pattern)
+        next_offset = offset if cursor is not None else None
+        files._lookups[files._call_id] = search_receipt(scope, args.pattern, root or None, start, next_offset,
+                                                      locations, tuple(coverage), literal=args.literal,
+                                                      versions=tuple(versions), signatures=tuple(signatures))
         data["lookup_id"] = files._call_id
-        _trace(files, "search", schema.Search(scope=scope, query=args.pattern), data)
+        proof: JsonObject = {"offset": start, "next_offset": next_offset, "coverage": list(coverage),
+                             "locations": [[target, row] for target, row in locations], "literal": args.literal,
+                             "versions": [[path, version] for path, version in versions]}
+        _trace(files, "search", schema.Search(scope=scope, query=args.pattern), {**data, "search_proof": proof})
     return ToolOutcome(data, files._directory_progress(key, args.cursor, bool(hits)))
 
 
@@ -381,20 +582,26 @@ def execute_file(files: FileTools, args: schema.Strict, checkpoint: Callable[[],
     if isinstance(args, schema.BuildGrep):
         return _grep(files, args, checkpoint)
     if isinstance(args, schema.BuildWrite):
-        return _write(files, args, checkpoint)
-    if isinstance(args, schema.BuildEdit):
-        return _edit(files, args, checkpoint)
-    if isinstance(args, schema.ResolveIssue):
-        target = args.target
-        if target is not None and "/" in target:
-            target = _pages(files).get(_path(target))
-            if target is None:
-                raise LookupDenied("file")
-        command = args.model_copy(update={"target": target})
-        outcome = files.execute(command, checkpoint)
-        _trace(files, "resolve_issue", command, outcome.data)
-        return outcome
-    raise RuntimeFailure("FORBIDDEN")
+        outcome = _write(files, args, checkpoint)
+    elif isinstance(args, schema.BuildEdit):
+        outcome = _edit(files, args, checkpoint)
+    else:
+        raise RuntimeFailure("FORBIDDEN")
+    _review_guidance(files, outcome.data)
+    return outcome
+
+
+def _review_guidance(files: FileTools, feedback: JsonObject) -> None:
+    """只补充成功写入或既有缺口的反馈。缺少普通回读不会单独拒收。"""
+    if BANK_EVAL or files.context.role != "analyzer" or files._shared is None:
+        return
+    paths = {key: path for path, key in _pages(files).items()}
+    changed: list[Json] = [
+        {"file_path": paths[key], "view_range": [span.start, span.end]}
+        for key, span in files._shared.review_gaps() if key in paths
+    ]
+    if changed:
+        feedback["核查依据已变化，请重新读完原区间"] = changed
 
 
 def _new_page(path: str, content: str) -> schema.WritePage:
@@ -469,6 +676,123 @@ def _question_write(files: FileTools, path: str, content: str, checkpoint: Calla
     return ToolOutcome(data, bool(pending))
 
 
+def _save_draft(
+    files: FileTools, path: str, current: QuestionDraft, content: str | None,
+    checkpoint: Callable[[], None], *, changes: Sequence[tuple[Span, str]] = (),
+) -> ToolOutcome:
+    expected = files._draft_versions.get(path, current.revision if current.content is None else 0)
+    if expected != current.revision:
+        raise StaleRevision()
+    if content == current.content:
+        return ToolOutcome({"file_path": path, "changed": False})
+    if content is not None:
+        validate_draft(content, (*files._pages, *files._all_issues()))
+
+    lines = content.split("\n") if content is not None else []
+    if changes and lines:
+        read = _remap_draft_ranges(files._draft_reads.get(path, ()), changes)
+        delivered = _remap_draft_ranges(_draft_access(files, path, current.revision), changes)
+    else:
+        read = delivered = [Span(1, len(lines))] if lines else []
+
+    assert files._shared is not None
+    checkpoint()
+    saved = files._shared.save_question_draft(path, expected, content, files._call_id)
+    files._draft_versions[path] = saved.revision
+    files._draft_reads[path] = read
+    if files._draft_delivered is not None:
+        files._draft_delivered[path] = (saved.revision, tuple(delivered))
+    files._question_written.add(path)
+    return ToolOutcome({"file_path": path, "changed": True, "deleted": content is None,
+                        "revision": saved.revision, "line_count": len(lines)}, True)
+
+
+def _remap_draft_ranges(ranges: Sequence[Span], changes: Sequence[tuple[Span, str]]) -> list[Span]:
+    updated = list(ranges)
+    for span, text in reversed(changes):
+        count = text.count("\n") + 1
+        delta = count - (span.end - span.start + 1)
+        kept = [Span(item.start, min(item.end, span.start - 1)) for item in updated if item.start < span.start]
+        kept.extend(Span(max(item.start, span.end + 1) + delta, item.end + delta)
+                    for item in updated if item.end > span.end)
+        kept.append(Span(span.start, span.start + count - 1))
+        updated = kept
+    return updated
+
+
+def _write_draft(
+    files: FileTools, path: str, content: str, checkpoint: Callable[[], None],
+) -> ToolOutcome:
+    if not content:
+        raise PageTextError("写入内容不能为空。删除草稿请将当前全文精确替换为空。")
+    if path in _questions(files):
+        raise LookupDenied("edit_target")
+    current = _draft_snapshot(files, path)
+    if current.content is not None:
+        full = Span(1, current.content.count("\n") + 1)
+        if not _covered(_draft_access(files, path, current.revision), full):
+            raise StaleRevision()
+    return _save_draft(files, path, current, content, checkpoint)
+
+
+def _edit_draft(
+    files: FileTools, path: str, current: QuestionDraft, args: schema.BuildEdit,
+    checkpoint: Callable[[], None],
+) -> ToolOutcome:
+    assert current.content is not None
+    read = _draft_access(files, path, current.revision)
+    if not read:
+        raise StaleRevision()
+    matches = _exact_matches(path, current.content, args.old_string, args.replace_all, read, current.revision)
+    lines = tuple(current.content.split("\n"))
+    changes = _inline_replacements(lines, current.content, matches, args.new_string)
+    if any(not _covered(read, span) for span, _ in changes):
+        raise StaleRevision()
+    result = list(lines)
+    for span, text in reversed(changes):
+        result[span.start - 1:span.end] = text.split("\n")
+    return _save_draft(files, path, current, "\n".join(result) or None, checkpoint, changes=changes)
+
+
+def _finish_question_drafts(files: FileTools, checkpoint: Callable[[], None]) -> None:
+    entries: list[tuple[str, int, DraftEntry]] = []
+    versions: dict[str, int] = {}
+    for path, source in _draft_sources(files).items():
+        draft = _draft_snapshot(files, path)
+        versions[path] = draft.revision
+        if draft.content is None:
+            continue
+        span = Span(1, draft.content.count("\n") + 1)
+        if not _covered(_draft_access(files, path, draft.revision), span):
+            raise FinishFailure("疑问草稿现行修订含尚未掌握的内容，请先读取核对。", {"待查读疑问草稿": path})
+        validate_draft(draft.content, (*files._pages, *files._all_issues()))
+        entries.extend((path, draft.revision, item) for item in draft_entries(draft.content, source.fragment.id))
+    files._final_draft_versions = versions
+    if not entries:
+        return
+    outcomes = files._register_batch(tuple(item.command for _, _, item in entries), checkpoint, from_draft=True)
+    files._draft_receipts = [(*entry, outcome) for entry, outcome in zip(entries, outcomes, strict=True)]
+
+
+def commit_question_drafts(files: FileTools) -> set[str]:
+    """批次最终确认后再交接，避免提交回执中断或文件终检失败留下已撤销的疑问。"""
+    if not files.public_build or not files._finished or files._shared is None:
+        raise RuntimeFailure("FORBIDDEN")
+    if any(_draft_snapshot(files, path).revision != version for path, version in files._final_draft_versions.items()):
+        raise StaleRevision()
+    updates = tuple(files._changed_issues[str(outcome.data["issue_id"])]
+                    for _, _, _, outcome in files._draft_receipts if outcome.progress)
+    for path, revision, entry, outcome in files._draft_receipts:
+        _trace(files, "register_issue", entry.command, {**outcome.data, "file_path": path, "draft_revision": revision,
+                                                        "draft_line": entry.line, "draft_format": schema.DRAFT_QUESTION_FORMAT})
+    if updates:
+        files._shared.commit((), (), updates, "登记疑问", files._call_id)
+    created = {str(outcome.data["issue_id"]) for _, _, _, outcome in files._draft_receipts
+               if outcome.data["registered"]}
+    files._draft_receipts.clear()
+    return created
+
+
 def _move(files: FileTools, old: str, new: str, path: str, checkpoint: Callable[[], None]) -> ToolOutcome:
     assert files._shared is not None
     if files.context.role != "organizer" or old == new or new not in files._pages:
@@ -501,6 +825,12 @@ def _move(files: FileTools, old: str, new: str, path: str, checkpoint: Callable[
 def _write(files: FileTools, args: schema.BuildWrite, checkpoint: Callable[[], None]) -> ToolOutcome:
     path = _path(args.file_path)
     if path.startswith(_QUESTIONS):
+        if files.public_build:
+            if files.context.role == "resolver" and path in _questions(files):
+                raise PageTextError("冻结疑问文件只允许局部编辑已读原行。请先读取该疑问，再用 edit（编辑）填写处置列。")
+            if path not in _draft_sources(files):
+                raise LookupDenied("source_scope")
+            return _write_draft(files, path, args.content, checkpoint)
         if path in _questions(files):
             raise PageTextError("疑问文件已存在。先读取实际疑问行，再用 edit（编辑）追加。")
         return _question_write(files, path, args.content, checkpoint)
@@ -517,9 +847,87 @@ def _write(files: FileTools, args: schema.BuildWrite, checkpoint: Callable[[], N
     return outcome
 
 
+def _resolver_edit(files: FileTools, path: str, args: schema.BuildEdit, checkpoint: Callable[[], None]) -> ToolOutcome:
+    entries = _questions(files).get(path)
+    if not entries:
+        raise LookupDenied("edit_target")
+    issue = next((item for item in entries if _question_line(item) == args.old_string), None)
+    read = files._question_reads if files._question_delivered is None else files._question_delivered
+    if issue is None or read.get((path, issue.id)) != issue:
+        raise _EditMatchError("只能处置已读的单条现行疑问。原行须从行首短横复制到最后一列，不能只填编号。" + _REREAD_EDIT)
+    command = resolution_edit(issue, args)
+    outcome = files._resolve(command, checkpoint, file_edit=True)
+    current = files._all_issues()[issue.id]
+    line = _question_line(current)
+    outcome.data.update(file_path=path, line=line)
+    if _serialized_item_bytes(outcome.data) > _CATALOG_ITEMS_BYTES:
+        _trace(files, "resolve_issue", command, current.payload())
+        return ToolOutcome({"file_path": path, "issue_id": issue.id, "question_line": entries.index(issue) + 1,
+                            "outcome": current.outcome, "read_offset": 0}, outcome.progress)
+    return outcome
+
+
+def resolution_edit(issue: Issue, args: schema.BuildEdit) -> schema.ResolveIssue:
+    """共用现行原行编辑解析，历史回放仍需独立核实文件、查读、引用和回执。"""
+    if args.old_string != _question_line(issue):
+        raise PageTextError("疑问原行与本次处置前的状态不符。")
+    if args.replace_all:
+        raise PageTextError("逐项处置时只替换单条现行疑问，不使用批量替换。")
+    prefix, rest = args.old_string.rsplit(f"〔疑问 {issue.id}〕 | 状态：", 1)
+    immutable_prefix = prefix + f"〔疑问 {issue.id}〕 | "
+    if not args.new_string.startswith(immutable_prefix) or args.new_string.splitlines() != [args.new_string]:
+        raise PageTextError("请保留同一疑问的原题和编号，只在该行内更新处置列。")
+    protected = {"待核", "发现依据", "关联疑问"}
+    # 由已知原题边界解析字段。题面含分隔符或同名列不影响边界，处置列本身不得重复。
+    required = [column for column in rest.split(" | ")[1:] if column.partition("：")[0] in protected]
+    fields: dict[str, str] = {}
+    retained = []
+    for column in args.new_string[len(immutable_prefix):].split(" | "):
+        name, separator, value = column.partition("：")
+        if (not separator or not value.strip() or name in fields
+                or name not in protected | {"状态", "说明", "回链", "依据行", "处置依据", "查读", "待补"}):
+            raise PageTextError("处置列缺失、重复或格式不明确。请按读取回执示意逐列填写。")
+        if name in protected:
+            retained.append(column)
+        fields[name] = value.strip()
+    if retained != required:
+        raise PageTextError("请逐字保留原行的待核事项、发现依据和关联疑问。")
+    status = fields.get("状态")
+    common = protected | {"状态", "说明", "查读"}
+    calls = re.split(r"\s*[,，、]\s*", fields.get("查读", ""))
+    reason = fields.get("说明", "")
+    if status == "已解决" and fields.keys() <= common | {"回链", "依据行", "处置依据"}:
+        link = re.fullmatch(r"\[\[([a-zA-Z0-9_-]+)\]\]", fields.get("回链", ""))
+        citation_text = fields.get("处置依据", "")
+        citations = CITATION.findall(citation_text)
+        row_text = fields.get("依据行")
+        if (not link or not citations or CITATION.sub("", citation_text).strip()
+                or (row_text is not None and not re.fullmatch(r"[0-9]{1,9}(?:\s*[,，、]\s*[0-9]{1,9})*", row_text))):
+            raise PageTextError("已解决需填写答案页回链、对应证据编号，并在有多个候选答案行时指定行号。")
+        rows = [int(item) for item in re.split(r"\s*[,，、]\s*", row_text)] if row_text is not None else None
+        command = schema.ResolveIssue(issue_id=issue.id, outcome="resolved", target=link[1], rows=rows, reason=reason,
+                                      calls=calls, citations=citations, needed=None)
+    elif status == "当前资料不足" and fields.keys() <= common | {"待补"}:
+        command = schema.ResolveIssue(issue_id=issue.id, outcome="unresolvable", target=None, reason=reason,
+                                      calls=calls, citations=[], needed=fields.get("待补"))
+    else:
+        raise PageTextError("只提交‘已解决’或‘当前资料不足’的处置。未查完请保留原行。")
+    if not reason or not all(calls):
+        raise PageTextError("请填写查证说明并提供确实收到的查读回执编号。")
+    if not safe_to_echo(reason) or (command.needed is not None and not safe_to_echo(command.needed)):
+        raise LookupDenied("edit_target")
+    return command
+
+
 def _edit_question(
     files: FileTools, path: str, args: schema.BuildEdit, checkpoint: Callable[[], None],
 ) -> ToolOutcome:
+    if args.question_part is not None:
+        return _edit_question_part(files, path, args, checkpoint)
+    if files.public_build and files.context.role == "resolver":
+        return _resolver_edit(files, path, args, checkpoint)
+    if files.public_build and files.context.role not in ("analyzer", "organizer"):
+        raise LookupDenied("edit_target")
     entries = _questions(files).get(path, [])
     issues = [item for item in entries if _question_line(item) == args.old_string]
     if len(issues) != 1:
@@ -566,6 +974,8 @@ def _edit_question(
             record("疑问分册", source=path, target=new_path, issue=issue.id)
             return ToolOutcome({"file_path": new_path, "issue_id": issue.id}, True)
         if files.context.role in ("extractor", "analyzer") and not addition.startswith(("回链：[[", "回链:[[")):
+            if files.public_build:
+                raise PageTextError("新增疑问请写入本批核查草稿，冻结疑问只允许核对回链。")
             if path in files._question_pending:
                 raise PageTextError("追加前请先回读本文件尚待核对的疑问。")
             return _question_write(files, path, addition, checkpoint)
@@ -600,30 +1010,90 @@ def _edit_question(
     return _relink_question(files, path, issue, relink, checkpoint)
 
 
+def _edit_question_part(
+    files: FileTools, path: str, args: schema.BuildEdit, checkpoint: Callable[[], None],
+) -> ToolOutcome:
+    part = args.question_part
+    assert part is not None
+    if not files.public_build or files.context.role not in ("resolver", "analyzer", "organizer") or args.replace_all:
+        raise LookupDenied("edit_target")
+    entries = _questions(files).get(path, [])
+    if part.line > len(entries):
+        raise StaleRevision()
+    issue = entries[part.line - 1]
+    delivered = files._question_reads if files._question_delivered is None else files._question_delivered
+    revision = _question_transfer_revision(files, issue)
+    if part.issue_id != issue.id or part.revision != revision or delivered.get((path, issue.id)) != issue:
+        raise StaleRevision()
+    original = _question_line(issue)
+    key = path, issue.id, revision
+    old_offset, new_offset, segments = files._question_edits.get(key, (0, 0, []))
+    old_end = old_offset + len(args.old_string)
+    if (part.old_offset != old_offset or part.new_offset != new_offset or old_end > len(original)
+            or original[old_offset:old_end] != args.old_string
+            or (not args.old_string and old_offset < len(original))
+            or (not part.final and not (args.old_string or args.new_string))):
+        raise StaleRevision()
+    new_end = new_offset + len(args.new_string)
+    if not part.final:
+        checkpoint()
+        segments.append(args.new_string)
+        files._question_edits[key] = old_end, new_end, segments
+        return ToolOutcome({"file_path": path, "pending_question": issue.id, "question_line": part.line,
+                            "revision": revision, "old_offset": old_end, "new_offset": new_end})
+    if old_end != len(original):
+        raise StaleRevision()
+    combined = schema.BuildEdit(file_path=path, old_string=original, new_string="".join((*segments, args.new_string)))
+    outcome = _edit_question(files, path, combined, checkpoint)
+    files._question_edits.pop(key, None)
+    if files.context.role == "resolver" and "line" in outcome.data:
+        command = resolution_edit(issue, combined)
+        _trace(files, "resolve_issue", command, files._all_issues()[issue.id].payload())
+    return ToolOutcome({"file_path": path, "issue_id": issue.id, "question_line": part.line,
+                        "read_offset": 0, "assembled_question": True}, outcome.progress)
+
+
 def _relink_question(
     files: FileTools, path: str, issue: Issue, relink: schema.RelinkIssue, checkpoint: Callable[[], None],
 ) -> ToolOutcome:
     outcome = files._relink(relink, checkpoint)
+    if isinstance(located := outcome.data.pop("定位行", None), list):
+        relink = schema.RelinkIssue(issue_id=relink.issue_id, target=relink.target,
+                                    rows=cast(list[int], located), citations=relink.citations)
     _trace(files, "relink_issue", relink, outcome.data)
     if outcome.progress:
-        files._question_pending.setdefault(path, set()).add(issue.id)
+        if not files.public_build:
+            files._question_pending.setdefault(path, set()).add(issue.id)
         files._question_written.add(path)
     outcome.data["file_path"] = path
+    if _serialized_item_bytes(outcome.data) > _CATALOG_ITEMS_BYTES:
+        return ToolOutcome({"file_path": path, "issue_id": issue.id, "read_offset": 0}, outcome.progress)
     return outcome
 
 
 def _edit(files: FileTools, args: schema.BuildEdit, checkpoint: Callable[[], None]) -> ToolOutcome:
     path = _path(args.file_path)
     if path.startswith(_QUESTIONS):
+        if path in _draft_sources(files):
+            if args.question_part is not None:
+                raise LookupDenied("edit_target")
+            current = _draft_snapshot(files, path)
+            if current.content is not None:
+                return _edit_draft(files, path, current, args, checkpoint)
+            raise PageTextError("当前疑问草稿尚未创建。请先写入再编辑。")
         return _edit_question(files, path, args, checkpoint)
+    if args.question_part is not None:
+        raise LookupDenied("edit_target")
     key = _pages(files).get(path)
     if key is None:
+        if path.startswith("wiki/"):
+            raise PageTextError("当前构建目录中未找到该页。请先查找并读取实际文件，再编辑。")
         raise LookupDenied("edit_target")
     files._check_write(key)
-    if pending := files._pending.get(key):
+    if not files.public_build and (pending := files._pending.get(key)):
         raise PendingReadback(pending.span.start, pending.span.end)
     page = files._page(key)
-    read = files._editable_read(key)
+    read = files._edit_access(key)
     old = tuple(args.old_string.splitlines())
     if not read:
         raise _EditMatchError(str(StaleRevision()))
@@ -639,7 +1109,7 @@ def _edit(files: FileTools, args: schema.BuildEdit, checkpoint: Callable[[], Non
     if not starts or len(matches) != len(starts):
         if starts and old_text != "\n".join(old):
             matches = _exact_matches(path, original, old_text, args.replace_all, read, revision)
-        replacements = _inline_replacements(page, original, matches, new_text)
+        replacements = _inline_replacements(page.lines, original, matches, new_text)
         outcome = _apply_replacements(files, page, replacements, checkpoint)
         outcome.data["file_path"] = path
         return outcome
@@ -752,9 +1222,9 @@ def _exact_matches(
 
 
 def _inline_replacements(
-    page: PageSnapshot, original: str, matches: list[tuple[int, int]], new: str,
+    lines: tuple[str, ...], original: str, matches: list[tuple[int, int]], new: str,
 ) -> list[tuple[Span, str]]:
-    offsets = _line_offsets(page.lines)
+    offsets = _line_offsets(lines)
     groups: list[tuple[Span, list[tuple[int, int]]]] = []
     for left, right in matches:
         span = _matched_span(original, offsets, left, right)
@@ -781,11 +1251,11 @@ def _apply_replacements(
 ) -> ToolOutcome:
     assert isinstance(files._editor, KnowledgeEditor)
     key = page.info.id
-    read = files._editable_read(key)
+    read = files._edit_access(key)
     if any(not _covered(read, span) for span, _ in replacements):
         raise StaleRevision()
     files._editor.set_pages(files._page_infos())
-    role, draft_evidence = files.context.role, files._draft_evidence()
+    role, draft_evidence = files.context.role, files._draft_evidence(key)
     raw_evidence = {item.id for doc in files._documents.values() for item in doc.evidence
                     if _covered(files._exposed_ranges.get(("raw", doc.id), ()), item.span)} & draft_evidence
     moved_facts: set[str] = set()
@@ -797,6 +1267,7 @@ def _apply_replacements(
                 moved_facts.update(fact_key(target.lines[item.span.start - 1]) for item in target.evidence
                                    if _covered(reviewed, item.span))
     updated = page
+    changes: list[PageChange] = []
     for span, content in reversed(replacements):
         checkpoint()
         end = frontmatter_end(updated.lines)
@@ -833,8 +1304,11 @@ def _apply_replacements(
             validate_removal(updated, change.start, change.stop, change.lines, role=role, raw_evidence=raw_evidence,
                              moved_facts=moved_facts)
         citations = {item.id for item in change.evidence}
-        files._known_evidence(tuple(citations))
-        updated, _ = files._compose(updated, change, citations)
+        files._known_evidence(tuple(citations), editing=key)
+        composed, _ = files._compose(updated, change, citations)
+        if composed != updated:
+            changes.append(change)
+        updated = composed
         if changed_header:
             updated = replace(updated, info=page_info(updated.info, updated.lines))
         else:
@@ -849,12 +1323,13 @@ def _apply_replacements(
     start, end = differences[0][3] + 1, differences[-1][4]
     row = min(start, len(updated.lines))
     affected = Span(start, end) if end >= start else Span(row, row)
-    return _commit_edit(files, updated, affected, start, end, differences[-1][2] + 1, checkpoint)
+    return _commit_edit(files, updated, affected, start, end, differences[-1][2] + 1, checkpoint,
+                        edits=tuple(changes))
 
 
 def _commit_edit(
     files: FileTools, updated: PageSnapshot, affected: Span, start: int, end: int, stop: int,
-    checkpoint: Callable[[], None],
+    checkpoint: Callable[[], None], *, edits: tuple[PageChange, ...] = (),
 ) -> ToolOutcome:
     assert files._shared is not None
     if updated == files._page(updated.info.id):
@@ -865,8 +1340,9 @@ def _commit_edit(
                      for item in updated.evidence if start <= item.span.start and item.span.end <= end)
     rev = PageChange(updated.info.id, start, stop, lines, evidence)
     files._shared.commit((updated,), (), (), "通用文件局部编辑", files._call_id)
-    files._stage(updated, affected, rev)
-    files._refresh()
+    files._stage(updated, affected, rev, edits=edits)
+    if not files.public_build:
+        files._refresh()
     data: JsonObject = {"start": affected.start, "end": affected.end,
                         "revision": files._pages[updated.info.id].revision}
     files._edit_guidance(updated.info.id, data)
@@ -882,7 +1358,7 @@ def _report_paths(files: FileTools, paths: list[str] | None) -> None:
         return
     actual = _written_paths(files)
     if len(paths) != len(set(paths)) or {path.removeprefix("./") for path in paths} != actual:
-        record("写入清单核对提醒", message="可选自报路径重复或与记录不符，采用实际写入与回读记录。")
+        record("写入清单核对提醒", message="可选自报路径重复或与记录不符，采用实际写入记录。")
 
 
 def _organizer_check(files: FileTools, result: schema.BuildOrganization, problems: JsonObject) -> dict[str, str]:
@@ -922,10 +1398,6 @@ def _organizer_check(files: FileTools, result: schema.BuildOrganization, problem
                     issues[key].resolution_citations for key in lost)
     preview = render_pages(active, review, frozenset(k for k, v in issues.items() if v.stage == "extractor"),
                            source_names, organized=locatable, baseline=files.organizer_baseline)
-    business = [page for page in preview.values() if page.info.category in ("entities", "metrics", "relations")]
-    evidence = files._editor.evidence_ids
-    if not any(item.id in evidence for page in business for item in page.evidence):
-        problems["可查证业务事实"] = "当前候选尚无任何可定位原文的业务事实。请查核已读资料和候选页，补齐有真实依据的事实。"
     provisional = pending_links(preview)
     if provisional:
         record("整理质量提醒", missing_links=provisional, message="普通待补链接保留原样，在报告中提示。")
@@ -941,7 +1413,9 @@ def _organizer_check(files: FileTools, result: schema.BuildOrganization, problem
     entries = catalog_entries(preview["_index"].lines, notes=notes)
     if notes:
         record("整理质量提醒", messages=notes)
-    required = preview.keys() - {"_index", "skill"}
+    required = {key for key in preview.keys() - {"_index", "skill"} if not (
+        preview[key].info.category == "open_questions" and QUESTION_READ_PAGE.fullmatch(key)
+    )}
     missing = sorted(required - entries)
     if missing:
         problems["遗漏的索引入口"] = {"页面": [*missing[:_PAGE_SIZE]], "剩余数量": len(missing),
@@ -955,7 +1429,7 @@ def _organizer_check(files: FileTools, result: schema.BuildOrganization, problem
                  if len(snapshot_bytes(page)) > _MAX_PAGE_BYTES}
     if oversized:
         problems["文件超限"] = {"当前字节数": {**oversized}, "单文件上限字节": _MAX_PAGE_BYTES,
-                            "处理": "请按主题拆分超限文件，保留事实、来源和历史，更新相关入口与链接，回读后再提交。"}
+                            "处理": "请按主题拆分超限文件，保持每条条款与其适用条件完整，保留来源和历史。更新入口及链接、回读后再提交。"}
     if result.changes:
         text = result.changes if isinstance(result.changes, str) else "\n".join(result.changes)
         mentioned = set(re.findall(r"wiki/[A-Za-z0-9/_-]+\.md", text))
@@ -1008,6 +1482,7 @@ def _assess_migrations(
     problems: JsonObject,
 ) -> None:
     missing: list[Json] = []
+    unread: set[str] = set()
     paths = {key: path for path, key in _pages(files).items()}
     for key, target in final_targets.items():
         proof = files._migration_proofs.get(key)
@@ -1020,6 +1495,10 @@ def _assess_migrations(
         if not dropped:
             # 迁移前已向模型核对过旧页，复验时只交回目标页随后发生的变化。
             _review_facts(files, proof.destination, page, final_targets)
+        if files.public_build and (
+            page.info.id != proof.destination.info.id or page.lines != proof.destination.lines
+        ) and not _covered(files._editable_read(target), Span(1, len(page.lines))):
+            unread.add(paths[target])
         aliases = {key, proof.origin.info.title, *proof.origin.info.aliases,
                    proof.destination.info.title, *proof.destination.info.aliases}
         missing_names = aliases - {page.info.title, *page.info.aliases}
@@ -1028,6 +1507,8 @@ def _assess_migrations(
                             "缺失事实和来源": len(dropped), "缺失旧名称和别名": len(missing_names)})
     if missing:
         problems["迁移后缺失原有事实或别名"] = missing
+    if unread:
+        problems["迁移后待复读的最终目标"] = [*sorted(unread)]
 
 
 def _assess_links(files: FileTools, issues: dict[str, Issue], lost: tuple[str, ...], problems: JsonObject) -> None:
@@ -1054,14 +1535,65 @@ def _assess_links(files: FileTools, issues: dict[str, Issue], lost: tuple[str, .
     files._warned_links.update(recoverable)
 
 
-def finish_build(files: FileTools, supplied: dict[str, object], checkpoint: Callable[[], None]) -> JsonObject:
-    from .knowledge_pages import redirect_issue_resolutions, unlocatable_resolutions
+def checkpoint_progress(files: FileTools) -> JsonObject:
+    """只列正在处理的入口和版本。所有已交付的授权及操作仍由文件工具掌握。"""
+    progress: JsonObject = {"角色": files.context.role, "批次": files.context.batch_id,
+                            "待补读": files.missing_reads(), "已读区间数": len(files._reads)}
+    progress["近期查读"] = [
+        {"范围": item.scope, "目标": item.target, "起行": item.span.start, "末行": item.span.end,
+         "版本": files._read_revisions.get(item.target)} for item in files._reads[-6:]]
+    progress["待回读疑问文件"] = [*sorted(files._question_pending)[:20]]
+    current_issues = files._all_issues()
+    progress["疑问未提交分段"] = [
+        {"路径": path, "编号": key, "修订": revision, "原文下一字符": value[0], "新文下一字符": value[1]}
+        for (path, key, revision), value in list(files._question_edits.items())[-6:]
+        if key in current_issues and _question_transfer_revision(files, current_issues[key]) == revision
+    ]
+    if files.context.role in ("extractor", "analyzer", "organizer"):
+        paths = _pages(files)
+        written = sorted(_written_paths(files))
+        progress["已写文件总数"] = len(written)
+        progress["已写文件示例"] = [
+            {"路径": path, "修订": files._pages[paths[path]].revision if path in paths else None}
+            for path in written[:20]]
+        if files.context.role == "organizer":
+            progress["已列目录文件数"] = len(files._build_catalog_paths.intersection(paths))
+            progress["待列目录文件数"] = len(paths.keys() - files._build_catalog_paths)
+            progress["已记录迁移"] = [
+                {"原页": key, "目标页": proof.destination.info.id}
+                for key, proof in list(files._migration_proofs.items())[-20:]]
+            progress["已移除入口数"] = len(files._removed)
+        else:
+            progress["本批片段数"] = sum(part.batch_id == files.context.batch_id
+                                        for doc in files._documents.values() for part in doc.fragments)
+            progress["已登记疑问数"] = len(files._registered)
+            progress["本轮已写疑问文件数"] = len(files._question_written)
+    if files.context.role == "resolver":
+        issues = files._all_issues()
+        pending = {key for key in files._selected_issues if issues[key].outcome == "still_open"}
+        progress["本轮总数"] = len(files._selected_issues)
+        progress["待查数"] = len(pending)
+        progress["待查入口"] = pending_locations(files, pending)
+        progress["最近查读回执"] = [
+            {"编号": key, "范围": files._lookups[key].scope, "位置": files._lookups[key].target,
+             "版本": files._lookups[key].revision} for key in _recent_resolution_lookups(files)]
+    return progress
 
-    if files._finished:
-        raise RuntimeFailure("INVALID_RESULT")
-    files._refresh()
-    role = files.context.role
-    validated = schema.BUILD_RESULTS[role].model_validate(supplied)
+
+def pending_locations(files: FileTools, pending: set[str]) -> list[Json]:
+    """按实际挂载顺序返回第一页，展示数量不限制处理总数。"""
+    locations: list[Json] = []
+    for path, items in _questions(files).items():
+        for line, item in enumerate(items, 1):
+            if item.id in pending:
+                locations.append({"编号": item.id, "文件": path, "行": line})
+            if len(locations) >= 20:
+                return locations
+    return locations
+
+
+def pending_file_reads(files: FileTools) -> JsonObject:
+    """任务定位与交卷共用实际挂载路径。只算未读差集，不产生任何查读凭据。"""
     problems = files.missing_reads()
     if isinstance(pending := problems.get("待补读区间"), list):
         sources = _inputs(files)
@@ -1085,6 +1617,18 @@ def finish_build(files: FileTools, supplied: dict[str, object], checkpoint: Call
         if actions:
             problems["待补读文件"] = actions
             del problems["待补读区间"]
+    return problems
+
+
+def finish_build(files: FileTools, supplied: dict[str, object], checkpoint: Callable[[], None]) -> JsonObject:
+    from .knowledge_pages import redirect_issue_resolutions, unlocatable_resolutions
+
+    if files._finished:
+        raise RuntimeFailure("INVALID_RESULT")
+    files._refresh()
+    role = files.context.role
+    validated = schema.BUILD_RESULTS[role].model_validate(supplied)
+    problems = pending_file_reads(files)
     if files._question_pending:
         problems["待回读疑问文件"] = {path: [*sorted(ids)] for path, ids in files._question_pending.items()}
     moved: dict[str, str] = {}
@@ -1096,12 +1640,13 @@ def finish_build(files: FileTools, supplied: dict[str, object], checkpoint: Call
             set(validated.documents_filed) != names or len(validated.documents_filed) != len(names)
         ):
             problems["归档文件清单"] = {"实际本批文件名": [*sorted(names)]}
-        covered = {row for read in files._reads if read.target == "_schema"
-                   for row in range(read.span.start, read.span.end + 1)}
-        missing_schema = [row for row, line in enumerate(files._page("_schema").lines, 1)
-                          if line.strip() and row not in covered]
-        if missing_schema:
-            problems["知识规范"] = {"未读行": [*missing_schema], "处理": "请补读规范中遗漏的内容。"}
+        if isinstance(validated, schema.BuildExtraction):
+            covered = {row for read in files._reads if read.scope == "wiki" and read.target == "_schema"
+                       for row in range(read.span.start, read.span.end + 1)}
+            missing_schema = [row for row, line in enumerate(files._page("_schema").lines, 1)
+                              if line.strip() and row not in covered]
+            if missing_schema:
+                problems["知识规范"] = {"未读行": [*missing_schema], "处理": "请补读规范中遗漏的内容。"}
         _report_paths(files, validated.memories_written)
         if not problems:
             result = files.batch_receipt()
@@ -1114,11 +1659,12 @@ def finish_build(files: FileTools, supplied: dict[str, object], checkpoint: Call
         groups = {outcome: sorted(key for key in files._selected_issues if outcomes[key].outcome == outcome)
                   for outcome in ("resolved", "unresolvable", "still_open")}
         counts = {outcome: len(ids) for outcome, ids in groups.items()}
-        if validated.model_dump() != counts:
+        remaining = groups["still_open"] if not BANK_EVAL else []
+        if remaining:
+            problems["待查疑问"] = pending_locations(files, set(remaining))
+            problems["处理"] = "请继续本轮查证。先读列出的疑问行，已核实的问题保留原处置，未查完不能结束。"
+        if validated.model_dump() != counts or remaining:
             problems["冻结疑问实际数量"] = {key: count for key, count in counts.items()}
-        if groups["still_open"]:
-            problems["尚未处置"] = {"剩余项": len(groups["still_open"]), "疑问编号": [*groups["still_open"][:_PAGE_SIZE]],
-                                  "处理": "请继续逐项查证。确实无法解决的说明查过的依据和缺少的资料。"}
         normalized = schema.ResolverResult.model_validate(groups)
     elif isinstance(validated, schema.BuildOrganization):
         try:
@@ -1130,6 +1676,8 @@ def finish_build(files: FileTools, supplied: dict[str, object], checkpoint: Call
     if role == "analyzer":
         modified_links = tuple(str(item["issue_id"]) for item in files._lost_resolutions() if isinstance(item, dict))
         _assess_links(files, files._all_issues(), modified_links, problems)
+        if problems:
+            _review_guidance(files, problems)
     if problems:
         raise FinishFailure("请集中核对以下实际缺口，再提交结果。", problems)
     if role in ("analyzer", "organizer"):
@@ -1152,5 +1700,8 @@ def finish_build(files: FileTools, supplied: dict[str, object], checkpoint: Call
         assert isinstance(files._editor, KnowledgeEditor)
         files._editor.merged_into.update(moved)
         files._removed.update(moved)
+    if isinstance(normalized, (schema.ExtractorResult, schema.AnalyzerResult)) and files.public_build:
+        _finish_question_drafts(files, checkpoint)
+        normalized = normalized.model_copy(update={"issues": sorted(files._registered)})
     files._finished = True
     return cast(JsonObject, normalized.model_dump())

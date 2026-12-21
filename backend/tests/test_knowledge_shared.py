@@ -55,7 +55,7 @@ class SharedKnowledgeTest(TestCase):
         self.worker._commit(initial_pages(), {}, "隔离夹具初始化")
         self.addCleanup(lambda: self.assertEqual(model.requests, []))
 
-    def open(self, role: Role, batch: str | None = None) -> tuple[_SharedAttempt, FileTools]:
+    def open(self, role: Role, batch: str | None = None, *, public_build: bool = False) -> tuple[_SharedAttempt, FileTools]:
         attempt = _SharedAttempt(self.worker)
         pages = attempt.pages()
         source_parts = None
@@ -68,7 +68,7 @@ class SharedKnowledgeTest(TestCase):
                           documents=self.worker._documents if role != "organizer" else (), source_parts=source_parts,
                           editor=KnowledgeEditor([page.info for page in pages], self.worker._source_names,
                                                  self.worker._evidence_text), shared=attempt,
-                          selected_issues=frozenset(self.worker._issues))
+                          selected_issues=frozenset(self.worker._issues), public_build=public_build)
         tools.begin()
         return attempt, tools
 
@@ -351,9 +351,8 @@ class SharedKnowledgeTest(TestCase):
         existing = self.read(other_batch, page_id, start, end)
         self.assertEqual(existing["lines"], verified["lines"])
         self.assertIn("资料 d1", existing["next_action"])
-        with self.assertRaises(RuntimeFailure) as denied:
-            self.read(other_batch, "d1", 1, 1, scope="raw")
-        self.assertEqual(denied.exception.code, "FORBIDDEN")
+        other_source = self.read(other_batch, "d1", 1, 1, scope="raw")
+        self.assertTrue(other_source["citations"])
         own = self.read(other_batch, "d2", 1, 1, scope="raw")["citations"]
         added = self.tool(other_batch, EditText(page_id=page_id, content=f"另一来源确认乙事项。[{own[0]}]"))
         self.assertIn("另一来源确认乙事项", self.read(other_batch, page_id, added["end"], added["end"])["lines"][0])
@@ -454,6 +453,15 @@ class SharedKnowledgeTest(TestCase):
                                    content="许可已启用。[d4-c0002]\n可编辑附件。[d4-c0001]"))
         self.read(checker, target, row, row + 1)
         update = RelinkIssue(issue_id=issue, target=target, rows=[row], citations=["d4-c0002"])
+        _, other = self.open("analyzer", "b0003")
+        self.tool(other, ListIssues(cursor=None))
+        self.read(other, "d4", 1, 3, scope="raw")
+        self.read(other, target, row, row + 1)
+        other.begin_response()
+        with self.assertRaises(RuntimeFailure) as denied:
+            self.tool(other, update)
+        self.assertEqual(denied.exception.code, "FORBIDDEN")
+        self.assertEqual(self.worker._issues[issue], prior)
         with self.assertRaises(RuntimeFailure):  # 回读尚未交付。
             self.tool(checker, update)
         checker.begin_response()
@@ -699,8 +707,14 @@ class SharedKnowledgeTest(TestCase):
                 if ordinal == 2:
                     earlier = f"{prefix}-d4-part-1"
                     self.read(tools, earlier, 1, 7)
-                    added = self.tool(tools, EditText(page_id=earlier, content=f"同资料跨段。[{proof}]"))
-                    self.assertIn("同资料跨段", self.read(tools, earlier, added["end"], added["end"])["lines"][0])
+                    edit = EditText(page_id=earlier, content=f"同资料跨段。[{proof}]")
+                    if prefix == "contract":
+                        added = self.tool(tools, edit)
+                        self.assertIn("同资料跨段", self.read(tools, earlier, added["end"], added["end"])["lines"][0])
+                    else:
+                        with self.assertRaises(RuntimeFailure) as denied:
+                            self.tool(tools, edit)
+                        self.assertEqual(denied.exception.code, "FORBIDDEN")
                 page = self.tool(tools, WritePage(page_id=f"{prefix}-{key}", title="采样结果", content=body))
                 self.read(tools, page["page_id"], page["start"], page["end"])
         views = legacy_render_pages(self.worker._pages, {}, frozenset(), self.worker._source_names, organized=True)

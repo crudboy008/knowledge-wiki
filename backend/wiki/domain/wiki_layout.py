@@ -12,6 +12,11 @@ _THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$"
 _HEADING = re.compile(r"^ {0,3}#{1,6}(?: |$)")
 _BLOCK_STARTS = (_LIST_MARKER, _QUOTE_MARKER, _FENCE, _THEMATIC_BREAK, _HEADING)
 
+# 疑问的派生只读续页。与模型命名的 questions-d<资料编号>[-<主题>] 分册区分。
+QUESTION_READ_PAGE = re.compile(r"questions-read-(d[0-9]+)-([a-f0-9]{32})-([1-9][0-9]*)\Z")
+QUESTION_READ_ENTRY = re.compile(r"- 查看完整疑问：\[\[(questions-read-[a-z0-9-]+)\]\] <!-- 正文摘要：([a-f0-9]{64}) -->\Z")
+QUESTION_READ_BODY = "<!-- 疑问正文续读 -->"
+
 
 def _strip_quotes(content: str, limit: int | None = None) -> tuple[str, int]:
     depth = 0

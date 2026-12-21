@@ -1,6 +1,6 @@
 import type {
   Answer, Archives, Ask, Build, Chat, Chats, Evidence, Gaps, Library, LibraryCreate, LibraryUpdate, Page, Pages, Problem, Run,
-  RetrievalEvent, RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
+  ResumePreview, RetrievalEvent, RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
 } from './contracts'
 import type { TracePageResult, TraceQuery, TraceView } from './build-trace'
 
@@ -170,6 +170,9 @@ export function buildForm(input: Build) {
   const form = new FormData()
   form.append('confirmed', 'true')
   if (input.sample_id !== undefined) form.append('sample_id', input.sample_id)
+  if (input.resume_run_id !== undefined) form.append('resume_run_id', input.resume_run_id)
+  if (input.resume_stage !== undefined) form.append('resume_stage', input.resume_stage)
+  if (input.preview_digest !== undefined) form.append('preview_digest', input.preview_digest)
   if (input.base_run_id !== undefined) {
     form.append('base_run_id', input.base_run_id)
     for (const id of input.keep_ids?.length ? input.keep_ids : ['']) form.append('keep_ids', id)
@@ -194,6 +197,9 @@ export const api = {
   samples: () => request<Samples>(endpoint('/samples')),
   runs: () => request<Runs>(endpoint('/runs')),
   run: (id: string) => request<RunDetail>(endpoint(run(id))),
+  resumePreview: (id: string, libraryId: string) => request<ResumePreview>(endpoint(`${run(id)}/resume-preview`), {
+    headers: { 'X-Library-Id': libraryId },
+  }),
   trace: <View extends TraceView>(id: string, view: View, query: TraceQuery, signal?: AbortSignal) =>
     request<TracePageResult<View>>(endpoint(`${run(id)}/trace`, { view, ...query }), signal ? { signal } : undefined),
   build: (input: Build, key: string, libraryId?: string) => request<Run>(endpoint('/runs'), {

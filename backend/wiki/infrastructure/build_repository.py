@@ -12,13 +12,17 @@ from tempfile import NamedTemporaryFile
 
 from pydantic import ValidationError
 
+from ..application.build_records import RecordSink
 from ..application.build_ports import Progress, ReleaseEvidence
 from ..application.build_service import BuildFailure, BuildReport, EventBatch, EventData, FailureStatus
 from ..domain.build_usage import BuildUsage
 from ..domain.materials import BuildError, PreparedRun, RunRecord, digest, doc_summary
-from .knowledge_store import KnowledgeStore, now, unavailable
+from ..runtime.archive import ArchiveFailure, RESTRICTED_EVENT, current_request
+from . import candidate_journal, request_journal
+from .knowledge_store import KnowledgeStore, mark_preflight_failure, now, unavailable
 from .library_repository import require_active_run
 from .build_records import LocalRecords
+from .resume_history import history, history_rows
 from .material_files import _safe_path, json_bytes
 
 _LOG = logging.getLogger(__name__)
@@ -129,8 +133,98 @@ class BuildRepository:
     def __init__(self, store: KnowledgeStore) -> None:
         self._store = store  # 与资料入库和发布复用同一写事务及本机连接。
 
-    def records(self, run_id: str) -> LocalRecords:
-        return LocalRecords(self._store.path(run_id))
+    def records(self, run_id: str) -> RecordSink:
+        with self._store.transaction() as db:
+            resolving = db.execute("SELECT 1 FROM resolver_resumes WHERE run_id=?", (run_id,)).fetchone() is not None
+            sealed = self._store.find_run(db, run_id).status not in ("queued", "running")
+            output = None if sealed else LocalRecords(self._store.path(run_id))
+
+        def guarded(kind: str, data: dict[str, object]) -> None:
+            nonlocal sealed
+            if sealed and kind != "回执计量":
+                raise ArchiveFailure()
+            try:
+                if kind == "整理交付":
+                    from uuid import uuid4
+                    group = uuid4().hex
+                    with self._store.transaction() as connection:
+                        candidate_journal.begin_group(connection, run_id, {
+                            "group_id": group, "agent": data["agent"], "operation": kind,
+                            "before": {}, "after": {}, "moves": data["moves"],
+                        })
+                        candidate_journal.finish_group(connection, run_id, group)
+                    return
+                if kind == "核查提交依据":
+                    with self._store.transaction() as connection:
+                        candidate_journal.save_review(connection, run_id, data)
+                    return
+                if kind in ("暂存候选操作", "提交候选操作"):
+                    with self._store.transaction() as connection:
+                        if kind == "暂存候选操作":
+                            candidate_journal.begin_group(connection, run_id, data)
+                        else:
+                            candidate_journal.finish_group(connection, run_id, str(data["group_id"]))
+                    return  # 前后正文和回链不进入普通执行日志。
+                if kind == RESTRICTED_EVENT and data.get("action") == "计量预留":
+                    with self._store.transaction() as connection:
+                        request_journal.verify_dispatches(connection, run_id, self._store.path(run_id),
+                                                          self._store.audit, apply=True, finished_only=True)
+                        request_journal.prepare(connection, run_id, data, current_request.get())
+                elif kind == "进入发送":
+                    with self._store.transaction() as connection:
+                        request_journal.enter(connection, run_id, data)
+                        if resolving:
+                            if data.get("agent") in ("builder", "extractor"):
+                                raise ValueError("续接不允许再次规划或提取。")
+                            changed = connection.execute(
+                                "UPDATE resolver_resumes SET send_state='entered' WHERE run_id=? "
+                                "AND COALESCE(json_extract(summary,'$.local_publish'),0)=0 "
+                                "AND (send_state='entered' OR (send_state='pending' AND "
+                                "?=CASE WHEN json_extract(summary,'$.only_organize')=1 THEN 'organizer' "
+                                "WHEN json_extract(summary,'$.local_finish')=1 THEN 'analyzer' ELSE 'resolver' END))",
+                                (run_id, data.get("agent")),
+                            )
+                            if changed.rowcount != 1:
+                                raise ValueError("首次发送与已核准的续接步骤不符。")
+                elif kind == "传输结束" and not data.get("complete"):
+                    with self._store.transaction() as connection:
+                        connection.execute("UPDATE build_dispatches SET transport_ended=1 WHERE run_id=? "
+                                           "AND charge_id=? AND state='sent'", (run_id, data["charge_id"]))
+                        request_journal.verify_dispatches(connection, run_id, self._store.path(run_id),
+                                                          self._store.audit, apply=True, finished_only=True)
+                elif kind == RESTRICTED_EVENT and data.get("action") in ("轮次请求失败", "轮次请求中断"):
+                    with self._store.transaction() as connection:
+                        connection.execute("UPDATE build_dispatches SET state='unsent' WHERE run_id=? "
+                                           "AND request_key=? AND state='prepared'", (run_id, data.get("request_key")))
+                elif kind == "回执计量":
+                    with self._store.transaction() as connection:
+                        row = connection.execute("SELECT request_key FROM build_dispatches WHERE run_id=? AND charge_id=?",
+                                                 (run_id, data["charge_id"])).fetchone()
+                        if not row:
+                            raise request_journal.denied()
+                        ok = request_journal.settle(connection, run_id, row[0], str(data["charge_id"]),
+                                                    data.get("input_tokens"), data.get("output_tokens"))
+                        closed = self._store.find_run(connection, run_id).status != "running"
+                    if not ok:
+                        raise request_journal.denied()
+                    if closed:
+                        return
+            except (BuildError, sqlite3.Error, KeyError, ValueError, TypeError):
+                raise ArchiveFailure() from None
+            if output is None:
+                raise ArchiveFailure()
+            output(kind, data)
+            if kind == "构建终态":
+                sealed = True
+
+        return guarded
+
+    def reconcile(self, run_id: str, key: str, charge: str, incoming: int | None, outgoing: int | None) -> None:
+        """只接受渠道核实过的终态。不启动执行器，也不把新回执追写进封存档。"""
+        with self._store.transaction() as db:
+            ok = request_journal.settle(db, run_id, key, charge, incoming, outgoing)
+        if not ok:
+            raise request_journal.denied()
 
     def current(self, run_id: str) -> RunRecord:
         with _local_storage():
@@ -169,12 +263,14 @@ class BuildRepository:
                 documents = json.loads(_safe_path(root, "selection.json").read_bytes())
                 if not isinstance(documents, list) or not documents:
                     raise ValueError("选材快照缺少已确认的资料。")
-            return {
+            rows = history_rows(connection, run_id)
+            detail: dict[str, object] = {
                 "run": asdict(run), "documents": documents, "plan": self._optional_json(root, "plan.json"),
                 "report": self._optional_json(root, "report.json"), "events": events, "last_seq": len(events),
                 "usage": None if usage is None else usage.model_dump(mode="json"),
             }
-        raise AssertionError("无法取得构建详情。")
+        detail.update(history(self._store, rows, run_id))
+        return detail
 
     @staticmethod
     def _optional_json(root: Path, name: str) -> dict[str, object] | None:
@@ -296,6 +392,8 @@ class BuildRepository:
                     (terminal, now(), json.dumps([asdict(item) for item in failures], ensure_ascii=False), run_id,
                      state.status, state.cancel_requested),
                 )
+                if terminal == "failed":
+                    mark_preflight_failure(connection, run_id)
                 finished = self._store.find_run(connection, run_id)
             with self._store.transaction():
                 self._store._reconcile_terminal_event(finished)

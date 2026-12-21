@@ -105,13 +105,13 @@ def write_snapshots(root: Path, run: PreparedRun) -> None:
             _write(root, original, source.original_bytes)
 
 
-def write_preparation(root: Path, run: PreparedRun) -> tuple[str, str]:
+def preparation_bytes(run: PreparedRun) -> tuple[bytes, bytes]:
+    """写入与只读恢复预览使用同一份规范清单。"""
     entries = []
     for document in run.documents:
         source = document.source
         snapshot, zh, en, original = _paths(document.doc_id)
         standard = document.text.encode("utf-8")
-        _write(root, zh, standard)
         entries.append(DocumentEntry(
             doc_id=document.doc_id, name=source.display_name, date=source.source_date,
             synthetic=source.simulated, source_url=source.source_url,
@@ -125,6 +125,13 @@ def write_preparation(root: Path, run: PreparedRun) -> tuple[str, str]:
     manifest = SourceManifest(run_id=run.run_id, confirmed=True, documents=tuple(entries))
     sources = json_bytes(manifest.model_dump(mode="json"))
     batches = json_bytes({"run_id": run.run_id, "batches": [asdict(batch) for batch in run.batches]})
+    return sources, batches
+
+
+def write_preparation(root: Path, run: PreparedRun) -> tuple[str, str]:
+    sources, batches = preparation_bytes(run)
+    for document in run.documents:
+        _write(root, _paths(document.doc_id)[1], document.text.encode("utf-8"))
     _write(root, "sources.json", sources)
     _write(root, "batches.json", batches)
     return digest(sources), digest(batches)

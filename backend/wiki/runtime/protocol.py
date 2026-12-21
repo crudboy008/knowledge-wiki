@@ -95,6 +95,19 @@ class Usage:
     reasoning_tokens: int | None = None  # 推理词元数，缺失表示上游未提供
 
 
+class DeliveryStopped(RuntimeFailure):
+    """本轮不可再发送，留待人工续接。"""
+
+    def __init__(self, message: str = "无法确认送达或上游终态，已停止后续派发。", *, uncertain: bool = True) -> None:
+        self.uncertain = uncertain  # 送达不明需全局停止，已确认终态的纠错耗尽只结束当前角色。
+        super().__init__("UPSTREAM_ERROR")
+        self.args = (message,)
+
+
+class LocalToolLoop(RuntimeFailure):
+    """本机代理明确未外发，要求纠正工具循环。"""
+
+
 class RejectedModelReply(RuntimeFailure):
     """保留可核对的用量及白名单结束原因，不携带上游原文。"""
 
