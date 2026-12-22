@@ -222,7 +222,20 @@ def resolution_value(issue: Issue) -> tuple[object, ...]:
 
 
 def _pack(value: Issue | PageSnapshot, revision: int) -> str:
-    return json.dumps([revision, asdict(value)], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    data = asdict(value)
+    # 维护字段未设置时仍使用旧回执的字面格式，保持已存回读摘要一致。
+    if isinstance(value, PageSnapshot):
+        if value.info.file_name is None:
+            del data["info"]["file_name"]
+        if value.inherited_bytes is None:
+            del data["inherited_bytes"]
+        else:
+            data["inherited_bytes"] = value.inherited_bytes.decode("utf-8")
+        if value.renamed_from is None:
+            del data["renamed_from"]
+    elif value.has_original_resolution is False:
+        del data["has_original_resolution"]
+    return json.dumps([revision, data], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def stage(
@@ -270,13 +283,20 @@ def unpack(entries: Mapping[str, str]) -> tuple[dict[str, PageSnapshot], dict[st
                 info = data["info"]
                 info["aliases"] = tuple(info["aliases"])
                 evidence = tuple(Evidence(item["id"], Span(**item["span"])) for item in data["evidence"])
-                page = PageSnapshot(PageInfo(**info), tuple(data["lines"]), evidence, data["source_doc_id"])
+                file_name, inherited, renamed = info.get("file_name"), data.get("inherited_bytes"), data.get("renamed_from")
+                if any(value is not None and not isinstance(value, str) for value in (file_name, inherited, renamed)):
+                    raise ValueError
+                page = PageSnapshot(PageInfo(**info), tuple(data["lines"]), evidence, data["source_doc_id"],
+                                    inherited_bytes=inherited.encode("utf-8") if inherited is not None else None,
+                                    renamed_from=renamed)
                 if key != "page:" + page.info.id or _pack(page, revision) != payload:
                     raise ValueError
                 pages[page.info.id] = page
                 revisions[page.info.id] = revision
             else:
                 values: dict[str, Any] = {k: tuple(v) if isinstance(v, list) else v for k, v in data.items()}
+                if type(values.get("has_original_resolution", False)) is not bool:
+                    raise ValueError
                 issue = Issue(**values)
                 if key != "issue:" + issue.id or _pack(issue, revision) != payload:
                     raise ValueError

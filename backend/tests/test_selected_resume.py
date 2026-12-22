@@ -41,8 +41,9 @@ class SelectedResumeTests(unittest.TestCase):
         events = b'{"run_id":"resume-root","agent":"resolver","status":"failed","message":"stopped"}\n'
         trace = b'{"data":{"archive_version":2}}\n'
         with sqlite3.connect(":memory:") as db:
-            schema = Path(__file__).resolve().parents[1] / "wiki/infrastructure/knowledge_schema.sql"
-            db.executescript(schema.read_text(encoding="utf-8"))
+            schemas = Path(__file__).resolve().parents[1] / "wiki/infrastructure"
+            for name in ("knowledge_schema.sql", "conversation_schema.sql", "maintenance.sql"):
+                db.executescript((schemas / name).read_text(encoding="utf-8"))
             with (patch(f"{module}.require_active_library"), patch(f"{module}.run_library", return_value="test"),
                   patch(f"{module}.resume_chain", return_value=[]), patch(f"{module}.active_source", return_value="test"),
                   patch(f"{module}.verify_dispatches", return_value=""), patch(f"{module}.interruption", return_value=None),

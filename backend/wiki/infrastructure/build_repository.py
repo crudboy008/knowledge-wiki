@@ -22,7 +22,7 @@ from ..domain.materials import BuildError, PreparedRun, RunRecord, digest, doc_s
 from ..runtime.archive import ArchiveFailure, RESTRICTED_EVENT, RoundStart, current_request
 from ..runtime.protocol import ModelReply
 from . import candidate_journal, request_journal, retry_ledger
-from .maintenance import append_metadata
+from .maintenance import derivation_metadata
 from .knowledge_store import KnowledgeStore, mark_preflight_failure, now, unavailable
 from .library_repository import require_active_run
 from .build_records import LocalRecords
@@ -370,6 +370,7 @@ class BuildRepository:
             package = connection.execute(
                 "SELECT sources_sha256 FROM run_packages WHERE run_id=?", (run_id,),
             ).fetchone()
+            derived = derivation_metadata(connection, run_id)
             if run.status == "ready" or (package is not None and package[0] is not None):
                 lookup = self._store.published_sources if run.status == "ready" else self._store._sources
                 manifest, sources = lookup(connection, run_id)
@@ -377,12 +378,14 @@ class BuildRepository:
                              in zip(manifest.documents, sources, strict=True)]
             else:
                 documents = json.loads(_safe_path(root, "selection.json").read_bytes())
-                if not isinstance(documents, list) or not documents:
+                failed_withdrawal = (derived is not None and derived["operation"] == "withdraw_source"
+                                     and run.status == "failed" and package is None)
+                if not isinstance(documents, list) or not documents and not failed_withdrawal:
                     raise ValueError("选材快照缺少已确认的资料。")
             rows = history_rows(connection, run_id)
             catalog = resume_catalog(connection) if progress_only else None
             detail: dict[str, object] = {
-                "run": {**asdict(run), **(append_metadata(connection, run_id) or {})}, "documents": documents, "plan": self._optional_json(root, "plan.json"),
+                "run": {**asdict(run), **(derived or {})}, "documents": documents, "plan": self._optional_json(root, "plan.json"),
                 "report": self._optional_json(root, "report.json"), "events": events, "last_seq": last_seq,
                 "usage": None if usage is None else usage.model_dump(mode="json"),
             }
@@ -458,7 +461,18 @@ class BuildRepository:
             plan_sha = None
             if progress.plan is not None:
                 path = _safe_path(root, "plan.json")
-                if path.exists():
+                if progress.late_doc_ids and run.withdrawal is not None:
+                    from .material_files import _write, preparation_bytes, read_verified
+
+                    row = connection.execute("SELECT batches_sha256 FROM run_packages WHERE run_id=?", (run.run_id,)).fetchone()
+                    number = len(run.withdrawal.late_doc_ids)
+                    _write(root, f"plan-before-{number}.json", path.read_bytes())
+                    _write(root, f"batches-before-{number}.json", read_verified(root, "batches.json", row[0]))
+                    updated = _write_artifact(_safe_path(root, "batches.json"), preparation_bytes(run)[1])
+                    connection.execute("UPDATE run_packages SET batches_sha256=? WHERE run_id=?", (updated, run.run_id))
+                    connection.execute("UPDATE run_derivations SET details=? WHERE run_id=? AND operation='withdraw_source'",
+                                       (json_bytes(asdict(run.withdrawal)).decode(), run.run_id))
+                elif path.exists():
                     raise ValueError("本次构建已经登记过实际计划。")
                 plan_sha = _write_artifact(path, json_bytes(progress.plan))
             docs = list(dict.fromkeys(
@@ -483,6 +497,14 @@ class BuildRepository:
                 "pages.json": _write_artifact(_safe_path(root, "pages.json"), pages),
             }
         raise AssertionError("无法写入发布候选。")
+
+    def publish_maintained(self, run: PreparedRun) -> RunRecord:
+        with _local_storage():
+            published = self._store.publish_maintained(run)
+            with self._store.transaction():
+                self._store._reconcile_terminal_event(published)
+            return published
+        raise AssertionError("无法读取撤回发布结果。")
 
     def publish(self, run_id: str, proof: ReleaseEvidence) -> RunRecord:
         with _local_storage():

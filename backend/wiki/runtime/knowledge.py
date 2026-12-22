@@ -470,6 +470,29 @@ class KnowledgeWorker:
         self._no_facts.update({("analyzer", gap.fragment_id): gap.reason
                                for result in checkpoint.analysis.values() for gap in result.no_facts})
 
+    def next_withdrawal_sources(self) -> tuple[str, ...]:
+        from ..application.withdrawal_plan import discover
+
+        plan, base = self._run.withdrawal, self._run.derived_base
+        if plan is None or base is None or not self._run.withdrawal_sources or not self._run.inherited_batches:
+            return ()
+        expanded = discover(base, plan, tuple(self._pages.values()), original=self._run.withdrawal_sources)
+        return expanded.late_doc_ids[len(plan.late_doc_ids):]
+
+    def bind_withdrawal(self, run: PreparedRun) -> None:
+        """提取汇合后再更新工作者授权。保留原件、已提交页面及已完成记录。"""
+        if not run.withdrawal or self._resolver_started or self._active or run.run_id != self._run.run_id:
+            raise RuntimeFailure("INVALID_RESULT")
+        self._run = run
+        self._evidence_text.clear()
+        self._documents = self._bind_documents()
+        self._expected = frozenset(part for parts in self._batches.values() for part in parts)
+        moved = {p.fragment_id: b.batch_id for b in run.batches for p in b.fragments}
+        changes = {k: replace(q, batch_id=moved[q.fragment_id]) for k, q in self._issues.items()
+                   if q.fragment_id in moved and moved[q.fragment_id] != q.batch_id}
+        if changes:
+            self._commit({}, changes, "撤回补查更新疑问批次")
+
     def _bind_documents(self) -> tuple[Document, ...]:
         if not IDENTIFIER.fullmatch(self._run.run_id) or len(self._source_names) != len(self._run.documents):
             raise RuntimeFailure("INVALID_RESULT")
@@ -613,7 +636,10 @@ class KnowledgeWorker:
         for label, value in replacements.items():
             instruction = instruction.replace("{" + label + "}", value)
         task: dict[str, object] = {"任务": instruction, "知识库目录": "wiki/"}
-        if base := self._run.derived_base:
+        if self._run.withdrawal is not None:
+            task["撤回重写页"] = self._run.withdrawal.rebuild_page_ids
+            task["撤回退出页"] = self._run.withdrawal.retired_page_ids
+        elif base := self._run.derived_base:
             task["维护范围"] = {
                 "基版": base.run_id, "继承原件": [doc.doc_id for doc in base.documents],
                 "本轮新增原件": [doc.doc_id for doc in self._run.documents[len(base.documents):]],
@@ -982,6 +1008,7 @@ class KnowledgeWorker:
                           source_parts=source_parts,
                           public_build=self._public_file_tools,
                           issue_sources=self._issue_sources,
+                          withdrawal_inherited=self._withdrawal_inherited(),
                           resume_migrations=handoff.migrations if handoff is not None else (),
                           prior_pages=self.saved.touched[stage.batch] if (
                               self.saved and stage.agent == "extractor" and stage.batch) else ())
@@ -1076,10 +1103,19 @@ class KnowledgeWorker:
         files = _candidate_file_bytes(self._serialized_pages)
         self._files.check(files)
         manifest(self._pages, self._run.run_id, {cid: source for cid, (source, _) in self._evidence_text.items()},
-                 model_catalog=self._public_file_tools)
+                 model_catalog=self._public_file_tools, stable_link_ids=self._run.derived_base is not None,
+                 inherited_links=dict(self._run.derived_base.page_links) if self._run.derived_base else None)
         if self._public_file_tools and not BANK_EVAL:
             record("整理封存", snapshot={f"wiki/{path.as_posix()}": digest(content) for path, content in files.items()})
         self._organized = True
+
+    def _withdrawal_inherited(self) -> frozenset[str]:
+        base = self._run.derived_base
+        if base is None or self._run.withdrawal is None:
+            return frozenset()
+        prior = {item.id: item for item in base.issues if item.outcome == "resolved"}
+        return frozenset(key for key, item in prior.items() if item == self._issues.get(key)
+                         or replace(item, version_id=self._run.run_id) == self._issues.get(key))
 
     def _finish_organizer(self, sharing: _SharedAttempt, moves: dict[str, str]) -> None:
         removed = tuple(moves)
@@ -1094,8 +1130,10 @@ class KnowledgeWorker:
             review = []
             for key in lost:
                 item = self._issues[key]
-                if not (item.resolution_trace and (item.resolution_calls or key in self._inherited_resolved)
-                        and item.resolution_citations and set(item.resolution_citations) <= self._evidence_text.keys()):
+                historical = key in self._withdrawal_inherited()
+                if not (item.resolution_citations and set(item.resolution_citations) <= self._evidence_text.keys()
+                        and (historical or item.resolution_trace
+                             and (item.resolution_calls or key in self._inherited_resolved))):
                     raise RuntimeFailure("INVALID_RESULT")
                 if not item.review_required:
                     review.append(replace(item, review_required=True))
@@ -1107,7 +1145,8 @@ class KnowledgeWorker:
     def _update_views(self, sharing: _SharedAttempt, *, organized: bool) -> None:
         if self._public_file_tools:
             output = render_pages(self._pages, self._issues, self._selected, self._source_names,
-                                  organized=organized, baseline=self._before_organizing)
+                                  organized=organized, baseline=self._before_organizing,
+                                  inherited=self._withdrawal_inherited())
         else:
             output = legacy_render_pages(self._pages, self._issues, self._selected, self._source_names, organized=organized)
         changes = tuple(page for key, page in output.items() if page != self._pages.get(key))
@@ -1178,7 +1217,9 @@ class KnowledgeWorker:
                             splits.setdefault(source, set()).update(set(targets) & self._pages.keys())
                 pages = manifest(self._pages, self._run.run_id,
                                  {key: value[0] for key, value in self._evidence_text.items()},
-                                 splits, model_catalog=self._public_file_tools)
+                                 splits, model_catalog=self._public_file_tools,
+                                 stable_link_ids=self._run.derived_base is not None,
+                                 inherited_links=dict(self._run.derived_base.page_links) if self._run.derived_base else None)
                 digests = {f"wiki/{path.as_posix()}": digest(content) for path, content in files.items()}
                 from ..domain.wiki_layout import catalog_entries
                 entries = catalog_entries(self._pages["_index"].lines, notes=checks)
@@ -1196,7 +1237,7 @@ class KnowledgeWorker:
                 for name, keys in sorted(owners.items()):
                     if len(keys) > 1:
                         checks.append(f"名称或别名待核对：{name}（{'、'.join(sorted(keys))}）")
-                if pending := pending_links(self._pages):
+                if pending := pending_links(self._pages, stable_link_ids=self._run.derived_base is not None):
                     checks.append(f"尚有 {len(pending)} 处链接待补知识页，已按文字展示。")
                 if self._organized:
                     checks.append("整理已完成跨页链接、疑问回链及阅读入口核验")
@@ -1207,7 +1248,7 @@ class KnowledgeWorker:
         summaries = issue_summaries(self._issues, self._selected,
                                     pending_selection=self._resolver_target is not None and not self._resolver_finished)
         append = None
-        if base := self._run.derived_base:
+        if (base := self._run.derived_base) is not None and self._run.withdrawal is None:
             append = AppendEvidence(
                 base.run_id, tuple(doc.doc_id for doc in base.documents),
                 tuple(doc.doc_id for doc in self._run.documents[len(base.documents):]), base.unchecked,

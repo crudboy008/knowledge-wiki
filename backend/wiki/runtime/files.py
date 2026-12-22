@@ -215,6 +215,7 @@ class PageInfo:
     source_segment: int | None = None  # 原文分段序号，非分段资料为空。拆知识续页不改变原文归属。
     entity_type: str | None = None  # 知识规范页首的实体类型，未登记时省略。
     description: str | None = None  # 模型编写的页面用途，旧档缺省时为空。
+    file_name: str | None = None  # 人工改名后的文件裸名，页面编号保持不变。
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,7 @@ class Issue:
     resolution_calls: tuple[str, ...] = ()  # 支持原处置的上游工具调用编号。
     question_part: str | None = None  # 整理模型指定的同资料疑问分册。
     review_required: bool = False  # 回链无法定位且原处置仍可追溯时标记为待复核。
+    has_original_resolution: bool = False  # 已登记历史处置的保留标记。
 
     def payload(self) -> JsonObject:
         return {
@@ -296,6 +298,8 @@ class PageSnapshot:
     lines: tuple[str, ...] = field(repr=False)  # 只读、完整的当前快照行
     evidence: tuple[Evidence, ...]  # 快照中的证据及有效范围
     source_doc_id: str | None = None  # 来源页所属原文，空值表示共享页
+    inherited_bytes: bytes | None = field(default=None, repr=False)  # 已发布正文精确字节。
+    renamed_from: str | None = None  # 模型显式改名的来源编号。
 
 
 @dataclass(frozen=True)
@@ -573,6 +577,7 @@ class FileTools:
         public_build: bool = False,  # 正式构建只使用通用文件接口，旧档案夹具沿用原内部工具。
         issue_sources: Mapping[str, str] | None = None,  # 疑问所在文件的来源键，不提供跨批原文权限。
         resume_migrations: Sequence[MigrationProof] = (),  # 从档案复原的真实迁移快照。
+        withdrawal_inherited: frozenset[str] = frozenset(),
     ) -> None:
         context.check()
         self.context = context  # 本次角色、版本、批次和应用准入状态
@@ -586,6 +591,7 @@ class FileTools:
         self.public_build = public_build
         if public_build and (shared is None or context.role not in schema.BUILD_RESULTS):
             raise RuntimeFailure("FORBIDDEN")
+        self._withdrawal_inherited = withdrawal_inherited
         self._warned_links: set[str] = set()  # 已反馈到模型的断链疑问，后续由程序核验能否待复核发布。
         self._question_pending: dict[str, set[str]] = {}  # 虚拟疑问文件写入后尚未读取的疑问编号。
         self._question_written: set[str] = set()  # 本轮实际新增或编辑过的疑问文件路径。
@@ -1803,7 +1809,7 @@ class FileTools:
                         for item in change.evidence)
         # 局部更新较早的行时仍按正文顺序回查，同一行保持实际引用先后。
         evidence.sort(key=lambda item: (item.span.start, item.span.end))
-        return replace(page, lines=lines, evidence=tuple(evidence)), changed
+        return replace(page, lines=lines, evidence=tuple(evidence), inherited_bytes=None), changed
 
     def _stage(
         self, page: PageSnapshot, span: Span, change: PageChange, *, edits: tuple[PageChange, ...] = (),
@@ -1949,6 +1955,8 @@ class FileTools:
         if new != old and (new in self._pages or new in self._removed):
             raise PageTextError("新名称已被占用。请核对身份，同一主体用合并工具。")
         renamed = rename_text(original, new, args.title)
+        if new != old and renamed.info.file_name is not None:
+            renamed = replace(renamed, info=replace(renamed.info, file_name=None))
         changes: list[tuple[PageSnapshot, PageChange]] = []
         for info in self._page_infos():
             if info.category in ("schema", "open_questions"):
@@ -1961,7 +1969,8 @@ class FileTools:
             self._check_write(info.id)
             if pending := self._pending.get(info.id):
                 raise PendingReadback(pending.span.start, pending.span.end, recheck=pending.recheck)
-            after = replace(target, lines=lines, evidence=references(lines))
+            after = replace(target, lines=lines, evidence=references(lines), inherited_bytes=None,
+                            renamed_from=old if info.id == old and old != new else target.renamed_from)
             if after == before:
                 continue
             stop = 1 if info.id == old and new != old else len(before.lines) + 1

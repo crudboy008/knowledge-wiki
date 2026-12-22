@@ -331,7 +331,7 @@ def _assemble_app(
         application.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
     application.include_router(catalog_router(samples, runs, lambda: registered_archives))
     application.include_router(library_router(libraries))
-    application.include_router(maintenance_router(maintenance_store))
+    application.include_router(maintenance_router(maintenance_store, build_service))
     application.include_router(chat_router(chat_service, check_model))
     application.include_router(build_router(build_service))
     application.include_router(reading_router(reading_service))

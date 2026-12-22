@@ -54,6 +54,8 @@ def initial_pages(*, general_materials: bool = False) -> dict[str, PageSnapshot]
 
 
 def snapshot_bytes(page: PageSnapshot) -> bytes:
+    if page.inherited_bytes is not None and tuple(page.inherited_bytes.decode("utf-8").splitlines()) == page.lines:
+        return page.inherited_bytes
     return ("\n".join(page.lines) + "\n").encode("utf-8")
 
 
@@ -637,17 +639,22 @@ def render_pages(
     pages: Mapping[str, PageSnapshot], issues: Mapping[str, Issue], selected: frozenset[str],
     source_names: Mapping[str, str], *, organized: bool = False,
     baseline: Mapping[str, PageSnapshot] | None = None, question_details: bool = True,
+    inherited: frozenset[str] = frozenset(),
 ) -> dict[str, PageSnapshot]:
     """保留模型文件，只从结构化处置生成疑问视图。内部调用编号留在构建档案。"""
     output = {key: page for key, page in pages.items() if page.info.category != "open_questions"}
     located, missing = _resolution_locations(pages, issues, baseline) if organized else ({}, ())
-    if any(not issues[key].review_required or not issues[key].resolution_trace or not issues[key].resolution_calls
-           or not issues[key].resolution_citations for key in missing):
+    if any(not issues[key].review_required or not issues[key].resolution_citations
+           or key not in inherited and not (issues[key].resolution_trace and issues[key].resolution_calls)
+           for key in missing):
         raise RuntimeFailure("INVALID_RESULT")
     for item in _issue_pages(output, issues, selected, source_names, located, public=True,
                              question_details=question_details):
         if item.info.id in output:
             raise RuntimeFailure("INVALID_RESULT")
+        prior = pages.get(item.info.id)
+        if prior is not None and prior.info.file_name is not None:
+            item = replace(item, info=replace(item.info, file_name=prior.info.file_name))
         output[item.info.id] = item
     return output
 
@@ -684,16 +691,33 @@ def observed_splits(
     return dict(result)
 
 
-def pending_links(pages: Mapping[str, PageSnapshot]) -> tuple[tuple[str, str], ...]:
+def pending_links(pages: Mapping[str, PageSnapshot], *, stable_link_ids: bool = False) -> tuple[tuple[str, str], ...]:
     """返回实际缺少目标页的（来源页编号，目标裸名），保持正文不变。"""
+    names = {path_for(page.info, page.source_doc_id).stem for page in pages.values()} if stable_link_ids else set()
     return tuple((key, name) for key, page in pages.items() if page.info.category != "schema" for name in links_for(page.lines)
-                 if link_page_id(name) not in pages and is_deferred_link_name(name))
+                 if link_page_id(name) not in pages and name not in names and is_deferred_link_name(name))
 
 
 def manifest(
     pages: Mapping[str, PageSnapshot], run_id: str, evidence_docs: Mapping[str, str],
-    splits: Mapping[str, set[str]] | None = None, *, model_catalog: bool = False,
+    splits: Mapping[str, set[str]] | None = None, *, model_catalog: bool = False, stable_link_ids: bool = False,
+    inherited_links: Mapping[str, tuple[str, ...]] | None = None,
 ) -> bytes:
+    files: defaultdict[str, set[str]] = defaultdict(set)
+    if stable_link_ids:
+        for page in pages.values():
+            files[path_for(page.info, page.source_doc_id).stem].add(page.info.id)
+
+    def target_id(name: str, previous: tuple[str, ...]) -> str:
+        key = link_page_id(name)
+        if key in pages or name not in files:
+            return key
+        matches = files[name]
+        inherited = matches.intersection(previous)
+        if len(inherited or matches) != 1:
+            raise RuntimeFailure("INVALID_RESULT")
+        return next(iter(inherited or matches))
+
     entries: list[dict[str, object]] = []
     paths: set[Path] = set()
     for key, page in pages.items():
@@ -706,7 +730,8 @@ def manifest(
         if path in paths or page.evidence != (() if schema_page else references(page.lines)):
             raise RuntimeFailure("INVALID_RESULT")
         paths.add(path)
-        targets = {} if schema_page else dict.fromkeys(map(link_page_id, links_for(page.lines)))
+        previous = (inherited_links or {}).get(key, ())
+        targets = {} if schema_page else dict.fromkeys(target_id(name, previous) for name in links_for(page.lines))
         if any(target not in pages and not is_deferred_link_name(target) for target in targets):
             raise RuntimeFailure("INVALID_RESULT")
         links = [target for target in targets if target in pages]
@@ -722,4 +747,6 @@ def manifest(
     data = {"run_id": run_id, "url_marker_version": 2, "pages": entries}
     if model_catalog:
         data["layout_version"] = 21
+    if stable_link_ids:
+        data["stable_link_ids"] = True
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

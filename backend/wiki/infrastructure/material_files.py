@@ -4,10 +4,11 @@ import json
 import re
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..domain.materials import BilingualMap, LineMapping, LineRange, PreparedRun, SourceInput, digest
+from ..domain.materials import BilingualMap, LineMapping, LineRange, PreparedRun, SourceInput, UncheckedRange, digest
 from ..domain.preparation import check_standard_text_size, is_translation_wrapper, normalize, normalize_source, text_lines
 
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9-]*\Z")
@@ -243,3 +244,9 @@ def published_digest(root: Path, relative: str) -> str:
     ):
         raise ValueError("发布清单包含不可登记的文件类型。")
     return digest(_safe_path(root, relative).read_bytes())
+
+
+def report_unchecked(report: dict[str, Any]) -> tuple[UncheckedRange, ...]:
+    maintenance = report.get("withdrawal", report.get("append", {}))
+    return tuple(UncheckedRange(**item)
+                 for item in (*maintenance.get("inherited_unchecked", report.get("inherited_unchecked", [])), *report.get("unchecked", [])))

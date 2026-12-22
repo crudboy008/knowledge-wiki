@@ -119,6 +119,11 @@ def safe_label(text: str) -> str:
 def path_for(info: PageInfo, source: str | None) -> Path:
     if info.id in ROOT_PATHS:
         return Path(ROOT_PATHS[info.id])
+    if info.file_name is not None:
+        if (info.category not in {"entities", "metrics", "relations", "open_questions"}
+                or not IDENTIFIER.fullmatch(info.file_name) or not IDENTIFIER.fullmatch(info.id)):
+            raise RuntimeFailure("INVALID_RESULT")
+        return Path(info.category, info.file_name + ".md")
     if info.category == "risks" and RISK_SECTION.fullmatch(info.id) and IDENTIFIER.fullmatch(info.id) and source is None:
         return Path(info.id + ".md")
     if info.category not in {"entities", "metrics", "relations", "open_questions"}:

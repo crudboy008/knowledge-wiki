@@ -18,7 +18,7 @@ from ..domain.materials import (
 )
 from .library_repository import require_active_library, require_active_run, run_library
 from .append_base import DerivedBase, load_append_base, restore_original_names
-from .maintenance import append_metadata, require_base, require_chat_version, require_derivation_inputs
+from .maintenance import derivation_metadata, require_base, require_chat_version, require_derivation_inputs
 from . import retry_ledger
 from .candidate_journal import replay, verify_candidate
 from .request_journal import active_source, denied, require_clear, verify_dispatches
@@ -132,6 +132,14 @@ class KnowledgeStore:
             connection.executescript((_SCHEMAS / "knowledge_schema.sql").read_text(encoding="utf-8"))
             connection.executescript((_SCHEMAS / "conversation_schema.sql").read_text(encoding="utf-8"))
             connection.executescript((_SCHEMAS / "maintenance.sql").read_text(encoding="utf-8"))
+            with self.transaction() as db:
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(run_derivations)")}
+                if "operation" not in columns:
+                    db.execute("ALTER TABLE run_derivations ADD COLUMN operation TEXT NOT NULL DEFAULT 'append' "
+                               "CHECK(operation IN ('append','page_change','withdraw_source'))")
+                if "details" not in columns:
+                    db.execute("ALTER TABLE run_derivations ADD COLUMN details TEXT NOT NULL DEFAULT '{}' "
+                               "CHECK(json_valid(details))")
             self._recover()
         except BaseException:
             self.close()
@@ -307,7 +315,7 @@ class KnowledgeStore:
 
     def derivation(self, run_id: str) -> dict[str, object] | None:
         with self._lock:
-            return append_metadata(self._connection, run_id)
+            return derivation_metadata(self._connection, run_id)
 
     def derived_base(self, connection: sqlite3.Connection, run_id: str) -> DerivedBase:
         manifest, sources = self.published_sources(connection, run_id)
@@ -317,6 +325,8 @@ class KnowledgeStore:
         digests["batches.json"] = connection.execute(
             "SELECT batches_sha256 FROM run_packages WHERE run_id=?", (run_id,),
         ).fetchone()[0]
+        from .page_history import heads
+
         base = load_append_base(self.path(run_id), manifest, sources, digests)
         if base.issues:
             from ..runtime.operation_journal import unpack
@@ -331,7 +341,9 @@ class KnowledgeStore:
                             resolution_facts=stored[item.id].resolution_facts)
                     for item in base.issues
                 ))
-        return restore_original_names(base, self.original_names_table)
+        deleted = frozenset(key for key, row in heads(connection, run_id).items()
+                            if row["sha256"] is None and row["action"] == "delete" and row["actor"] == "human")
+        return restore_original_names(replace(base, deleted_page_ids=deleted), self.original_names_table)
 
     def reserve_append(
         self, version_name: str | None, prepare: Callable[[DerivedBase], PreparedRun],
@@ -376,9 +388,21 @@ class KnowledgeStore:
                      json.dumps([(doc.doc_id, doc.source.display_name, digest(doc.source.zh_bytes)) for doc in new],
                                 ensure_ascii=False)),
                 )
+                from .page_history import inherit
+
+                inherit(self, db, run.run_id, base_run_id)
                 return run, prepared
         except (OSError, ValueError, sqlite3.Error) as error:
             raise BuildError(500, "STORAGE_ERROR", "无法准备追加版本，请核对任务列表。") from error
+
+    def reserve_withdrawal(
+        self, run_id: str, *, library_id: str, base_run_id: str, doc_id: str, action_key: str, fingerprint: str,
+        check_manifest: Callable[[PreparedRun], None] | None = None,
+    ) -> tuple[RunRecord, PreparedRun | None]:
+        from .withdrawal_store import reserve_withdrawal
+
+        return reserve_withdrawal(self, run_id, library_id=library_id, base_run_id=base_run_id, doc_id=doc_id,
+                                  action_key=action_key, fingerprint=fingerprint, check_manifest=check_manifest)
 
     def reserve(
         self, run_id: str, version_name: str | None,
@@ -402,7 +426,7 @@ class KnowledgeStore:
                         if connection.execute("SELECT 1 FROM extraction_resumes WHERE source_id=?",
                                               (base_run_id,)).fetchone():
                             raise denied()
-                        if append_metadata(connection, base_run_id) is not None:
+                        if derivation_metadata(connection, base_run_id) is not None:
                             raise BuildError(409, "STATE_CHANGED", "追加续接必须先核对原任务的恢复预览。")
                         active_source(connection, base_run_id)
                         if verify_dispatches(connection, base_run_id, self.path(base_run_id), self.audit, apply=True) is None:
@@ -439,7 +463,7 @@ class KnowledgeStore:
         run = self.find_run(connection, run_id)
         connection.execute(
             "INSERT INTO run_packages (run_id,confirmed_at,destination) VALUES (?,?,?)",
-            (run_id, created_at, ROUTE_LABEL),
+            (run_id, created_at, "本地撤回，无外发" if prepared.withdrawal is not None and not prepared.batches else ROUTE_LABEL),
         )
         retry_ledger.register(connection, run_id, recovery_predecessor or prepared.resume_run_id,
                               self.recovery_destination, legacy_baseline=legacy_baseline)
@@ -489,6 +513,16 @@ class KnowledgeStore:
                 self._sources(connection, run.run_id)
                 connection.execute("UPDATE runs SET status='running',phase=? WHERE run_id=?",
                                    ("准备资料", run.run_id))
+                if run.withdrawal is not None:
+                    assert run.derived_base is not None
+                    connection.execute(
+                        "UPDATE citations AS current SET as_of=(SELECT prior.as_of FROM citations AS prior "
+                        "WHERE prior.run_id=? AND prior.cid=current.cid AND prior.doc_id=current.doc_id) "
+                        "WHERE current.run_id=?", (run.derived_base.run_id, run.run_id),
+                    )
+                    if run.batches:
+                        from .withdrawal_store import record_model_seed
+                        record_model_seed(self, connection, run)
                 running = self.find_run(connection, run.run_id)
             with (directory / "events.jsonl").open("ab") as events:
                 events.write(_new_event(running, 2, "已整理中文标准文本和有序批次。"))
@@ -539,7 +573,12 @@ class KnowledgeStore:
             registered = dict(connection.execute(
                 "SELECT relative_path,sha256 FROM published_files WHERE run_id=?", (run_id,),
             ))
-            if not _REQUIRED_ARTIFACTS.issubset(registered):
+            derived = derivation_metadata(connection, run_id)
+            required = _REQUIRED_ARTIFACTS
+            if derived and (derived["operation"] == "page_change"
+                            or derived["operation"] == "withdraw_source" and not derived.get("affected_doc_ids")):
+                required = required - {"plan.json"}
+            if not required.issubset(registered):
                 raise ValueError("版本缺少必要的知识文件登记。")
             for relative, expected in registered.items():
                 if relative not in {"plan.json", "report.json", "pages.json"} and (
@@ -552,7 +591,7 @@ class KnowledgeStore:
                     report = json.loads(content)
                     self._unchecked[run_id] = tuple(
                         UncheckedRange(**part)
-                        for part in (*report.get("append", {}).get("inherited_unchecked", []), *report.get("unchecked", []))
+                        for part in (*report.get("append", report.get("withdrawal", {})).get("inherited_unchecked", []), *report.get("unchecked", []))
                     )
                 if retained is not None and retain_file is not None and retain_file(relative):
                     retained[relative] = content
@@ -590,6 +629,12 @@ class KnowledgeStore:
             (sources_sha, batches_sha, run.run_id),
         )
 
+    def publish_maintained(self, run: PreparedRun) -> RunRecord:
+        from .withdrawal_store import publish_local_withdrawal
+
+        with self._lock:
+            return publish_local_withdrawal(self, run)
+
     def publish(self, run_id: str, proof: ReleaseEvidence) -> RunRecord:
         """复验本轮受审文件与实际覆盖，在同一事务内冻结版本与临时键。"""
         proof = ReleaseEvidence(proof.run_id, proof.extracted, proof.checked, proof.analyzed, proof.digests.copy())
@@ -601,25 +646,39 @@ class KnowledgeStore:
             require_clear(connection, run_id)
             retry_ledger.require_complete(connection, run_id)
             manifest, _ = self._sources(connection, run_id)
-            derived = append_metadata(connection, run_id)
+            derived = derivation_metadata(connection, run_id)
             row = connection.execute("SELECT batches_sha256 FROM run_packages WHERE run_id=?", (run_id,)).fetchone()
             try:
                 root = self.path(run_id)
                 verify_candidate(connection, run_id, proof.digests)
                 batches = read_verified(root, "batches.json", row[0])
                 base = None
-                if derived is not None:
+                if derived is not None and derived["operation"] == "append":
                     base = self.derived_base(connection, derived["base_run_id"])
                     require_derivation_inputs(connection, manifest, batches, base)
-                unchecked = verify_release(root, manifest, batches, proof, base=base)
-                if base:
-                    unchecked = (*base.unchecked, *unchecked)
+                if derived is not None:
+                    from .page_history import record_model_history
+
+                    record_model_history(self, connection, run_id)
+                if derived is not None and derived["operation"] == "withdraw_source":
+                    from .withdrawal_store import verify_model_withdrawal
+
+                    unchecked = verify_model_withdrawal(self, connection, manifest, batches, proof, derived)
+                else:
+                    unchecked = verify_release(root, manifest, batches, proof, base=base)
+                    if base is not None:
+                        unchecked = (*base.unchecked, *unchecked)
                 records = [(run_id, path, expected) for path, expected in proof.digests.items()]
             except OSError:
                 raise unavailable() from None
             except (ValueError, TypeError, KeyError):
                 raise BuildError(409, "STATE_CHANGED", "构建产物未通过发布复验。") from None
             connection.executemany("INSERT INTO published_files VALUES (?,?,?)", records)
+            if derived is not None:
+                from .page_history import published, reconcile
+
+                _, pages = published(self, connection, run_id)
+                reconcile(self, connection, run_id, pages, "追加发布" if derived["operation"] == "append" else "原件撤回")
             row = connection.execute(
                 "UPDATE runs SET status='ready',phase=NULL,finished_at=? WHERE run_id=? AND status='running' "
                 "AND cancel_requested=0 RETURNING *", (now(), run_id),

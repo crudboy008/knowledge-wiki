@@ -22,6 +22,7 @@ class BuildError(Exception):
 
 
 if TYPE_CHECKING:
+    from ..application.withdrawal_plan import WithdrawalPlan
     from ..infrastructure.append_base import DerivedBase
 
 
@@ -93,9 +94,10 @@ class BuildSelection:
     resume_run_id: str | None = None  # 明确选择的同库提取任务，不接收目录。
     resume_stage: str | None = None  # 专用网页显式请求的续接阶段，缺省沿用提取续接。
     preview_digest: str | None = None  # 用户本次确认的预览摘要，不能作为授权。
-    extra_rounds: tuple[str, ...] = ()  # 明确同意新增一次发送的逻辑轮次摘要。
     operation: str | None = None  # 同库追加的显式操作。
     allow_same_name: bool = False  # 确认同名原件分别登记。
+    extra_rounds: tuple[str, ...] = ()  # 明确同意新增一次发送的逻辑轮次摘要。
+    withdraw_doc_id: str | None = None  # 单件撤回选定的原件编号。
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,10 @@ class PreparedRun:
 
     derived_base: DerivedBase | None = None  # 已验证的在用基版。
     inherited_batches: tuple[Batch, ...] = ()  # 只供查证，排除在执行批次之外。
+
+    operation: str | None = None
+    withdrawal: "WithdrawalPlan | None" = None
+    withdrawal_sources: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def planning_batches(self) -> list[dict[str, str | int]]:
         """为规划角色提供清单摘要，无资料正文。"""

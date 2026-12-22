@@ -23,7 +23,7 @@ from backend.wiki.runtime.knowledge_pages import candidate_bytes, initial_pages
 
 _RUN = "r-" + "1" * 32
 _SENSITIVE = "敏感标记不应出现在输出"
-_SCHEMA = Path(__file__).resolve().parents[1] / "wiki/infrastructure/knowledge_schema.sql"
+_SCHEMAS = Path(__file__).resolve().parents[1] / "wiki/infrastructure"
 
 
 class InspectExtractionResumeTests(unittest.TestCase):
@@ -44,7 +44,8 @@ class InspectExtractionResumeTests(unittest.TestCase):
         source_digest, batch_digest = write_preparation(self.source, self.prepared)
         self.write_trace()
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.executescript(_SCHEMA.read_text(encoding="utf-8"))
+            for name in ("knowledge_schema.sql", "conversation_schema.sql", "maintenance.sql"):
+                db.executescript((_SCHEMAS / name).read_text(encoding="utf-8"))
             db.execute("INSERT INTO runs(run_id,status,created_at,finished_at) VALUES(?,'failed','first','last')", (_RUN,))
             db.execute("INSERT INTO run_packages VALUES(?,'yes',?,?,?)", (_RUN, ROUTE_LABEL, source_digest, batch_digest))
             db.executemany(

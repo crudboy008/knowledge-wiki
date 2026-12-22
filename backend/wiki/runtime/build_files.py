@@ -1423,10 +1423,11 @@ def _organizer_check(files: FileTools, result: schema.BuildOrganization, problem
     _assess_links(files, issues, lost, problems)
     # 复用终稿的定位和复核状态计算字节数。证据失效的提交仍由上面的校验退回。
     review = {key: replace(item, review_required=key in lost) for key, item in issues.items()}
-    locatable = all(issues[key].resolution_trace and issues[key].resolution_calls and
-                    issues[key].resolution_citations for key in lost)
+    locatable = all(issues[key].resolution_citations and (key in files._withdrawal_inherited
+                    or issues[key].resolution_trace and issues[key].resolution_calls) for key in lost)
     preview = render_pages(active, review, frozenset(k for k, v in issues.items() if v.stage == "extractor"),
-                           source_names, organized=locatable, baseline=files.organizer_baseline)
+                           source_names, organized=locatable, baseline=files.organizer_baseline,
+                           inherited=files._withdrawal_inherited)
     provisional = pending_links(preview)
     if provisional:
         record("整理质量提醒", missing_links=provisional, message="普通待补链接保留原样，在报告中提示。")
@@ -1554,7 +1555,7 @@ def _assess_links(files: FileTools, issues: dict[str, Issue], lost: tuple[str, .
     for key in lost:
         issue = issues[key]
         if not issue.resolution_citations or not set(issue.resolution_citations).issubset(evidence) or (
-            not issue.resolution_trace or not issue.resolution_calls
+            not issue.resolution_trace or not (issue.resolution_calls or key in files._withdrawal_inherited)
         ):
             unresolved.append(key)
         elif not issue.review_required and key not in files._warned_links:

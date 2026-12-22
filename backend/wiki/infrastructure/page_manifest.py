@@ -55,6 +55,7 @@ class PageManifest(_Entry):
     run_id: Identifier  # 清单绑定的唯一版本。
     pages: tuple[PageEntry, ...]  # 本版知识文件白名单。
     layout_version: Annotated[int, Field(ge=21, le=21)] | None = None  # 模型编写目录，旧档不含此项。
+    stable_link_ids: bool = False  # 人工改名后正文可引用稳定编号。
     url_marker_version: Annotated[int, Field(ge=2, le=2)] | None = None  # 网址标记版本。旧档没有此字段。
 
 
@@ -68,6 +69,10 @@ class _AppendReport(_Entry):
     organizer_written_pages: tuple[Identifier, ...]
 
 
+class _WithdrawalReport(_Entry):
+    inherited_unchecked: tuple[UncheckedRange, ...]
+
+
 class _Report(_Entry):
     expected: int  # 全部正文片段数。
     covered: int  # 已完整提取与核查的不同片段数。
@@ -75,6 +80,7 @@ class _Report(_Entry):
     issues: list[str]  # 业务疑问及处置摘要。
     checks: list[str]  # 实际执行的检查。
     append: _AppendReport | None = None
+    withdrawal: _WithdrawalReport | None = None
     unchecked: list[UncheckedRange] = Field(default_factory=list)  # 旧报告无此字段，表示无部分核查发布。
 
 
@@ -125,6 +131,9 @@ def _delivery_text(body: str, page: PageEntry, manifest: PageManifest, strict: b
         name = match.group(1)
         if not name:
             raise ValueError("知识页裸名链接缺失、越界或不能唯一解析。")
+        if manifest.stable_link_ids and name in allowed and name in names.by_id:
+            resolved.add(name)
+            return "[[" + quote(name, safe="") + "]]"
         candidates = [item for item in names.by_stem.get(name, ()) if item.page_id in allowed]
         if not candidates and name in allowed and name in names.by_id:
             candidates = [names.by_id[name]]  # 兼容旧版按页编号存储的正文。
@@ -297,9 +306,16 @@ def validate_pages(
     return manifest
 
 
+def verify_withdrawal_release(
+    root: Path, sources: SourceManifest, batches: bytes, proof: ReleaseEvidence,
+    inherited_unchecked: tuple[UncheckedRange, ...],
+) -> tuple[UncheckedRange, ...]:
+    return verify_release(root, sources, batches, proof, withdrawal_unchecked=inherited_unchecked)
+
+
 def verify_release(
     root: Path, sources: SourceManifest, batches: bytes, proof: ReleaseEvidence,
-    *, base: DerivedBase | None = None,
+    *, base: DerivedBase | None = None, withdrawal_unchecked: tuple[UncheckedRange, ...] | None = None,
 ) -> tuple[UncheckedRange, ...]:
     """用登记过的批次清单复算范围，校验内容与审核时的摘要是否一致。"""
     value = json.loads(batches)
@@ -337,6 +353,11 @@ def verify_release(
             raise ValueError("构建报告的继承范围不一致。")
     elif report.append is not None:
         raise ValueError("构建报告未通过发布核验。")
+    if withdrawal_unchecked is not None:
+        if report.withdrawal is None or report.withdrawal.inherited_unchecked != withdrawal_unchecked:
+            raise ValueError("撤回报告的继承范围不一致。")
+    elif report.withdrawal is not None:
+        raise ValueError("构建报告误登记为撤回。")
     pages = read_verified(root, "pages.json", paths.pop("pages.json"))
     validate_pages(root, sources, pages, paths, publishing=True)
     return unchecked

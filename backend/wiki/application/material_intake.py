@@ -35,6 +35,11 @@ class IntakeRepository(Protocol):
         *, library_id: str, base_run_id: str, action_key: str, fingerprint: str,
     ) -> tuple[RunRecord, PreparedRun | None]: ...
 
+    def reserve_withdrawal(
+        self, run_id: str, *, library_id: str, base_run_id: str, doc_id: str, action_key: str, fingerprint: str,
+        check_manifest: Callable[[PreparedRun], None] | None = None,
+    ) -> tuple[RunRecord, PreparedRun | None]: ...
+
     def derivation(self, run_id: str) -> dict[str, object] | None: ...
 
     def require_active_library(self, library_id: str) -> None: ...
@@ -97,6 +102,8 @@ class MaterialIntake:
         }
         if selection.operation == "append":
             fields.update(operation="append", allow_same_name=selection.allow_same_name)
+        if selection.operation == "withdraw_source":
+            fields.update(operation="withdraw_source", doc_id=selection.withdraw_doc_id, confirmed=selection.confirmed)
         # 旧动作的空授权沿用原摘要。新增授权按集合核对，多值字段换序仍是同一动作。
         if selection.extra_rounds:
             fields["extra_rounds"] = sorted(selection.extra_rounds)
@@ -182,7 +189,9 @@ class MaterialIntake:
         if not action_key.strip():
             raise BuildError(422, "INVALID_INPUT", "构建请求缺少动作去重键。")
         append = selection.operation == "append"
-        if selection.operation not in (None, "append") or selection.allow_same_name and not append:
+        withdraw = selection.operation == "withdraw_source"
+        if (selection.operation not in (None, "append", "withdraw_source")
+                or selection.allow_same_name and not append or selection.withdraw_doc_id is not None and not withdraw):
             raise BuildError(422, "INVALID_INPUT", "操作类型或同名确认字段无效。")
         if append and (
             not selection.base_run_id or not selection.base_run_id.strip() or selection.sample_id is not None
@@ -191,6 +200,13 @@ class MaterialIntake:
             or not selection.files or selection.version_name is not None and not selection.version_name.strip()
         ):
             raise BuildError(422, "INVALID_INPUT", "追加必须指定当前基版和本轮至少一份新原件。")
+        if withdraw and (
+            not selection.base_run_id or not selection.base_run_id.strip() or not selection.withdraw_doc_id
+            or not selection.withdraw_doc_id.strip() or selection.sample_id is not None or selection.files
+            or selection.keep_ids is not None or selection.version_name is not None or selection.resume_run_id is not None
+            or selection.resume_stage is not None or selection.preview_digest is not None or selection.extra_rounds
+        ):
+            raise BuildError(422, "INVALID_INPUT", "撤回必须指定当前基版和一份原件编号。")
         resume = selection.resume_run_id
         if resume is not None and (
             not self._allow_resume or not re.fullmatch(r"r-[0-9a-f]{32}", resume) or selection.files or selection.sample_id is not None
@@ -220,6 +236,17 @@ class MaterialIntake:
                 if not resolving:
                     self.store.require_active_library(selection.library_id)
                     return AcceptedBuild(prior[1], False)
+            if withdraw:
+                assert selection.base_run_id is not None and selection.withdraw_doc_id is not None
+                run, prepared = self.store.reserve_withdrawal(
+                    run_id, library_id=selection.library_id, base_run_id=selection.base_run_id,
+                    doc_id=selection.withdraw_doc_id, action_key=action_key, fingerprint=fingerprint,
+                    check_manifest=self._check_manifest,
+                )
+                self._accepted[action_key] = fingerprint, run
+                if prepared is not None:
+                    self._pending[run.run_id] = prepared
+                return AcceptedBuild(run, prepared is not None)
             if append:
                 assert selection.base_run_id is not None
                 run, prepared = self.store.reserve_append(

@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from copy import deepcopy
+from dataclasses import replace
 
 from ..domain.materials import PreparedRun
 from ..domain.plan import validate_plan
@@ -73,7 +74,7 @@ class BuildTrail:
                     index = report.get("index_entries")
                     if type(index) is int:
                         self._index_entries = index
-        if kind in _STATES or kind in ("阶段汇合", "未启动", "派发被阻止", "规划通过"):
+        if kind in _STATES or kind in ("阶段汇合", "未启动", "派发被阻止", "规划通过", "撤回补查"):
             self._rows.append((kind, deepcopy(data)))
 
     def summaries(self) -> tuple[str, ...]:
@@ -93,10 +94,16 @@ class BuildTrail:
         return tuple(entries)
 
     def matches(self, run: PreparedRun, events: list[Progress], analyzed: tuple[str, ...]) -> bool:
-        plans = [e.plan for e in events if e.plan is not None]
+        late = run.withdrawal.late_doc_ids if run.withdrawal else ()
+        additions = [event for event in events if event.late_doc_ids]
+        if tuple(doc for event in additions for doc in event.late_doc_ids) != late:
+            return False
+        plans = [event.plan for event in events if event.plan is not None and not event.late_doc_ids]
         if len(plans) != 1 or not self._rows or self._rows[0][0] != "规划通过":
             return False
-        plan = validate_plan(json.dumps(plans[0]), tuple(b.batch_id for b in run.batches))
+        initial = tuple(batch.batch_id for batch in run.batches
+                        if all(fragment.doc_id not in late for fragment in batch.fragments))
+        plan = validate_plan(json.dumps(plans[0]), initial)
         if self._rows[0][1].get("plan") != plan.as_payload():
             return False
         states: dict[str | None, tuple[int, str]] = {}
@@ -104,7 +111,28 @@ class BuildTrail:
         dispatched: list[str | None] = []
         expected: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
         index = 0
+        rounds = 0
+        awaiting = False
+        prior_batches: list[set[str]] = []
         for kind, row in self._rows[1:]:
+            if awaiting:
+                event = additions[rounds]
+                batches = tuple(batch for batch in run.batches
+                                if any(part.doc_id in event.late_doc_ids for part in batch.fragments))
+                extra = tuple(batch.batch_id for batch in batches)
+                prior_batches.append(set(plan.steps[0].inputs))
+                plan = replace(plan, steps=tuple(replace(step, inputs=step.inputs + extra)
+                                                 if step.agent in ("extractor", "analyzer") else step
+                                                 for step in plan.steps))
+                updated = plan.as_payload()
+                if (kind != "撤回补查" or not extra or row.get("sources") != event.late_doc_ids
+                        or {part.doc_id for batch in batches for part in batch.fragments} != set(event.late_doc_ids)
+                        or row.get("batches") != extra or row.get("plan") != updated
+                        or event.plan != updated):
+                    return False
+                rounds += 1
+                awaiting = False
+                continue
             if index >= len(plan.steps):
                 return False
             step = plan.steps[index]
@@ -122,6 +150,10 @@ class BuildTrail:
                         return False
                 if step.agent == "analyzer" and (not done or tuple(done) != analyzed):
                     return False
+                # 补查波次的汇合记录含此前完成的提取，继续使用累计状态。
+                if step.agent == "extractor" and rounds < len(additions):
+                    awaiting = True
+                    continue
                 index += 1
                 states.clear()
                 done.clear()
@@ -167,7 +199,7 @@ class BuildTrail:
                 expected[(step.agent, batch)].append(states[batch])
                 if kind == "尝试完成":
                     done.append(batch)
-        if index != len(plan.steps):
+        if index != len(plan.steps) or rounds != len(additions):
             return False
 
         # 事件由应用实际落盘后采集。不同批可交错，同批的尝试序号和状态必须逐条吻合。
@@ -175,19 +207,32 @@ class BuildTrail:
         order = ["builder", *(s.agent for s in plan.steps)]
         phases = {"builder": "规划", **_PHASE}
         current = 0
+        replayed = 0
+        extracted: set[str] = set()
         for event in events:
             agent = event.agent
             if agent is None or agent not in phases or phases[agent] != event.phase:
                 return False
             position = order.index(agent)
+            if event.late_doc_ids:
+                if (agent != "extractor" or position != current or event.batch is not None
+                        or event.attempt is not None or event.batch_state is not None
+                        or extracted != prior_batches[replayed]):
+                    return False
+                replayed += 1
+                continue
             if position not in (current, current + 1) or (event.plan is not None and agent != "builder"):
                 return False
             current = position
             if agent in ("extractor", "analyzer"):
                 if event.batch is None or event.attempt is None or (agent, event.batch) not in expected:
                     return False
+                if agent == "extractor" and replayed < len(prior_batches) and event.batch not in prior_batches[replayed]:
+                    return False
                 history = seen[(agent, event.batch)]
                 if event.batch_state:
+                    if agent == "extractor" and event.batch_state == "succeeded":
+                        extracted.add(event.batch)
                     history.append((event.attempt, event.batch_state))
                 elif not history or history[-1] != (event.attempt, "started"):
                     return False

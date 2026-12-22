@@ -3,7 +3,7 @@
 import json
 import re
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -38,6 +38,7 @@ class DerivedBase:
     next_doc_number: int = 0  # 同库历史最高编号之后的序数，由受理事务补充。
     page_splits: tuple[tuple[str, tuple[str, ...]], ...] = ()  # 基版已登记的知识页拆分关系。
     page_links: tuple[tuple[str, tuple[str, ...]], ...] = ()  # 已登记链接，用于判断重名文件裸名。
+    deleted_page_ids: frozenset[str] = frozenset()  # 基版中人工删除过的页面编号。
 
 
     def start_issues(self, run_id: str) -> tuple[dict[str, Issue], frozenset[str]]:
@@ -57,11 +58,7 @@ def restore_original_names(base: DerivedBase, table_path: Path | None) -> Derive
     from ..original_names import _load_table
 
     table = _load_table(table_path)
-    if table is None:
-        if table_path.exists() or table_path.is_symlink():
-            raise ValueError("无法核对本机原文件名登记。")
-        return base
-    if table[0] != base.run_id:
+    if table is None or table[0] != base.run_id:
         return base
     names = {}
     for source in base.manifest.documents:
@@ -97,7 +94,7 @@ def read_batches(data: bytes, run_id: str) -> tuple[tuple[Batch, ...], tuple[Bat
 
 def _page_snapshot(entry: "PageEntry", root: Path, expected: str) -> PageSnapshot:
     content = read_verified(root, entry.path, expected)
-    lines = tuple(content.decode().removesuffix("\n").split("\n"))
+    lines = tuple(content.decode().splitlines())
     categories = {value: key for key, value in CATEGORIES.items()}
     category = categories[entry.category]
     source_segment = None
@@ -109,12 +106,34 @@ def _page_snapshot(entry: "PageEntry", root: Path, expected: str) -> PageSnapsho
     first = lines[0].removeprefix("\ufeff")
     if first == "---":
         info = replace(info, entity_type=page_info(info, (first, *lines[1:])).entity_type)
+    if (category in ("entities", "metrics", "relations", "open_questions")
+            and entry.path != f"wiki/{path_for(info, entry.source_doc_id).as_posix()}"):
+        info = replace(info, file_name=PurePosixPath(entry.path).stem)
     evidence = tuple(Evidence(item.cid, Span(item.start, item.end)) for item in entry.evidence)
     page = PageSnapshot(info, lines, evidence, entry.source_doc_id)
-    if (snapshot_bytes(page) != content
-            or f"wiki/{path_for(info, entry.source_doc_id).as_posix()}" != entry.path):
+    if snapshot_bytes(page) != content:
+        page = replace(page, inherited_bytes=content)
+    if f"wiki/{path_for(info, entry.source_doc_id).as_posix()}" != entry.path:
         raise ValueError("基础版页面路径或文件字节无法独立恢复。")
     return page
+
+
+def check_question_edit(entry: "PageEntry", text: str, sources: SourceManifest, batch_data: bytes,
+                        occupied: set[str]) -> None:
+    """仅试读人工提交的疑问页，沿用下一次追加和撤回读取疑问的规则。"""
+    current, inherited = read_batches(batch_data, sources.run_id)
+    fragments = {part.fragment_id: (part.doc_id, batch.batch_id)
+                 for batch in (*inherited, *current) for part in batch.fragments}
+    citations = {cite.cid for doc in sources.documents for cite in doc.citations}
+    info = PageInfo(entry.page_id, "open_questions", entry.title)
+    page = PageSnapshot(info, tuple(text.splitlines()), (), entry.source_doc_id)
+    try:
+        issues = _read_issues((page,), fragments, citations, sources.run_id)
+        for issue in issues:
+            if issue.id in occupied:
+                raise ValueError(f"疑问编号已占用（{issue.id}）。")
+    except ValueError as error:
+        raise BuildError(422, "INVALID_INPUT", f"构建疑问未保存。{error}请补回原记录后再保存。", ("content",)) from error
 
 
 def _read_issues(
@@ -213,7 +232,7 @@ def _load_base(root: Path, manifest: SourceManifest, sources: tuple[SourceInput,
     )
     pages = tuple(_page_snapshot(entry, root, page_digests[entry.path]) for entry in page_manifest.pages)
     report = json.loads(read_verified(root, "report.json", digests["report.json"]))
-    unchecked = tuple(UncheckedRange(**part) for part in (*report.get("append", {}).get("inherited_unchecked", []), *report.get("unchecked", [])))
+    unchecked = tuple(UncheckedRange(**part) for part in (*report.get("append", report.get("withdrawal", {})).get("inherited_unchecked", []), *report.get("unchecked", [])))
     issues = _read_issues(pages, fragments, {cite.cid for doc in documents for cite in doc.citations}, manifest.run_id)
     splits = tuple((entry.page_id, entry.split_pages) for entry in page_manifest.pages if entry.split_pages)
     links = tuple((entry.page_id, entry.links) for entry in page_manifest.pages if entry.links)

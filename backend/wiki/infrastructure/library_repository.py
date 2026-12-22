@@ -131,7 +131,8 @@ class LibraryRepository:
                     raise BuildError(409, "RUN_NOT_READY", "只有已发布版本可以设为当前。")
                 from .maintenance import activate
                 assert isinstance(current, str)
-                activate(self._store, connection, library_id, current, row["current_run_id"], expected=expected)
+                activate(self._store, connection, library_id, current, row["current_run_id"], expected=expected,
+                         confirm_unresolved=bool(changes.get("confirm_unresolved")))
             key = _name_key(connection, name, library_id)
             connection.execute(
                 "UPDATE libraries SET name=?,name_key=?,description=?,favorite=?,archived=?,current_run_id=? "

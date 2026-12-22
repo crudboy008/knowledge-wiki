@@ -464,7 +464,10 @@ class BuildGraph:
         if stop.is_set():
             return GraphResult("cancelled")
 
-        state = await self._run_plan(plan, run.run_id, worker, emit, stop, meter, progress)
+        if run.withdrawal is not None and isinstance(worker, KnowledgeWorker) and run.inherited_batches:
+            state = await self._withdrawal_plan(plan, run, worker, emit, stop, meter, progress)
+        else:
+            state = await self._run_plan(plan, run.run_id, worker, emit, stop, meter, progress)
         failures, analyzed = tuple(state["failures"]), tuple(state["analyzed"])
         if stop.is_set():
             return GraphResult("cancelled", failures, analyzed)
@@ -472,9 +475,39 @@ class BuildGraph:
             meter.checkpoint()
         return GraphResult(state["status"], failures, analyzed, tuple(state["warnings"]))
 
+    async def _withdrawal_plan(
+        self, plan: Plan, run: PreparedRun, worker: KnowledgeWorker, emit: EventSink, stop: Event,
+        meter: BuildMeter, progress: _GraphProgress,
+    ) -> _GraphState:
+        from ..application.withdrawal import promote_withdrawal
+
+        dispatched = 0
+        while True:
+            state = await self._run_plan(Plan(plan.steps[:1]), run.run_id, worker, emit, stop,
+                                         meter, progress, extracted_count=dispatched)
+            if stop.is_set() or state["status"] != "candidate":
+                return state
+            added = await asyncio.to_thread(worker.next_withdrawal_sources)
+            if not added or stop.is_set():
+                break
+            dispatched = len(run.batches)
+            run = promote_withdrawal(run, added)
+            extra = tuple(batch.batch_id for batch in run.batches[dispatched:])
+            plan = Plan(tuple(replace(step, inputs=step.inputs + extra)
+                              if step.agent in ("extractor", "analyzer") else step for step in plan.steps))
+            record("撤回补查", sources=added, batches=extra, plan=plan.as_payload())
+            await emit(Progress("提取", "新发现共同贡献，补查存续原件 " + "、".join(added),
+                                "extractor", plan=plan.as_payload(), late_doc_ids=added))
+            if stop.is_set():
+                return state
+            worker.bind_withdrawal(run)
+        if stop.is_set():
+            return state
+        return await self._run_plan(Plan(plan.steps[1:]), run.run_id, worker, emit, stop, meter, progress)
+
     async def _run_plan(
         self, plan: Plan, run_id: str, worker: StageWorker, emit: EventSink, stop: Event,
-        meter: BuildMeter, progress: _GraphProgress,
+        meter: BuildMeter, progress: _GraphProgress, *, extracted_count: int = 0,
     ) -> _GraphState:
         workflow = StateGraph(_GraphState)
         previous = START
@@ -489,7 +522,8 @@ class BuildGraph:
                 workflow.add_conditional_edges(previous, _next_node, {"continue": gate, "end": END})
             nodes = []
             batches: tuple[str | None, ...] = step.inputs or (None,)
-            for number, batch in enumerate(batches, 1):
+            skipped = extracted_count if step.agent == "extractor" else 0
+            for number, batch in enumerate(batches[skipped:], skipped + 1):
                 node = f"{step.agent}_{number:08d}"
                 stage = StageTask(step.agent, step.task, batch, 1)
                 dispatch.append(stage)

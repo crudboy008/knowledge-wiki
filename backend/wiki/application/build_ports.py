@@ -32,6 +32,7 @@ class Progress:
     usage: BuildUsage | None = None  # 构建图本次采样的累计用量，未采样时为空。
     attempt: int | None = None  # 批次尝试序号，从一开始，全局事件和历史记录为空。
     batch_state: Literal["started", "succeeded", "failed", "interrupted"] | None = None  # 尝试状态，工具事件留空。
+    late_doc_ids: tuple[str, ...] = ()  # 本次新确认需要参与撤回复查的存续原件。
 
 
 EventSink = Callable[[Progress], Awaitable[None]]  # 先持久化再允许后续调度。
@@ -70,6 +71,11 @@ class AppendEvidence:
     organizer_available_pages: tuple[str, ...] = ()
     organizer_read_pages: tuple[str, ...] = ()
     organizer_written_pages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WithdrawalEvidence:
+    inherited_unchecked: tuple[UncheckedRange, ...]
 
 
 @dataclass(frozen=True)

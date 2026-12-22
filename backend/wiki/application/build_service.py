@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 from ..domain.build_usage import BuildUsage
 from ..domain.materials import BuildError, BuildSelection, PreparedRun, RunRecord, UncheckedRange
 from ..domain.plan import validate_plan
-from .build_ports import AppendEvidence, CandidateAudit, GraphRunner, Progress, ReleaseEvidence, WorkerFactory
+from .build_ports import AppendEvidence, WithdrawalEvidence, CandidateAudit, GraphRunner, Progress, ReleaseEvidence, WorkerFactory
 from .material_intake import MaterialIntake
 from .build_records import RecordSink, record, recording
 from .build_trail import BuildTrail
@@ -43,6 +43,7 @@ class BuildReport:
     unchecked: tuple[UncheckedRange, ...] = ()  # 本次已提取但未成功核查的片段，按装批顺序列出。
 
     append: AppendEvidence | None = None  # 派生版本的继承和整理范围。
+    withdrawal: WithdrawalEvidence | None = None
 
     def payload(self) -> dict[str, object]:
         return {
@@ -51,6 +52,7 @@ class BuildReport:
             "issues": list(self.issues), "checks": list(self.checks),
             **({"unchecked": [asdict(part) for part in self.unchecked]} if self.unchecked else {}),
             **({"append": asdict(self.append)} if self.append else {}),
+            **({"withdrawal": asdict(self.withdrawal)} if self.withdrawal is not None else {}),
         }
 
 
@@ -71,6 +73,7 @@ class BuildRepositoryPort(Protocol):
     def events(self, run_id: str, after: int) -> EventBatch: ...
     def progress(self, run: PreparedRun, progress: Progress) -> str | None: ...
     def write_candidate(self, run_id: str, report: BuildReport, pages: bytes) -> dict[str, str]: ...
+    def publish_maintained(self, run: PreparedRun) -> RunRecord: ...
     def publish(self, run_id: str, proof: ReleaseEvidence) -> RunRecord: ...
     def finish(self, run_id: str, status: FailureStatus, report: BuildReport, usage: BuildUsage | None = None) -> RunRecord: ...
 
@@ -215,7 +218,9 @@ class BuildService:
                 record("构建请求", archive_version=2, confirmed=selection.confirmed, sample_id=selection.sample_id,
                        base_run_id=selection.base_run_id, keep_ids=selection.keep_ids, version_name=selection.version_name,
                        resume_run_id=selection.resume_run_id, resume_stage=selection.resume_stage,
-                       files=[item.display_name for item in selection.files], selection="selection.json")
+                       files=[item.display_name for item in selection.files], selection="selection.json",
+                       **({"operation": "withdraw_source", "doc_id": selection.withdraw_doc_id}
+                          if selection.operation == "withdraw_source" else {}))
                 await self._execute(run_id, active, trail)
                 state = await asyncio.to_thread(self._repository.current, run_id)
                 record("构建终态", status=state.status, report=active.report.payload(),
@@ -253,7 +258,7 @@ class BuildService:
             self._signal()
             expected = frozenset(fragment.fragment_id for batch in run.batches for fragment in batch.fragments)
             active.report = replace(active.report, expected=len(expected))
-            if base := run.derived_base:
+            if (base := run.derived_base) is not None and run.withdrawal is None:
                 active.report = replace(active.report, append=AppendEvidence(
                     base.run_id, tuple(doc.doc_id for doc in base.documents),
                     tuple(doc.doc_id for doc in run.documents[len(base.documents):]), base.unchecked,
@@ -264,6 +269,12 @@ class BuildService:
 
             if checkpoint is None:
                 record("资料准备完成", batches="batches.json", sources="sources.json", expected=len(expected))
+            if run.withdrawal is not None:
+                assert run.derived_base is not None
+                active.report = replace(active.report, withdrawal=WithdrawalEvidence(run.derived_base.unchecked))
+                if not run.batches:
+                    await asyncio.to_thread(self._repository.publish_maintained, run)
+                    return
             event_lock = asyncio.Lock()
 
             async def emit(progress: Progress) -> None:
@@ -271,6 +282,15 @@ class BuildService:
                     await persist(progress)
 
             async def persist(progress: Progress) -> None:
+                nonlocal run, expected
+                if progress.late_doc_ids:
+                    from .withdrawal import promote_withdrawal
+
+                    run = promote_withdrawal(run, progress.late_doc_ids)
+                    assert run.derived_base is not None
+                    expected = frozenset(part.fragment_id for batch in run.batches for part in batch.fragments)
+                    active.report = replace(active.report, expected=len(expected),
+                                            withdrawal=WithdrawalEvidence(run.derived_base.unchecked))
                 active.phase, active.batch = progress.phase, progress.batch
                 if progress.plan is not None:
                     validate_plan(json.dumps(progress.plan), tuple(batch.batch_id for batch in run.batches))
@@ -305,7 +325,8 @@ class BuildService:
                 ) if result.status == "candidate" else ()
                 active.report = replace(
                     active.report, covered=len(expected & audit.extracted & audit.checked),
-                    issues=audit.issues, unchecked=unchecked, append=audit.append or active.report.append,
+                    issues=audit.issues, unchecked=unchecked,
+                    append=(audit.append or active.report.append) if run.withdrawal is None else None,
                     checks=(*_execution_checks(run, trajectory), *result.warnings, *trail.summaries(), *audit.checks),
                 )
                 record("程序核对", extracted=sorted(audit.extracted), checked=sorted(audit.checked),
