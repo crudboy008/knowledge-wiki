@@ -1,0 +1,47 @@
+dialog:has(.maintenance-dialog) {
+  width: min(870px, 94vw);
+}
+
+.maintenance-dialog .field textarea {
+  display: block;
+  width: 100%;
+  min-height: 15rem;
+  padding: 9px 12px;
+  color: inherit;
+  background: var(--paper, #fff);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  resize: vertical;
+}
+
+.maintenance-dialog section { margin-block: 12px; }
+.maintenance-dialog .row { gap: 8px; flex-wrap: wrap; }
+.maintenance-dialog .line { overflow-wrap: anywhere; }
+.maintenance-dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 24rem;
+  margin: 6px 0 0;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: .89rem;
+}
+
+.maintenance-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.maintenance-compare section { min-width: 0; }
+.maintenance-run-list { padding-left: 1.4rem; }
+.maintenance-run-list li { overflow-wrap: anywhere; }
+.maintenance-directory-list { max-height: 15rem; overflow: auto; }
+.maintenance-dialog .libbar { padding-inline: 0; }
+
+@media (max-width: 720px) {
+  .source-withdraw-action { display: none; }
+}

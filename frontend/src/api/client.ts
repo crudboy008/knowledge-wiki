@@ -1,7 +1,8 @@
 import type {
   Answer, Archives, Ask, Build, Chat, Chats, Evidence, Gaps, Library, LibraryCreate, LibraryUpdate, Page, Pages, Problem, Run,
-  ResumePreview, RetrievalEvent, RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
+  ResumePreview, RetrievalEvent, RunDetail, Runs, Samples, Sources, Text, Turn, Turns, WithdrawReceipt,
 } from './contracts'
+import type { MaintenanceReceipt, ManagedPage, PageChange, PageRevision, PageRevisionDetail, VersionChanges } from './maintenance'
 import type { TracePageResult, TraceQuery, TraceView } from './build-trace'
 
 export interface RunOverview {
@@ -93,6 +94,8 @@ function isLibrary(value: unknown): value is Library {
     && typeof value.favorite === 'boolean' && typeof value.archived === 'boolean'
     && typeof value.evaluation === 'boolean' && Array.isArray(value.run_ids) && value.run_ids.every(identifier)
     && (value.current_run_id === null || value.run_ids.includes(value.current_run_id))
+    && [value.candidate_run_ids, value.discarded_run_ids].every(ids => ids === undefined
+      || (Array.isArray(ids) && ids.every(id => identifier(id) && (value.run_ids as unknown[]).includes(id))))
 }
 
 function isRun(value: unknown): value is Run {
@@ -215,15 +218,22 @@ export function buildForm(input: Build) {
   if (input.preview_digest && input.resume_run_id && input.extra_rounds) {
     for (const round of input.extra_rounds) form.append('extra_rounds', round)
   }
+  if (input.operation === 'append') form.append('operation', input.operation)
+  if (input.allow_same_name === true) form.append('allow_same_name', 'true')
   if (input.base_run_id !== undefined) {
     form.append('base_run_id', input.base_run_id)
-    for (const id of input.keep_ids?.length ? input.keep_ids : ['']) form.append('keep_ids', id)
+    if (input.operation !== 'append') {
+      for (const id of input.keep_ids?.length ? input.keep_ids : ['']) form.append('keep_ids', id)
+    }
   }
-  for (const file of input.files ?? []) form.append('files', file)
+  for (const file of input.files ?? []) form.append('files', file, file.name)
   if (input.version_name) form.append('version_name', input.version_name)
   return form
 }
 
+const library = (id: string) => `/libraries/${encodeURIComponent(id)}`
+const managedPage = (id: string, page: string) => `${library(id)}/pages/${encodeURIComponent(page)}`
+const isMaintenanceReceipt = (v: unknown): v is MaintenanceReceipt => record(v) && identifier(v.run_id)
 const run = (id: string) => `/runs/${encodeURIComponent(id)}`
 const chat = (id: string) => `/chats/${encodeURIComponent(id)}`
 const turn = (id: string, no: number) => `${chat(id)}/turns/${no}`
@@ -233,14 +243,35 @@ export const api = {
     { status: 200, validate: (v): v is Library[] => Array.isArray(v) && v.every(isLibrary) }),
   createLibrary: (input: LibraryCreate) => request<Library>(endpoint('/libraries'), json('POST', input),
     { status: 201, validate: isLibrary }),
-  updateLibrary: (id: string, input: LibraryUpdate) => request<Library>(
-    endpoint('/libraries/' + encodeURIComponent(id)), json('PATCH', input),
+  updateLibrary: (id: string, input: LibraryUpdate, key?: string) => request<Library>(
+    endpoint(library(id)), json('PATCH', input, key),
     { status: 200, validate: (v): v is Library => isLibrary(v) && v.library_id === id }),
   samples: () => request<Samples>(endpoint('/samples')),
   runs: () => request<Runs>(endpoint('/runs')),
   run: (id: string, quick = false) => request<RunDetail>(endpoint(`${run(id)}${quick ? '?view=progress' : ''}`)),
   runOverview: (id: string) => request<RunOverview>(endpoint(`/runs/${encodeURIComponent(id)}/overview`)),
   runDocuments: (id: string) => request<RunDocuments>(endpoint(`/runs/${encodeURIComponent(id)}/documents`)),
+  withdrawSource: (id: string, input: { base_run_id: string; doc_id: string; confirmed: boolean }, key: string) =>
+    request<WithdrawReceipt>(endpoint(`${library(id)}/source-withdrawals`), json('POST', input, key), {
+      status: 202,
+      validate: (v): v is WithdrawReceipt => record(v) && identifier(v.run_id) && v.operation === 'withdraw_source'
+        && v.base_run_id === input.base_run_id && v.doc_id === input.doc_id,
+    }),
+  versionChanges: (id: string) => request<VersionChanges>(endpoint(`${run(id)}/changes`)),
+  discardVersion: (id: string, key: string) => request<MaintenanceReceipt>(
+    endpoint(`${run(id)}/discard`), json('POST', undefined, key), {
+      status: 200,
+      validate: (v): v is MaintenanceReceipt => isMaintenanceReceipt(v) && v.run_id === id,
+    }),
+  managedPages: (id: string, version: string, includeDeleted = false) => request<ManagedPage[]>(
+    endpoint(`${library(id)}/pages`, { run_id: version, ...(includeDeleted ? { include_deleted: 'true' } : {}) })),
+  pageRevisions: (id: string, version: string, page: string) => request<PageRevision[]>(
+    endpoint(`${managedPage(id, page)}/revisions`, { run_id: version })),
+  pageRevision: (id: string, version: string, page: string, revision: string) => request<PageRevisionDetail>(
+    endpoint(`${managedPage(id, page)}/revisions/${encodeURIComponent(revision)}`, { run_id: version })),
+  changePage: (id: string, page: string, input: PageChange, key: string) => request<MaintenanceReceipt>(
+    endpoint(`${managedPage(id, page)}/changes`), json('POST', input, key),
+    { status: 202, validate: isMaintenanceReceipt }),
   resumePreview: (id: string, libraryId: string) => request<ResumePreview>(endpoint(`${run(id)}/resume-preview`), {
     headers: { 'X-Library-Id': libraryId },
   }),

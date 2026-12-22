@@ -4,8 +4,9 @@ import { activeRun, runLabels, runName } from './builds'
 import { button, dateTime, Dialog, icon, node, problem } from './dom'
 import { uncheckedLabel, uncheckedRanges } from './unchecked'
 
-export function libraryVersions(runs: readonly Run[]) {
-  return runs.filter(run => run.status === 'ready').sort((a, b) =>
+export function libraryVersions(runs: readonly Run[], library?: Library) {
+  const unavailable = new Set([...(library?.candidate_run_ids ?? []), ...(library?.discarded_run_ids ?? [])])
+  return runs.filter(run => run.status === 'ready' && !unavailable.has(run.run_id)).sort((a, b) =>
     Date.parse(a.finished_at ?? a.created_at) - Date.parse(b.finished_at ?? b.created_at)
     || (a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0))
 }
@@ -197,7 +198,7 @@ export class Libraries {
   }
 
   private versions(library: Library) {
-    return libraryVersions(this.host.runs(library.library_id))
+    return libraryVersions(this.host.runs(library.library_id), library)
   }
 
   private scopeLabel(library: Library, run: Run) {

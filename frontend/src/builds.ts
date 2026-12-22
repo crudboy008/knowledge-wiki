@@ -1,6 +1,9 @@
 import { actionKey, api, ApiError } from './api/client'
 import type { Build, Library, ResumePreview, Run, RunDetail as ContractRunDetail } from './api/contracts'
 type RunDetail = ContractRunDetail & { readonly latest_run_id?: string | null }
+import type { Doc } from './api/contracts'
+import { openSourceAppend } from './source-append'
+import { openSourceWithdrawal } from './source-withdrawal'
 import { connectStream } from './api/stream'
 import { BuildMaterials, checkListItem, issuePanel } from './build-materials'
 import { BuildProgress, isBuildEvent, roleName } from './build-progress'
@@ -100,6 +103,7 @@ type BuildHost = {
   /** 切换到已经发布的版本。 */
   showVersion: (id: string) => void
   /** 返回本库的版本管理。 */
+  showChanges: (id: string) => void
   showVersions: () => void
 }
 
@@ -171,6 +175,7 @@ export class Builds {
   /** 构建取消请求尚未返回的任务。 */
   private stopping = new Set<string>()
   /** 正在发送的构建表单，用于限制重复提交。 */
+  private readonly pendingWithdrawals = new Map<string, string>()
   private submitting = false
   /** 各库已发出且未收到回执的动作，查阅目标库的构建历史后才可再次尝试。 */
   private readonly uncertain = new Set<string>()
@@ -193,11 +198,78 @@ export class Builds {
   }
 
   refreshList() {
-    if (this.target && this.selected === null) this.render()
+    if (this.target && (this.selected === null || this.details.get(this.selected)?.run.status === 'ready')) this.render()
   }
 
   upload(reuse?: string) {
     this.choose(reuse, undefined, true)
+  }
+
+  append() {
+    const library = this.host.library()
+    if (!library?.current_run_id || library.archived || !this.checkBuildSlot(library)) return
+    const base = library.current_run_id
+    const version = this.host.runs().find(run => run.run_id === base)
+    openSourceAppend({
+      library, base, versionLabel: version?.version_name ? `${version.version_name}（${base}）` : base,
+      model: this.model, uncertain: this.uncertain.has(library.library_id),
+      submit: (input, isOpen) => this.submitBuild(library, input, isOpen),
+      showHistory: () => { if (this.host.library()?.library_id === library.library_id) this.mountList() },
+    }, this.dialog)
+  }
+
+  withdraw(base: string, doc: Doc, count: number) {
+    const library = this.host.library()
+    if (!library || library.archived || library.current_run_id !== base) return
+    const libraryId = library.library_id
+    const inTarget = () => this.host.library()?.library_id === libraryId
+    const version = this.host.runs().find(run => run.run_id === base)
+    const scope = JSON.stringify([libraryId, base, doc.doc_id])
+    openSourceWithdrawal({
+      library, base, document: doc, total: count, destination: this.model.destination,
+      versionLabel: version?.version_name ? `${version.version_name}（${base}）` : base,
+      submit: async () => {
+        if (this.submitting) throw new Error('已有构建请求正在提交，请等待结果。')
+        const pending = this.pendingWithdrawals.get(scope)
+        if (!pending && (!inTarget() || this.host.library()?.current_run_id !== base)) {
+          throw new Error('当前版本已变化，请关闭弹窗并刷新后重新选择。')
+        }
+        const key = pending ?? actionKey()
+        this.pendingWithdrawals.set(scope, key)
+        this.submitting = true
+        try {
+          const receipt = await api.withdrawSource(libraryId, { base_run_id: base, doc_id: doc.doc_id, confirmed: true }, key)
+          this.pendingWithdrawals.delete(scope)
+          return receipt.run_id
+        } catch (error) {
+          if (!(error instanceof ApiError) || !error.receiptUncertain) this.pendingWithdrawals.delete(scope)
+          if (error instanceof ApiError && (error.status === 409 || error.receiptUncertain)) void this.host.refresh()
+          throw error
+        } finally {
+          this.submitting = false
+        }
+      },
+      openTask: async (id, isOpen) => {
+        const detail = await this.readDetail(id)
+        this.host.update(detail.run, libraryId)
+        if (isOpen() && inTarget()) {
+          this.dialog.close()
+          this.host.showRun(id)
+        }
+        else void this.load(id)
+      },
+    }, this.dialog)
+  }
+
+  private checkBuildSlot(library: Library) {
+    if (this.submitting) return false
+    const busy = this.host.allRuns().find(activeRun)
+    if (!busy) return true
+    if (library.run_ids.includes(busy.run_id)) this.host.showRun(busy.run_id)
+    else this.dialog.show('已有构建正在运行', node('div', '',
+      node('p', '', '另一知识库正在构建。完成或取消后可以再上传。'),
+      button('查看构建进度', () => { this.dialog.close(); this.host.showRun(busy.run_id) }, 'primary')))
+    return false
   }
 
   choose(reuse?: string, retry?: RunDetail, pickImmediately = false) {
@@ -206,15 +278,10 @@ export class Builds {
     if (!library || library.archived) return
     const id = library.library_id
     const runs = this.host.runs().filter(run => library.run_ids.includes(run.run_id))
-    const busy = this.host.allRuns().find(activeRun)
-    if (busy) {
-      if (runs.some(run => run.run_id === busy.run_id)) this.host.showRun(busy.run_id)
-      else this.dialog.show('已有构建正在运行', node('div', '',
-        node('p', '', '另一知识库正在构建。完成或取消后可以再上传。'),
-        button('查看构建进度', () => { this.dialog.close(); this.host.showRun(busy.run_id) }, 'primary')))
-      return
-    }
-    const versions = runs.filter(run => run.status === 'ready')
+    if (!this.checkBuildSlot(library)) return
+    if (retry?.run.operation === 'append') { this.append(); return }
+    const blocked = new Set([...(library.candidate_run_ids ?? []), ...(library.discarded_run_ids ?? [])])
+    const versions = runs.filter(run => run.status === 'ready' && !blocked.has(run.run_id))
       .sort((a, b) => Date.parse(a.finished_at ?? a.created_at) - Date.parse(b.finished_at ?? b.created_at)
         || (a.run_id < b.run_id ? -1 : a.run_id > b.run_id ? 1 : 0))
     const previous = retry && runs.some(run => run.run_id === retry.run.run_id)
@@ -233,36 +300,46 @@ export class Builds {
       previous, original: retry && !previous ? retry.documents : undefined,
       uncertain: this.uncertain.has(id),
       showHistory: () => { if (inTarget()) this.mountList() },
-      submit: async (input, stillOpen) => {
-        if (this.submitting || !inTarget()) throw new Error('工作空间已变化，请重新打开上传弹窗。')
-        if (input.base_run_id && !this.host.runs().some(run =>
-          run.run_id === input.base_run_id && run.status === 'ready')) {
-          throw new Error('所选基础版本已不可用，请重新打开上传弹窗。')
-        }
-        this.submitting = true
-        let response: Run
-        try {
-          response = await api.build(input, actionKey(), id)
-        } catch (error) {
-          if (error instanceof ApiError && error.receiptUncertain) this.uncertain.add(id)
-          if (error instanceof ApiError && (error.status === 409 || error.receiptUncertain)) void this.host.refresh()
-          throw error
-        } finally {
-          this.submitting = false
-        }
-        this.uncertain.delete(id)
-        this.inputs.set(response.run_id, input)
-        this.host.update(response, id)
-        if (stillOpen() && inTarget()) {
-          this.dialog.close()
-          this.host.showRun(response.run_id)
-        } else {
-          // 弹窗已关闭或用户已离开该库，仍跟踪终态，不抢走当前页面。
-          void this.load(response.run_id)
-        }
-      },
+      submit: (input, stillOpen) => this.submitBuild(library, input, stillOpen),
     }, this.dialog)
     upload.open(pickImmediately && reuse ? '添加文档' : '上传文档', pickImmediately)
+  }
+
+  private async submitBuild(library: Library, input: Build, stillOpen: () => boolean) {
+    const id = library.library_id
+    const inTarget = () => {
+      const current = this.host.library()
+      return current?.library_id === id && !current.archived
+    }
+    if (this.submitting || !inTarget()) throw new Error('工作空间已变化，请重新打开上传弹窗。')
+    if (input.operation === 'append' && this.host.library()?.current_run_id !== input.base_run_id) {
+      throw new Error('当前版本已变化，请刷新后重新选择。')
+    }
+    if (input.base_run_id && !this.host.runs().some(run =>
+      run.run_id === input.base_run_id && run.status === 'ready')) {
+      throw new Error('所选基础版本已不可用，请重新打开上传弹窗。')
+    }
+    this.submitting = true
+    let response: Run
+    try {
+      response = await api.build(input, actionKey(), id)
+    } catch (error) {
+      if (error instanceof ApiError && error.receiptUncertain) this.uncertain.add(id)
+      if (error instanceof ApiError && (error.status === 409 || error.receiptUncertain)) void this.host.refresh()
+      throw error
+    } finally {
+      this.submitting = false
+    }
+    this.uncertain.delete(id)
+    this.inputs.set(response.run_id, input)
+    this.host.update(response, id)
+    if (stillOpen() && inTarget()) {
+      this.dialog.close()
+      this.host.showRun(response.run_id)
+    } else {
+      // 弹窗已关闭或用户已离开该库，仍跟踪终态，不抢走当前页面。
+      void this.load(response.run_id)
+    }
   }
 
   private mountList() {
@@ -1559,7 +1636,14 @@ export class Builds {
       const allowResume = Boolean(library && !library.archived && library.run_ids.includes(id) &&
         globalThis.document?.querySelector?.<HTMLMetaElement>('meta[name="wiki-resume-extraction"]')?.content === 'true')
       let release: HTMLParagraphElement | undefined
-      if (run.status === 'ready') {
+      if (run.status === 'ready' && library?.discarded_run_ids?.includes(id)) {
+        release = node('p', 'notice', '候选已放弃。仍可查看本次任务记录。')
+      } else if (run.status === 'ready' && (library?.candidate_run_ids?.includes(id)
+        || (run.operation === 'append' || run.operation === 'page_change' || run.operation === 'withdraw_source')
+          && library?.current_run_id !== id && library?.candidate_run_ids === undefined)) {
+        release = node('p', 'notice', '候选待启用，当前版本仍在使用。')
+        actions.append(button('预览候选差异', () => this.host.showChanges(id), 'primary'))
+      } else if (run.status === 'ready') {
         const current = this.host.library?.()?.current_run_id
         if (current && current !== id) release = node('p', 'notice', '此版本已发布。可手动切换，已有对话仍使用各自绑定的版本。')
         actions.append(button(release ? '切换至此版本' : '查看新版本', () => this.host.showVersion(id), 'primary'),

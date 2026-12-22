@@ -37,6 +37,10 @@ const { Builds } = await import(moduleUrl('../src/builds.ts', {
   './build-progress.css': moduleCode(''),
   './build-resume': moduleUrl('../src/build-resume.ts', { './build-usage': usageUrl, './dom': domUrl }),
   './build-trace': moduleCode('export class BuildTrace { update() {} dispose() {} }'),
+  './source-append': moduleUrl('../src/source-append.ts', {
+    './api/client': clientUrl, './dom': domUrl,
+  }),
+  './source-withdrawal': moduleUrl('../src/source-withdrawal.ts', { './api/client': clientUrl, './dom': domUrl }),
   './build-upload': moduleUrl('../src/build-upload.ts', {
     './api/client': clientUrl, './dom': domUrl,
     './model-route': moduleUrl('../src/model-route.ts'), './build-upload.css': moduleCode(''),

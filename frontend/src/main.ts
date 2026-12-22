@@ -4,7 +4,9 @@ import './pager.css'
 import './evaluation.css'
 import './libraries.css'
 import { readEvaluationSummary, renderEvaluation } from './evaluation'
-import { api, ApiError } from './api/client'
+import { actionKey, api, ApiError } from './api/client'
+import { openPageMaintenance } from './page-maintenance'
+import { openVersionChanges } from './version-changes'
 import type { Chat, Chats, Library, Run, Turns, UncheckedRange } from './api/contracts'
 import { activeRun, Builds } from './builds'
 import { Conversation } from './chat'
@@ -98,6 +100,7 @@ class Workspace {
       refresh: () => this.refresh(),
       update: (run, libraryId) => this.updateRun(run, libraryId),
       showRun: id => this.showRun(id),
+      showChanges: id => this.openChanges(id),
       showVersion: id => { void this.setCurrent(id, true) },
       showVersions: () => this.navigate('versions'),
     }, this.dialog)
@@ -152,7 +155,7 @@ class Workspace {
   }
 
   private versions(library = this.library) {
-    return library ? libraryVersions(this.libraryRuns(library.library_id)) : []
+    return library ? libraryVersions(this.libraryRuns(library.library_id)).filter(run => !(library.candidate_run_ids ?? []).includes(run.run_id) && !(library.discarded_run_ids ?? []).includes(run.run_id)) : []
   }
 
   private current(library = this.library) {
@@ -385,7 +388,7 @@ class Workspace {
     this.changingCurrent.add(library.library_id)
     const scope = this.openRevision
     try {
-      const saved = library.current_run_id === id ? library : await api.updateLibrary(library.library_id, { current_run_id: id })
+      const saved = library.current_run_id === id ? library : await api.updateLibrary(library.library_id, { current_run_id: id, expected_current_run_id: library.current_run_id }, actionKey())
       this.saveLibrary(saved)
       if (overview && this.active === saved.library_id && scope === this.openRevision) {
         this.dialog.close()
@@ -748,6 +751,71 @@ class Workspace {
     this.persist()
   }
 
+  private withdrawSeq = 0
+
+  private openChanges(id: string) {
+    const library = this.library
+    if (!library) return
+    openVersionChanges(this.dialog, library, id, {
+      activate: async (confirm?: boolean) => {
+        if (this.library?.library_id !== library.library_id) return
+        const saved = await api.updateLibrary(
+          library.library_id,
+          {
+            current_run_id: id,
+            expected_current_run_id: library.current_run_id,
+            ...(confirm ? { confirm_unresolved: true } : {}),
+          },
+          actionKey(),
+        )
+        if (this.library?.library_id === saved.library_id) this.saveLibrary(saved)
+        await this.refresh()
+      },
+      refresh: () => this.refresh(),
+    })
+  }
+
+  private async openWithdraw(library: Library, base: string) {
+    const seq = ++this.withdrawSeq; const withdrawOpenRevision = this.openRevision; const withdrawLoadingNode = node('p', '', '正在读取…'); this.dialog.show('撤回单件原件', withdrawLoadingNode); const isWithdrawLoadingCurrent = (): boolean => this.withdrawSeq === seq && this.state.view === 'versions' && this.openRevision === withdrawOpenRevision && this.dialog.element.open && this.dialog.element.contains(withdrawLoadingNode)
+    const isCurrent = () =>
+      (seq === this.withdrawSeq && this.state.view === 'versions' && this.openRevision === withdrawOpenRevision)
+      && this.library?.library_id === library.library_id
+      && !this.library.archived
+      && this.library.current_run_id === base
+    try {
+      const { documents } = await api.runDocuments(base); if (!isWithdrawLoadingCurrent()) return
+      if (!isCurrent()) return
+      const body = node('div', '')
+      if (documents.length === 0) {
+        body.append(node('p', '', document.createTextNode('当前版本没有可撤回的原件。')))
+      } else {
+        const docLabel = (doc: { doc_id: string; name: string }) => {
+          const name = doc.name.trim()
+          return name && name !== doc.doc_id ? `${name} (${doc.doc_id})` : doc.doc_id
+        }
+        for (const doc of documents) {
+          body.append(
+            node(
+              'div',
+              'row',
+              node('span', '', document.createTextNode(docLabel(doc))),
+              button('撤回', () => {
+                if (!isCurrent()) return
+                this.dialog.element.close()
+                this.builds.withdraw(base, doc, documents.length)
+              }),
+            ),
+          )
+        }
+      }
+      body.append(node('div', 'row', button('关闭', () => { this.dialog.element.close() })))
+      this.dialog.show('撤回单件原件', body)
+    } catch (error) {
+      if (!isCurrent()) return
+      if (isWithdrawLoadingCurrent()) this.dialog.show('撤回原件失败', problem(error))
+    }
+  }
+
   private drawVersions(library: Library) {
     const versions = this.versions(library)
     const more = button('···', () => this.manager.more(library), 'more')
@@ -759,6 +827,41 @@ class Workspace {
     versionsTab.setAttribute('aria-current', 'page')
     const historyTab = button(`构建记录　${this.libraryRuns().length}`, () => this.navigate('runs'))
     panel.append(node('nav', 'library-tabs', versionsTab, historyTab))
+    {
+      const base = library.current_run_id
+      if (!library.archived && base) {
+        panel.append(
+          node(
+            'div',
+            'row',
+            button('追加文档', () => { this.builds.append() }),
+            button('知识页维护', () => {
+              openPageMaintenance(this.dialog, library, base, async (id: string, foreground: boolean) => {
+                await this.refresh()
+                if (foreground && this.library?.library_id === library.library_id) this.showRun(id)
+              })
+            }),
+            button('撤回单件原件', () => { void this.openWithdraw(library, base) }),
+          ),
+        )
+      }
+      const candidates = library.candidate_run_ids ?? []
+      if (candidates.length > 0) {
+        const pending = node('div', '')
+        pending.append(node('p', '', document.createTextNode('待启用候选版本')))
+        for (const candidateId of candidates) {
+          pending.append(
+            node(
+              'div',
+              'row',
+              node('span', '', document.createTextNode(candidateId)),
+              button('预览差异', () => { this.openChanges(candidateId) }),
+            ),
+          )
+        }
+        panel.append(pending)
+      }
+    }
     if (!versions.length) {
       panel.append(node('div', 'libempty', node('h2', '', '还没有可用版本'),
         this.libraryRuns().length ? button('查看构建记录', () => this.navigate('runs'), 'chip') : '添加文档，开始首次构建。'))
