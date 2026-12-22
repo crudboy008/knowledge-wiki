@@ -281,9 +281,10 @@ def _frame(kind: bytes, data: bytes = b"") -> None:
     sys.stdout.buffer.flush()
 
 
-def _exit_on_parent_disconnect() -> None:
+def _exit_on_parent_disconnect(stdin_fd: int) -> None:
     # 即便套接字卡住，父进程关闭管道时也会关闭本地网络连接。
-    sys.stdin.buffer.read(1)
+    # 单条命令已读完，直接等管道关闭，避免退出时与解释器争用标准输入缓冲锁。
+    os.read(stdin_fd, 1)
     os._exit(0)
 
 
@@ -314,7 +315,7 @@ def _run(parent_pid: int) -> None:
     data = sys.stdin.buffer.readline()
     if not data:
         return
-    threading.Thread(target=_exit_on_parent_disconnect, daemon=True).start()
+    threading.Thread(target=_exit_on_parent_disconnect, args=(sys.stdin.fileno(),), daemon=True).start()
     body_complete = False
     try:
         command = json.loads(data)

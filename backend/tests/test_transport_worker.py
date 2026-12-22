@@ -1,12 +1,17 @@
-"""不联网验证隔离进程的 IPC、取消和并发许可。"""
+"""仅用本机合成数据验证隔离进程的 IPC、取消和并发许可。"""
 
 import asyncio
+import json
+import os
+import sys
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
+
+import httpx
 
 from backend.wiki.model_route import Connection
 from backend.wiki.runtime import transport_worker
@@ -40,6 +45,81 @@ else:
 
 
 class TransportWorkerTests(IsolatedAsyncioTestCase):
+    async def _start_local_worker(
+        self, body: bytes, *, incomplete: bool = False,
+    ) -> tuple[asyncio.subprocess.Process, httpx.Request, asyncio.Event]:
+        disconnected = asyncio.Event()
+
+        async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                await reader.readexactly(2)  # 合成请求正文是 {}。
+                length = len(body) + int(incomplete)
+                writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode("ascii") + body)
+                await writer.drain()
+                try:
+                    if not await reader.read(1):
+                        disconnected.set()
+                except ConnectionResetError:
+                    # Windows 进程直接退出时，本机服务端也可能收到连接重置。
+                    disconnected.set()
+            finally:
+                writer.close()
+                with suppress(ConnectionResetError):
+                    await writer.wait_closed()
+
+        server = await asyncio.start_server(respond, "127.0.0.1", 0)
+        await self.enterAsyncContext(server)
+        port = server.sockets[0].getsockname()[1]
+        request = httpx.Request("POST", f"http://127.0.0.1:{port}/", content=b"{}")
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-IBu", transport_worker.__file__, str(os.getpid()),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdin = process.stdin
+        assert stdin is not None
+
+        async def reap() -> None:
+            stdin.close()
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.communicate()
+
+        self.addAsyncCleanup(reap)
+        command = {"url": str(request.url), "authorization": None, "session": None, "body": "{}"}
+        stdin.write(json.dumps(command).encode("ascii") + b"\n")
+        await stdin.drain()
+        return process, request, disconnected
+
+    async def test_real_worker_exits_cleanly_after_delivering_complete_body(self) -> None:
+        expected = "合成响应".encode("utf-8") * 16_384
+        async with asyncio.timeout(10):
+            process, request, disconnected = await self._start_local_worker(expected)
+            assert process.stdout is not None and process.stderr is not None
+            self.assertEqual(await transport_worker._read_frame(process.stdout, request), (b"R", b"[200, null]"))
+            delivered = b"".join([chunk async for chunk in transport_worker._PipeBody(process.stdout, request)])
+            self.assertEqual(delivered, expected)
+            await disconnected.wait()
+            self.assertEqual(await process.stdout.read(), b"")
+            self.assertEqual(await process.stderr.read(), b"")
+            self.assertEqual(await process.wait(), 0)
+
+    async def test_real_worker_exits_when_parent_closes_pipe_during_response(self) -> None:
+        async with asyncio.timeout(10):
+            process, request, disconnected = await self._start_local_worker(b"partial", incomplete=True)
+            assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+            self.assertEqual(await transport_worker._read_frame(process.stdout, request), (b"R", b"[200, null]"))
+            self.assertEqual(await transport_worker._read_frame(process.stdout, request), (b"B", b"partial"))
+            self.assertIsNone(process.returncode)
+            process.stdin.close()
+            self.assertEqual(await process.wait(), 0)
+            self.assertEqual(await process.stdout.read(), b"")
+            self.assertEqual(await process.stderr.read(), b"")
+            await disconnected.wait()
+
     async def test_stalled_child_is_killed_before_queued_request_can_send(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory()))
         fake = directory / "fake_transport.py"
