@@ -1,7 +1,208 @@
 // 由 python -m scripts.contract_types 根据接口定义生成，请勿手改。
 
+/** 知识页修订摘要 */
+export type PageRevision = {
+  /** 本版知识页编号 */
+  page_id: string
+  /** 显示标题 */
+  title: string
+  /** 本次修订的文件路径 */
+  path: string
+  /** 本版修订或删除记录编号 */
+  revision_id: string
+  /** 是否已删除 */
+  deleted: boolean
+  /** 产生修订的版本编号 */
+  run_id: string
+  /** 修订动作 */
+  action: string
+  /** 修订来源 */
+  actor: string
+  /** 保存时间 */
+  created_at: string
+  /** 上一修订编号，首稿为空 */
+  parent_revision_id: string | null
+  /** 恢复所据历史修订，普通修改为空 */
+  restore_from: string | null
+}
+
+/** 完整历史修订 */
+export type PageRevisionDetail = {
+  /** 本版知识页编号 */
+  page_id: string
+  /** 显示标题 */
+  title: string
+  /** 本次修订的文件路径 */
+  path: string
+  /** 本版修订或删除记录编号 */
+  revision_id: string
+  /** 是否已删除 */
+  deleted: boolean
+  /** 产生修订的版本编号 */
+  run_id: string
+  /** 修订动作 */
+  action: string
+  /** 修订来源 */
+  actor: string
+  /** 保存时间 */
+  created_at: string
+  /** 上一修订编号，首稿为空 */
+  parent_revision_id: string | null
+  /** 恢复所据历史修订，普通修改为空 */
+  restore_from: string | null
+  /** 保留的历史正文，删除记录为空 */
+  content: string | null
+  /** 修订正文对应的原文证据 */
+  evidence: Array<RevisionEvidence>
+}
+
+/** 知识正文中的引证位置 */
+export type RevisionEvidence = {
+  /** 本版原文行段编号 */
+  cid: string
+  /** 知识页起行，从一计 */
+  start: number
+  /** 知识页末行，包含本行 */
+  end: number
+}
+
+/** 单件原件撤回请求 */
+export type WithdrawRequest = {
+  /** 选择原件时的当前版 */
+  base_run_id: string
+  /** 本版要撤回的原件编号 */
+  doc_id: string
+  /** 已确认本次范围与渠道 */
+  confirmed: true
+}
+
+/** 撤回任务受理回执 */
+export type WithdrawReceipt = {
+  /** 撤回任务编号 */
+  run_id: string
+  /** 撤回一份原件 */
+  operation: "withdraw_source"
+  /** 撤回基版编号 */
+  base_run_id: string
+  /** 本次退出的原件编号 */
+  doc_id: string
+}
+
+/** 本次操作结果 */
+export type MaintenanceReceipt = {
+  /** 候选版本编号 */
+  run_id: string
+}
+
+/** 未确定的来源关系 */
+export type UnresolvedRelation = {
+  /** 已知的页面编号，无法确定时为空 */
+  page_id: string | null
+  /** 可定位的名称或线索 */
+  name: string
+  /** 存疑原因 */
+  reason: string
+  /** 已知的原件编号 */
+  doc_ids: Array<string>
+}
+
+/** 对照生成时基础版的版本差异 */
+export type VersionChanges = {
+  /** 本次退出的原件编号 */
+  doc_id?: string
+  /** 首轮受影响的存续原件编号 */
+  affected_doc_ids?: Array<string>
+  /** 补查新增的原件编号 */
+  late_doc_ids?: Array<string>
+  /** 目标版本编号 */
+  run_id: string
+  /** 所属库编号 */
+  library_id: string
+  /** 基础版编号，独立构建为空 */
+  base_run_id: string | null
+  /** 追加、撤回、修订或独立构建 */
+  operation: "append" | "withdraw_source" | "page_change" | "build"
+  /** 候选、当前、历史或放弃 */
+  status: "candidate" | "current" | "historical" | "discarded"
+  /** 新增原件编号 */
+  added_doc_ids: Array<string>
+  /** 退出原件编号 */
+  removed_doc_ids: Array<string>
+  /** 新增页编号 */
+  added_page_ids: Array<string>
+  /** 退出页编号 */
+  retired_page_ids: Array<string>
+  /** 修改页编号 */
+  changed_page_ids: Array<string>
+  /** 引证变化的页编号 */
+  citation_changed_page_ids: Array<string>
+  /** 重写页编号 */
+  rebuild_page_ids: Array<string>
+  /** 已知疑点 */
+  unresolved: Array<UnresolvedRelation>
+  /** 未核查范围 */
+  unchecked: Array<UncheckedRange>
+}
+
+/** 编辑知识页 */
+export type PageEdit = {
+  /** 编辑操作 */
+  action: "edit"
+  /** 打开时的当前版本编号 */
+  base_run_id: string
+  /** 打开时的修订或删除记录编号 */
+  expected_revision_id: string
+  /** 完整正文 */
+  content: string
+}
+
+/** 改名知识页 */
+export type PageRename = {
+  /** 改名操作 */
+  action: "rename"
+  /** 打开时的当前版本编号 */
+  base_run_id: string
+  /** 打开时的修订或删除记录编号 */
+  expected_revision_id: string
+  /** 新文件名 */
+  name: string
+}
+
+/** 删除知识页 */
+export type PageDelete = {
+  /** 删除操作 */
+  action: "delete"
+  /** 打开时的当前版本编号 */
+  base_run_id: string
+  /** 打开时的修订或删除记录编号 */
+  expected_revision_id: string
+  /** 已确认删除 */
+  confirmed: true
+}
+
+/** 恢复知识页 */
+export type PageRestore = {
+  /** 恢复操作 */
+  action: "restore"
+  /** 打开时的当前版本编号 */
+  base_run_id: string
+  /** 打开时的修订或删除记录编号 */
+  expected_revision_id: string
+  /** 要恢复的历史正文修订 */
+  revision_id: string
+  /** 占名时的新文件名 */
+  restore_name?: string | null
+}
+
+/** 单次人工维护请求 */
+export type PageChange = PageEdit | PageRename | PageDelete | PageRestore
+
 /** 知识库摘要 */
 export type Library = {
+  /** 已登记但尚未启用的派生候选编号 */
+  candidate_run_ids?: Array<string>
+  /** 已放弃不可再启用的候选编号 */
+  discarded_run_ids?: Array<string>
   /** 稳定的知识库编号 */
   library_id: string
   /** 知识库名称 */
@@ -32,6 +233,10 @@ export type LibraryCreate = {
 
 /** 修改知识库 */
 export type LibraryUpdate = {
+  /** 切换前维护人在页面实际看到的当前版编号，首次启用派生候选时必填 */
+  expected_current_run_id?: string | null
+  /** 本次确认候选中列出的撤回疑点 */
+  confirm_unresolved?: boolean
   /** 知识库名称 */
   name?: string
   /** 知识库简介 */
@@ -40,7 +245,7 @@ export type LibraryUpdate = {
   favorite?: boolean
   /** 是否下架 */
   archived?: boolean
-  /** 当前使用的已发布任务编号，无版本时为空 */
+  /** 要启用的版本编号，省略时保留当前版本 */
   current_run_id?: string
 }
 
@@ -87,8 +292,12 @@ export type Sample = {
 /** 可用的内置案例 */
 export type Samples = Array<Sample>
 
-/** 确认资料并启动构建或从提取、集中解疑位置续接 */
+/** 确认资料并启动完整构建、同库追加或从提取、集中解疑位置续接 */
 export type Build = {
+  /** 显式同库追加，可提交一份或多份原件 */
+  operation?: "append"
+  /** 已核对本轮与基版中的同名原件并确认按原名并存 */
+  allow_same_name?: boolean
   /** 确认本批资料可外发，必须为真 */
   confirmed: true
   /** 内置样例编号，与旧版本互斥 */
@@ -129,11 +338,31 @@ export type UncheckedRange = {
 
 /** 构建摘要 */
 export type Run = {
+  /** 本次退出的原件编号 */
+  doc_id?: string
+  /** 首轮受影响的存续原件编号 */
+  affected_doc_ids?: Array<string> | null
+  /** 补查新增的原件编号 */
+  late_doc_ids?: Array<string> | null
+  /** 退出页号 */
+  retired_page_ids?: Array<string> | null
+  /** 从头重写的页号 */
+  rebuild_page_ids?: Array<string> | null
+  /** 已识别但需人确认的关联 */
+  unresolved?: Array<UnresolvedRelation> | null
+  /** 候选派生类型 */
+  operation?: "append" | "withdraw_source" | "page_change" | "build"
+  /** 生成候选时的当前版 */
+  base_run_id?: string | null
+  /** 继承原件数 */
+  inherited_count?: number
+  /** 新件数 */
+  new_count?: number
   /** 构建编号，成功后同时为版本编号 */
   run_id: string
   /** 列表中存在已核实的同库后继时指向最新任务编号，其余省略 */
   latest_run_id?: string
-  /** 状态依次为排队、运行、已发布、失败、不完整、已取消 */
+  /** 状态依次为排队、运行、构建完成、失败、不完整、已取消。派生候选完成后须人工启用 */
   status: "queued" | "running" | "ready" | "failed" | "incomplete" | "cancelled"
   /** 自定义版本名，未命名为空 */
   version_name: string | null
@@ -246,6 +475,28 @@ export type Event = {
 
 /** 构建结论 */
 export type Report = {
+  /** 撤回版本继承范围 */
+  withdrawal?: {
+  /** 存续原件仍未核查的原范围 */
+  inherited_unchecked: Array<UncheckedRange>
+}
+  /** 追加的继承范围及整理实际读写记录 */
+  append?: {
+  /** 基版编号 */
+  base_run_id: string
+  /** 继承原件编号 */
+  inherited_doc_ids: Array<string>
+  /** 本轮新件编号 */
+  new_doc_ids: Array<string>
+  /** 旧版未核范围 */
+  inherited_unchecked: Array<UncheckedRange>
+  /** 整理可见页 */
+  organizer_available_pages: Array<string>
+  /** 整理实读页 */
+  organizer_read_pages: Array<string>
+  /** 整理实写页 */
+  organizer_written_pages: Array<string>
+}
   /** 应处理片段数 */
   expected: number
   /** 提取及核查均完成的不同片段数，允许小于应处理数 */

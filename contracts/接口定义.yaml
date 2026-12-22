@@ -47,9 +47,10 @@ paths:
           $ref: '#/components/responses/E500'
   /libraries/{library_id}:
     patch:
-      summary: 更新知识库
+      summary: 更新知识库或切换当前版本
       parameters:
       - {name: library_id, in: path, description: 知识库编号, required: true, schema: {type: string}}
+      - {name: Idempotency-Key, in: header, description: 切版动作的去重键，当前服务进程内有效, required: false, schema: {type: string}}
       requestBody:
         required: true
         content:
@@ -128,9 +129,9 @@ paths:
         '500':
           $ref: '#/components/responses/E500'
     post:
-      summary: 确认材料并启动全量构建
+      summary: 确认材料并受理构建、同库追加或续接
       parameters:
-      - {name: X-Library-Id, in: header, description: 显式续接必填目标知识库编号，普通构建省略时使用默认库, required: false, schema: {type: string}}
+      - {name: X-Library-Id, in: header, description: 同库追加和显式续接必填目标知识库编号，普通构建省略时使用默认库, required: false, schema: {type: string}}
       - name: Idempotency-Key
         in: header
         description: 同一用户动作重试复用的唯一键
@@ -150,7 +151,11 @@ paths:
         '404':
           $ref: '#/components/responses/E404'
         '409':
-          $ref: '#/components/responses/E409'
+          description: 状态或动作键冲突，追加未确认重名时返回 SAME_NAME_CONFLICT，items 列出旧原件编号及本轮新件序号。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '413':
           $ref: '#/components/responses/E413'
         '415':
@@ -1469,6 +1474,133 @@ paths:
           $ref: '#/components/responses/E422'
         '500':
           $ref: '#/components/responses/E500'
+  /libraries/{library_id}/source-withdrawals:
+    post:
+      summary: 在当前版本撤回一份原件，成功后仅生成候选
+      parameters:
+        - {name: library_id, description: 知识库编号, in: path, required: true, schema: {type: string}}
+        - {name: Idempotency-Key, description: 本次动作的去重键, in: header, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WithdrawRequest'}
+      responses:
+        '202':
+          description: 已受理，按返回的任务号获取结果
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WithdrawReceipt'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '422': {$ref: '#/components/responses/E422'}
+        '500': {$ref: '#/components/responses/E500'}
+  /runs/{run_id}/changes:
+    get:
+      summary: 查看版本差异
+      parameters:
+        - {name: run_id, description: 版本编号, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: 查看版本差异成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VersionChanges'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '422': {$ref: '#/components/responses/E422'}
+        '500': {$ref: '#/components/responses/E500'}
+  /runs/{run_id}/discard:
+    post:
+      summary: 放弃候选
+      parameters:
+        - {name: run_id, description: 版本编号, in: path, required: true, schema: {type: string}}
+        - {name: Idempotency-Key, description: 本次动作的重试标识, in: header, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: 放弃候选成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MaintenanceReceipt'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '422': {$ref: '#/components/responses/E422'}
+        '500': {$ref: '#/components/responses/E500'}
+  /libraries/{library_id}/pages:
+    get:
+      summary: 按版本获取页面修订摘要
+      parameters:
+        - {name: library_id, description: 知识库编号, in: path, required: true, schema: {type: string}}
+        - {name: run_id, description: 版本编号, in: query, required: true, schema: {type: string}}
+        - {name: include_deleted, description: 是否含删除记录, in: query, required: false, schema: {type: boolean}}
+      responses:
+        '200':
+          description: 按版本获取页面修订摘要成功
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/PageRevision'}}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '422': {$ref: '#/components/responses/E422'}
+        '500': {$ref: '#/components/responses/E500'}
+  /libraries/{library_id}/pages/{page_id}/revisions:
+    get:
+      summary: 沿当前稿查询修订历史
+      parameters:
+        - {name: library_id, description: 知识库编号, in: path, required: true, schema: {type: string}}
+        - {name: page_id, description: 知识页编号, in: path, required: true, schema: {type: string}}
+        - {name: run_id, description: 版本编号, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: 沿当前稿查询修订历史成功
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/PageRevision'}}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '422': {$ref: '#/components/responses/E422'}
+        '500': {$ref: '#/components/responses/E500'}
+  /libraries/{library_id}/pages/{page_id}/revisions/{revision_id}:
+    get:
+      summary: 查阅完整修订
+      parameters:
+        - {name: library_id, description: 知识库编号, in: path, required: true, schema: {type: string}}
+        - {name: page_id, description: 知识页编号, in: path, required: true, schema: {type: string}}
+        - {name: revision_id, description: 修订编号, in: path, required: true, schema: {type: string}}
+        - {name: run_id, description: 版本编号, in: query, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: 查阅完整修订成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PageRevisionDetail'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '422': {$ref: '#/components/responses/E422'}
+        '500': {$ref: '#/components/responses/E500'}
+  /libraries/{library_id}/pages/{page_id}/changes:
+    post:
+      summary: 提交单页维护
+      parameters:
+        - {name: library_id, description: 知识库编号, in: path, required: true, schema: {type: string}}
+        - {name: page_id, description: 知识页编号, in: path, required: true, schema: {type: string}}
+        - {name: Idempotency-Key, description: 本次动作的重试标识, in: header, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PageChange'}
+      responses:
+        '202':
+          description: 提交单页维护成功
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MaintenanceReceipt'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '422': {$ref: '#/components/responses/E422'}
+        '500': {$ref: '#/components/responses/E500'}
 components:
   parameters:
     WikiInstance:
@@ -1480,6 +1612,158 @@ components:
         type: string
         minLength: 1
   schemas:
+    PageRevision:
+      description: 知识页修订摘要
+      type: object
+      additionalProperties: false
+      required: [page_id, title, path, revision_id, deleted, run_id, action, actor, created_at, parent_revision_id, restore_from]
+      properties:
+        page_id: {description: 本版知识页编号, type: string}
+        title: {description: 显示标题, type: string}
+        path: {description: 本次修订的文件路径, type: string}
+        revision_id: {description: 本版修订或删除记录编号, type: string}
+        deleted: {description: 是否已删除, type: boolean}
+        run_id: {description: 产生修订的版本编号, type: string}
+        action: {description: 修订动作, type: string}
+        actor: {description: 修订来源, type: string}
+        created_at: {description: 保存时间, type: string}
+        parent_revision_id: {description: 上一修订编号，首稿为空, type: [string, 'null']}
+        restore_from: {description: 恢复所据历史修订，普通修改为空, type: [string, 'null']}
+    PageRevisionDetail:
+      description: 完整历史修订
+      type: object
+      additionalProperties: false
+      required: [page_id, title, path, revision_id, deleted, run_id, action, actor, created_at, parent_revision_id, restore_from, content, evidence]
+      properties:
+        page_id: {description: 本版知识页编号, type: string}
+        title: {description: 显示标题, type: string}
+        path: {description: 本次修订的文件路径, type: string}
+        revision_id: {description: 本版修订或删除记录编号, type: string}
+        deleted: {description: 是否已删除, type: boolean}
+        run_id: {description: 产生修订的版本编号, type: string}
+        action: {description: 修订动作, type: string}
+        actor: {description: 修订来源, type: string}
+        created_at: {description: 保存时间, type: string}
+        parent_revision_id: {description: 上一修订编号，首稿为空, type: [string, 'null']}
+        restore_from: {description: 恢复所据历史修订，普通修改为空, type: [string, 'null']}
+        content: {description: 保留的历史正文，删除记录为空, type: [string, 'null']}
+        evidence: {description: 修订正文对应的原文证据, type: array, items: {$ref: '#/components/schemas/RevisionEvidence'}}
+    RevisionEvidence:
+      description: 知识正文中的引证位置
+      type: object
+      additionalProperties: false
+      required: [cid, start, end]
+      properties:
+        cid: {description: 本版原文行段编号, type: string}
+        start: {description: 知识页起行，从一计, type: integer}
+        end: {description: 知识页末行，包含本行, type: integer}
+    WithdrawRequest:
+      description: 单件原件撤回请求
+      type: object
+      additionalProperties: false
+      required: [base_run_id, doc_id, confirmed]
+      properties:
+        base_run_id: {description: 选择原件时的当前版, type: string, minLength: 1}
+        doc_id: {description: 本版要撤回的原件编号, type: string, minLength: 1}
+        confirmed: {description: 已确认本次范围与渠道, const: true}
+    WithdrawReceipt:
+      description: 撤回任务受理回执
+      type: object
+      additionalProperties: false
+      required: [run_id, operation, base_run_id, doc_id]
+      properties:
+        run_id: {description: 撤回任务编号, type: string}
+        operation: {description: 撤回一份原件, const: withdraw_source}
+        base_run_id: {description: 撤回基版编号, type: string}
+        doc_id: {description: 本次退出的原件编号, type: string}
+    MaintenanceReceipt:
+      description: 本次操作结果
+      type: object
+      additionalProperties: false
+      required: [run_id]
+      properties:
+        run_id: {description: 候选版本编号, type: string}
+    UnresolvedRelation:
+      description: 未确定的来源关系
+      type: object
+      additionalProperties: false
+      required: [page_id, name, reason, doc_ids]
+      properties:
+        page_id: {description: 已知的页面编号，无法确定时为空, type: [string, 'null']}
+        name: {description: 可定位的名称或线索, type: string}
+        reason: {description: 存疑原因, type: string}
+        doc_ids: {description: 已知的原件编号, type: array, items: {type: string}}
+    VersionChanges:
+      description: 对照生成时基础版的版本差异
+      type: object
+      additionalProperties: false
+      required: [run_id, library_id, base_run_id, operation, status, added_doc_ids, removed_doc_ids, added_page_ids, retired_page_ids, changed_page_ids, citation_changed_page_ids, rebuild_page_ids, unresolved, unchecked]
+      properties:
+        doc_id: {description: 本次退出的原件编号, type: string}
+        affected_doc_ids: {description: 首轮受影响的存续原件编号, type: array, items: {type: string}}
+        late_doc_ids: {description: 补查新增的原件编号, type: array, items: {type: string}}
+        run_id: {description: 目标版本编号, type: string}
+        library_id: {description: 所属库编号, type: string}
+        base_run_id: {description: 基础版编号，独立构建为空, type: [string, 'null']}
+        operation: {description: 追加、撤回、修订或独立构建, type: string, enum: [append, withdraw_source, page_change, build]}
+        status: {description: 候选、当前、历史或放弃, type: string, enum: [candidate, current, historical, discarded]}
+        added_doc_ids: {description: 新增原件编号, type: array, items: {type: string}}
+        removed_doc_ids: {description: 退出原件编号, type: array, items: {type: string}}
+        added_page_ids: {description: 新增页编号, type: array, items: {type: string}}
+        retired_page_ids: {description: 退出页编号, type: array, items: {type: string}}
+        changed_page_ids: {description: 修改页编号, type: array, items: {type: string}}
+        citation_changed_page_ids: {description: 引证变化的页编号, type: array, items: {type: string}}
+        rebuild_page_ids: {description: 重写页编号, type: array, items: {type: string}}
+        unresolved: {description: 已知疑点, type: array, items: {$ref: '#/components/schemas/UnresolvedRelation'}}
+        unchecked: {description: 未核查范围, type: array, items: {$ref: '#/components/schemas/UncheckedRange'}}
+    PageEdit:
+      description: 编辑知识页
+      type: object
+      additionalProperties: false
+      required: [action, base_run_id, expected_revision_id, content]
+      properties:
+        action: {description: 编辑操作, const: edit}
+        base_run_id: {description: 打开时的当前版本编号, type: string}
+        expected_revision_id: {description: 打开时的修订或删除记录编号, type: string}
+        content: {description: 完整正文, type: string}
+    PageRename:
+      description: 改名知识页
+      type: object
+      additionalProperties: false
+      required: [action, base_run_id, expected_revision_id, name]
+      properties:
+        action: {description: 改名操作, const: rename}
+        base_run_id: {description: 打开时的当前版本编号, type: string}
+        expected_revision_id: {description: 打开时的修订或删除记录编号, type: string}
+        name: {description: 新文件名, type: string}
+    PageDelete:
+      description: 删除知识页
+      type: object
+      additionalProperties: false
+      required: [action, base_run_id, expected_revision_id, confirmed]
+      properties:
+        action: {description: 删除操作, const: delete}
+        base_run_id: {description: 打开时的当前版本编号, type: string}
+        expected_revision_id: {description: 打开时的修订或删除记录编号, type: string}
+        confirmed: {description: 已确认删除, const: true}
+    PageRestore:
+      description: 恢复知识页
+      type: object
+      additionalProperties: false
+      required: [action, base_run_id, expected_revision_id, revision_id]
+      properties:
+        action: {description: 恢复操作, const: restore}
+        base_run_id: {description: 打开时的当前版本编号, type: string}
+        expected_revision_id: {description: 打开时的修订或删除记录编号, type: string}
+        revision_id: {description: 要恢复的历史正文修订, type: string}
+        restore_name: {description: 占名时的新文件名, type: [string, 'null']}
+    PageChange:
+      description: 单次人工维护请求
+      anyOf:
+        - $ref: '#/components/schemas/PageEdit'
+        - $ref: '#/components/schemas/PageRename'
+        - $ref: '#/components/schemas/PageDelete'
+        - $ref: '#/components/schemas/PageRestore'
     Library:
       description: 知识库摘要
       type: object
@@ -1487,6 +1771,14 @@ components:
       minProperties: 1
       required: [library_id, name, description, favorite, archived, current_run_id, run_ids, evaluation, evaluation_run_id]
       properties:
+        candidate_run_ids:
+          description: 已登记但尚未启用的派生候选编号
+          type: array
+          items: {type: string}
+        discarded_run_ids:
+          description: 已放弃不可再启用的候选编号
+          type: array
+          items: {type: string}
         library_id:
           description: 稳定的知识库编号
           type: string
@@ -1542,6 +1834,14 @@ components:
       minProperties: 1
       required: []
       properties:
+        expected_current_run_id:
+          description: 切换前维护人在页面实际看到的当前版编号，首次启用派生候选时必填
+          anyOf:
+          - {type: string, minLength: 1}
+          - {type: 'null'}
+        confirm_unresolved:
+          description: 本次确认候选中列出的撤回疑点
+          type: boolean
         name:
           description: 知识库名称
           type: string
@@ -1558,8 +1858,12 @@ components:
           description: 是否下架
           type: boolean
         current_run_id:
-          description: 当前使用的已发布任务编号，无版本时为空
+          description: 要启用的版本编号，省略时保留当前版本
           type: string
+          minLength: 1
+      dependentRequired:
+        expected_current_run_id: [current_run_id]
+        confirm_unresolved: [current_run_id]
     Problem:
       type: object
       description: 请求失败详情
@@ -1658,9 +1962,16 @@ components:
       description: 可用的内置案例
     Build:
       type: object
-      description: 确认资料并启动构建或从提取、集中解疑位置续接
+      description: 确认资料并启动完整构建、同库追加或从提取、集中解疑位置续接
       additionalProperties: false
       properties:
+        operation:
+          description: 显式同库追加，可提交一份或多份原件
+          type: string
+          enum: [append]
+        allow_same_name:
+          description: 已核对本轮与基版中的同名原件并确认按原名并存
+          type: boolean
         confirmed:
           type: boolean
           const: true
@@ -1714,6 +2025,7 @@ components:
       required:
       - confirmed
       oneOf:
+      - required: [operation, base_run_id, files]
       - required:
         - resume_run_id
       - required:
@@ -1743,6 +2055,17 @@ components:
           - required:
             - sample_id
       allOf:
+      - if:
+          anyOf:
+          - required: [operation]
+          - required: [allow_same_name]
+        then:
+          required: [operation, base_run_id, files]
+          not:
+            anyOf:
+            - required: [keep_ids]
+            - required: [sample_id]
+            - required: [resume_run_id]
       - if:
           anyOf:
           - required: [resume_stage]
@@ -1805,6 +2128,27 @@ components:
       description: 构建摘要
       additionalProperties: false
       properties:
+        doc_id: {description: 本次退出的原件编号, type: string}
+        affected_doc_ids: {description: 首轮受影响的存续原件编号, type: [array, 'null'], items: {type: string}}
+        late_doc_ids: {description: 补查新增的原件编号, type: [array, 'null'], items: {type: string}}
+        retired_page_ids: {description: 退出页号, type: [array, 'null'], items: {type: string}}
+        rebuild_page_ids: {description: 从头重写的页号, type: [array, 'null'], items: {type: string}}
+        unresolved: {description: 已识别但需人确认的关联, type: [array, 'null'], items: {$ref: '#/components/schemas/UnresolvedRelation'}}
+        operation:
+          description: 候选派生类型
+          type: string
+          enum: [append, withdraw_source, page_change, build]
+        base_run_id:
+          description: 生成候选时的当前版
+          anyOf:
+          - {type: string}
+          - {type: 'null'}
+        inherited_count:
+          description: 继承原件数
+          type: integer
+        new_count:
+          description: 新件数
+          type: integer
         run_id:
           type: string
           minLength: 1
@@ -1822,7 +2166,7 @@ components:
           - failed
           - incomplete
           - cancelled
-          description: 状态依次为排队、运行、已发布、失败、不完整、已取消
+          description: 状态依次为排队、运行、构建完成、失败、不完整、已取消。派生候选完成后须人工启用
         version_name:
           anyOf:
           - type: string
@@ -2180,6 +2524,26 @@ components:
       description: 构建结论
       additionalProperties: false
       properties:
+        withdrawal:
+          type: object
+          description: 撤回版本继承范围
+          additionalProperties: false
+          required: [inherited_unchecked]
+          properties:
+            inherited_unchecked: {description: 存续原件仍未核查的原范围, type: array, items: {$ref: '#/components/schemas/UncheckedRange'}}
+        append:
+          description: 追加的继承范围及整理实际读写记录
+          type: object
+          additionalProperties: false
+          required: [base_run_id, inherited_doc_ids, new_doc_ids, inherited_unchecked, organizer_available_pages, organizer_read_pages, organizer_written_pages]
+          properties:
+            base_run_id: {type: string, description: 基版编号}
+            inherited_doc_ids: {type: array, items: {type: string}, description: 继承原件编号}
+            new_doc_ids: {type: array, items: {type: string}, description: 本轮新件编号}
+            inherited_unchecked: {type: array, items: {$ref: '#/components/schemas/UncheckedRange'}, description: 旧版未核范围}
+            organizer_available_pages: {type: array, items: {type: string}, description: 整理可见页}
+            organizer_read_pages: {type: array, items: {type: string}, description: 整理实读页}
+            organizer_written_pages: {type: array, items: {type: string}, description: 整理实写页}
         expected:
           type: integer
           minimum: 0
