@@ -238,6 +238,142 @@ const SAMPLE_DOCS = [
   { doc_id: 'doc_subsidy_2026', name: '补贴发放实施细则' },
 ]
 
+test('02/07/08 指标页来源识别、标题去尾部引用、尚缺信息缺失子句优先与行引用严格核验', async () => {
+  const { default: assert } = await import('node:assert/strict')
+  const { buildIssueDisplayModels, resolveVerifiedPageLineCitation } = await loadBuildMaterials()
+  const docs = [{ doc_id: 'd0011', name: '消费补贴实施细则.pdf' }]
+  const models = buildIssueDisplayModels(
+    [
+      '当前材料不足 · Q-01 · 额度300元有依据吗？见 ［［metrics-d0011］］ · ［［metrics-d0011］］ 第12行记载举例300元；但原文未载发放期限及上限。',
+      '当前材料不足 · Q-02 · 申领条件是否明确？见 [[metrics-d0011]] · [[metrics-d0011]] 第5行仅列举300元；但原文未载适用人群。',
+      '已解决 · Q-03 · 补贴金额是多少？ · [[metrics-d0011]] 第8行明确补贴300元；但原文未载补充说明。',
+      '当前材料不足 · Q-04 · 是否支持跨店？ · 现有条款记载满300元可用，暂需复核细则。',
+      '当前材料不足 · Q-05 · 某指标有依据吗？见 [[metrics-d9999]] · [[metrics-d9999]] 第2行未说明。',
+    ],
+    docs,
+  )
+
+  assert.equal(models.length, 5)
+
+  assert.equal(models[0].headline, '额度300元有依据吗？')
+  assert.equal(models[0].detailLabel, '尚缺信息')
+  assert.equal(models[0].detailText, '原文未载发放期限及上限。')
+  assert.ok(models[0].raw.includes('［［metrics-d0011］］'))
+  assert.ok(models[0].raw.includes('300元'))
+  assert.equal(models[0].matchedDocs.length, 1)
+  assert.equal(models[0].matchedDocs[0].doc_id, 'd0011')
+  assert.equal(models[0].unmatchedRefs.length, 0)
+  assert.equal(models[0].sources.length, 1)
+  assert.equal(models[0].sources[0].matched, true)
+  assert.ok(models[0].sources[0].label.includes('消费补贴实施细则'))
+  assert.ok(models[0].sources[0].label.includes('指标页第12行'))
+  assert.deepEqual(models[0].sources[0].pageRef, { pageId: 'metrics-d0011', docId: 'd0011', line: 12 })
+  assert.equal(models[0].sources[0].label, '《消费补贴实施细则》 · 指标页第12行')
+  {
+    const { formatIssueDisplayText, formatCheckDisplayText } = await loadBuildMaterials()
+    const synthDocs = [
+      { doc_id: 'd0011', name: '消费补贴实施细则.pdf' },
+      { doc_id: 'd0012', name: '消费补贴实施细则补充通知.pdf' },
+    ]
+    const synthDocMap = new Map(synthDocs.map((d) => [d.doc_id, { ...d, name: d.name.replace(/\.pdf$/i, '') }]))
+    const synthPageMap = new Map([
+      ['entity-sub', '消费补贴项目'],
+      ['metrics-kpi', '核心口径·指标'],
+    ])
+    const formattedIssue = formatIssueDisplayText(
+      '消费补贴项目 消费补贴实施细则·指标 核心口径·指标 消费补贴实施细则补充通知 消费补贴实施细则',
+      '［［entity-sub］］ [[metrics-d0011]] [[metrics-kpi]] [[d0012]] [[d0011]]',
+      synthDocMap,
+      synthPageMap,
+    )
+    assert.equal(
+      formattedIssue,
+      '「消费补贴项目」 「消费补贴实施细则·指标」 「核心口径·指标」 《消费补贴实施细则补充通知》 《消费补贴实施细则》',
+    )
+    assert.equal(
+      formatIssueDisplayText(formattedIssue, '［［entity-sub］］ [[metrics-d0011]] [[d0011]]', synthDocMap, synthPageMap),
+      formattedIssue,
+    )
+    assert.equal(
+      formatCheckDisplayText('已归档文件 消费补贴实施细则、消费补贴实施细则补充通知', synthDocs, []),
+      '已归档文件 《消费补贴实施细则》、《消费补贴实施细则补充通知》',
+    )
+  }
+  assert.equal(models[0].hasVerifiableQuote, false)
+
+  assert.equal(models[1].headline, '申领条件是否明确？')
+  assert.equal(models[1].detailText, '原文未载适用人群。')
+  assert.deepEqual(models[1].sources[0].pageRef, { pageId: 'metrics-d0011', docId: 'd0011', line: 5 })
+
+  assert.equal(models[2].detailLabel, '核查结论')
+  assert.ok(models[2].detailText.includes('300元'))
+
+  assert.equal(models[3].detailLabel, '尚缺信息')
+  assert.ok(models[3].detailText.includes('300元'))
+
+  assert.equal(models[4].matchedDocs.length, 0)
+  assert.deepEqual(models[4].unmatchedRefs, ['metrics-d9999'])
+  assert.equal(models[4].sources[0].matched, false)
+  assert.equal(models[4].sources[0].pageRef, undefined)
+
+  const ref = { pageId: 'metrics-d0011', docId: 'd0011', line: 3 }
+  const okRes = resolveVerifiedPageLineCitation(ref, {
+    page: { page_id: 'metrics-d0011' },
+    markdown: '# 指标\n第2行说明\n- 举例300元 [d0011-c0002]',
+    citations: ['d0011-c0002'],
+  })
+  assert.deepEqual(okRes, { ok: true, cid: 'd0011-c0002' })
+
+  assert.equal(
+    resolveVerifiedPageLineCitation(ref, {
+      page: { page_id: 'metrics-d0099' },
+      markdown: 'a\nb\n- [d0011-c0002]',
+      citations: ['d0011-c0002'],
+    }).ok,
+    false,
+  )
+  assert.equal(
+    resolveVerifiedPageLineCitation({ ...ref, line: 99 }, {
+      page: { page_id: 'metrics-d0011' },
+      markdown: 'a\nb\n- [d0011-c0002]',
+      citations: ['d0011-c0002'],
+    }).ok,
+    false,
+  )
+  assert.equal(
+    resolveVerifiedPageLineCitation(ref, {
+      page: { page_id: 'metrics-d0011' },
+      markdown: 'a\nb\n- [d0011-c0002] [d0011-c0003]',
+      citations: ['d0011-c0002', 'd0011-c0003'],
+    }).ok,
+    false,
+  )
+  assert.equal(
+    resolveVerifiedPageLineCitation(ref, {
+      page: { page_id: 'metrics-d0011' },
+      markdown: 'a\nb\n- [d0099-c0002]',
+      citations: ['d0099-c0002'],
+    }).ok,
+    false,
+  )
+  assert.equal(
+    resolveVerifiedPageLineCitation(ref, {
+      page: { page_id: 'metrics-d0011' },
+      markdown: 'a\nb\n- [d0011-c0002]',
+      citations: ['d0011-c0001'],
+    }).ok,
+    false,
+  )
+  assert.equal(
+    resolveVerifiedPageLineCitation(ref, {
+      page: { page_id: 'metrics-d0011' },
+      markdown: 'a\nb\n- [[d0011-c0002]]',
+      citations: ['d0011-c0002'],
+    }).ok,
+    false,
+  )
+})
+
 test('构建报告中文化覆盖知识页映射、资料名清洁、批次与检查结果并保留金额日期文号', async () => {
   const { default: assert } = await import('node:assert/strict')
   const { cleanDocName, localizeIssueText, formatCheckText, buildIssueDisplayModels } = await loadBuildMaterials()

@@ -13,6 +13,7 @@ import { button, dateTime, Dialog, icon, loading, node, problem } from './dom'
 import { modelUnavailable, readModelRoute } from './model-route'
 import { Pager } from './pager'
 import { documentReader } from './reading'
+import * as reading from './reading'
 import { uncheckedLabel, uncheckedNotice, uncheckedRanges } from './unchecked'
 
 export const runLabels: Record<Run['status'], string> = {
@@ -1663,7 +1664,73 @@ export class Builds {
             const markInteracted = () => { userInteracted = true }
             issueHost.addEventListener('input', markInteracted)
             issueHost.addEventListener('change', markInteracted)
-            issueHost.append(issuePanel(items, docs))
+            const showVerifyNotice = (label: string, message: string) => {
+              const box = node('div', '')
+              box.setAttribute('style', 'padding:4px 0;line-height:1.7;color:#4a4843')
+              const titleEl = node('p', '', label)
+              titleEl.setAttribute('style', 'margin:0 0 8px;font-weight:700;color:#2e2d2a')
+              const msgEl = node('p', '', message)
+              msgEl.setAttribute('style', 'margin:0 0 8px')
+              const tipEl = node('p', 'muted', '当前未能核验唯一同文档原文引用，指标页行号不等同于原文行号，未将该项标为已验证。')
+              tipEl.setAttribute('style', 'margin:0;font-size:13px;color:#706d66')
+              box.append(titleEl, msgEl, tipEl)
+              this.dialog.show('来源核验提示', box)
+            }
+            const openPageLine = async (
+              ref: { readonly pageId: string; readonly docId: string; readonly line: number },
+              label: string,
+            ) => {
+              userInteracted = true
+              try {
+                const detailPage = await api.page(run.run_id, ref.pageId)
+                const actualPageId = detailPage?.page?.page_id?.trim()
+                if (actualPageId !== ref.pageId) {
+                  showVerifyNotice(label, '未能核验原文引用：返回指标页编号与来源引用不一致。')
+                  return
+                }
+                const lines = typeof detailPage.markdown === 'string' ? detailPage.markdown.split(/\r?\n/) : []
+                const lineText = Number.isInteger(ref.line) && ref.line >= 1 ? lines[ref.line - 1] : undefined
+                if (lineText === undefined) {
+                  showVerifyNotice(label, `未能核验原文引用：指标页不存在第${ref.line}行。`)
+                  return
+                }
+                const sameDocCids = new Set<string>()
+                const citRe = /\[([A-Za-z0-9_-]+)-c(\d+)\]/g
+                let m = citRe.exec(lineText)
+                while (m !== null) {
+                  const prevCh = m.index > 0 ? lineText[m.index - 1] : ''
+                  const nextCh = lineText[m.index + m[0].length] ?? ''
+                  const mDocId = m[1]
+                  const mChunk = m[2]
+                  if (prevCh !== '[' && nextCh !== ']' && mDocId === ref.docId && mChunk) {
+                    sameDocCids.add(`${mDocId}-c${mChunk}`)
+                  }
+                  m = citRe.exec(lineText)
+                }
+                if (sameDocCids.size === 0) {
+                  showVerifyNotice(label, `未能核验原文引用：指标页第${ref.line}行未找到同文档引用编号。`)
+                  return
+                }
+                if (sameDocCids.size > 1) {
+                  showVerifyNotice(label, `未能核验原文引用：指标页第${ref.line}行存在多个同文档引用编号，无法唯一确定原文。`)
+                  return
+                }
+                const [cid] = sameDocCids
+                const citations = Array.isArray(detailPage.citations) ? detailPage.citations : []
+                if (!cid || !citations.includes(cid)) {
+                  showVerifyNotice(label, `未能核验原文引用：指标页引用列表未包含 ${cid ?? '对应编号'}。`)
+                  return
+                }
+                if (typeof reading.evidenceReader !== 'function') {
+                  showVerifyNotice(label, '当前环境未提供原文高亮查看器，未能打开引用详情。')
+                  return
+                }
+                this.dialog.show('引用详情', reading.evidenceReader(run.run_id, cid))
+              } catch {
+                showVerifyNotice(label, '加载指标页失败，未能核验对应原文引用。')
+              }
+            }
+            issueHost.append(issuePanel(items, docs, undefined, openPageLine))
             report.append(issueHost)
             if (run.status === 'ready' && items.length) {
               api.pages(run.run_id).then((pages) => {
@@ -1676,7 +1743,7 @@ export class Builds {
                 )
                 if (hasInput || hasSelect || issueHost.querySelector('details[open]') !== null) return
                 issueHost.textContent = ''
-                issueHost.append(issuePanel(items, docs, pages))
+                issueHost.append(issuePanel(items, docs, pages, openPageLine))
               }).catch(() => {})
             }
           }

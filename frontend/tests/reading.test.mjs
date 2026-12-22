@@ -962,12 +962,12 @@ test('同版知识页按各自证据编号定位同一资料的不同中英文�
     assert.equal(runDetail.mock.calls.length, 0)
     assert.deepEqual(text.mock.calls.at(-1).arguments, [version, doc.doc_id, 'zh'])
     const { zh, original } = citations[cid]
-    assert.match(reader.textContent, new RegExp(`第 ${zh.start}–${zh.end} 行`))
+    assert.match(reader.textContent, new RegExp(zh.start === zh.end ? `第 ?${zh.start} ?行` : `第 ${zh.start}–${zh.end} 行`))
     assert.deepEqual(highlighted(), texts.zh.slice(zh.start - 1, zh.end))
     click(reader, '查看英文正文')
     await settle()
     assert.deepEqual(text.mock.calls.at(-1).arguments, [version, doc.doc_id, 'en'])
-    assert.match(reader.textContent, new RegExp(`第 ${original.start}–${original.end} 行`))
+    assert.match(reader.textContent, new RegExp(original.start === original.end ? `第 ?${original.start} ?行` : `第 ${original.start}–${original.end} 行`))
     assert.deepEqual(highlighted(), texts.en.slice(original.start - 1, original.end))
   }
   click(target, '原始条款', 'inline-reference')

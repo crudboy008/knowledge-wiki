@@ -12,7 +12,7 @@ export interface PageRef {
 
 const DOC_PREFIX_AT_RE = /^(?:\d{8}[0-9a-f]+-@[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-|\d{8}[0-9a-f]+doc-)+/i
 const DOC_PREFIX_PLAIN_RE = /^\d{8}[0-9a-f]+doc-/i
-const STACKED_EXT_RE = /(?:\.(?:html|pdf|md))+\.md$/i
+const STACKED_EXT_RE = /(?:\.(?:html|pdf|md))+$/i
 const INLINE_ARCHIVED_MD_RE =
   /(?<![0-9a-zA-Z_])(?:\d{8}[0-9a-f]+-@[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-|\d{8}[0-9a-f]+doc-)+([^\s,，。；;：:（）()[\]［］"'<>]*?)(?:\.(?:html|pdf|md))*\.md(?![0-9a-zA-Z_])/gi
 const INLINE_PREFIX_AT_RE = /(?<![0-9a-zA-Z_])(?:\d{8}[0-9a-f]+-@[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-|\d{8}[0-9a-f]+doc-)+/gi
@@ -121,6 +121,198 @@ export function localizeIssueText(
     .replace(INLINE_BATCH_NUM_RE, (_m, num: string) => `第${Number(num)}批`)
 }
 
+const DISPLAY_CJK_RE = /[\u4e00-\u9fff]/
+const DISPLAY_BRACKET_REF_RE = /(?:\[\[|［［)\s*([^\]］]+?)\s*(?:\]\]|］］)/g
+const DISPLAY_INLINE_ID_RE = /(^|[^a-z0-9-])(metrics-)?(d\d+)(?:-c\d+)?(?=$|[^a-z0-9-])/gi
+
+function escapeDisplayRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function stripOuterDisplayQuotes(text: string): string {
+  let current = text.trim()
+  while (
+    (current.startsWith('「') && current.endsWith('」')) ||
+    (current.startsWith('《') && current.endsWith('》'))
+  ) {
+    current = current.slice(1, -1).trim()
+  }
+  return current
+}
+
+function wrapDocTitle(title: string): string {
+  const clean = stripOuterDisplayQuotes(title)
+  return clean ? `《${clean}》` : title.trim()
+}
+
+function wrapEntityTitle(title: string): string {
+  const clean = stripOuterDisplayQuotes(title)
+  if (!clean || !DISPLAY_CJK_RE.test(clean)) return title.trim()
+  return `「${clean}」`
+}
+
+function wrapMetricsTitle(title: string): string {
+  const clean = stripOuterDisplayQuotes(title).replace(/\s*·\s*指标$/, '·指标')
+  if (!clean) return title.trim()
+  const normalized = clean.endsWith('·指标') ? clean : `${clean}·指标`
+  return `「${normalized}」`
+}
+
+function findDocById(docId: string, docById: ReadonlyMap<string, Doc>): Doc | undefined {
+  return docById.get(docId) ?? docById.get(docId.toLowerCase())
+}
+
+function addDisplayReplacement(map: Map<string, string>, key: string, value: string): void {
+  const normalizedKey = stripOuterDisplayQuotes(key)
+  if (normalizedKey.length < 2 || !value || normalizedKey === value) return
+  if (!map.has(normalizedKey)) map.set(normalizedKey, value)
+}
+
+function applyDisplayReplacements(text: string, replacements: ReadonlyMap<string, string>): string {
+  if (!text || replacements.size === 0) return text
+  const keys = Array.from(replacements.keys()).sort((a, b) => b.length - a.length)
+  const pattern = new RegExp(`「[^」\\r\\n]*」|《[^》\\r\\n]*》|${keys.map(escapeDisplayRegExp).join('|')}`, 'g')
+  return text.replace(pattern, (match) => {
+    if (match.startsWith('「') || match.startsWith('《')) return match
+    return replacements.get(match) ?? match
+  })
+}
+
+function collectGroundedDisplayReplacements(
+  raw: string,
+  docById: ReadonlyMap<string, Doc>,
+  pageById?: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const replacements = new Map<string, string>()
+  if (!raw) return replacements
+
+  const registerMetricsDoc = (docId: string): void => {
+    const doc = findDocById(docId, docById)
+    if (!doc) return
+    const cleanName = cleanDocName(doc.name).trim()
+    if (!cleanName) return
+    const target = wrapMetricsTitle(cleanName)
+    const resolved = resolveMetricsLabel(docId, docById).trim()
+    if (resolved) addDisplayReplacement(replacements, resolved, target)
+    const dotted = cleanName.endsWith('·指标') ? cleanName : `${cleanName}·指标`
+    addDisplayReplacement(replacements, dotted, target)
+  }
+
+  const bracketRe = new RegExp(DISPLAY_BRACKET_REF_RE.source, 'g')
+  let match: RegExpExecArray | null
+  while ((match = bracketRe.exec(raw)) !== null) {
+    const inner = (match[1] ?? '').trim()
+    if (!inner) continue
+    const metricsMatch = inner.match(/^metrics-(d\d+)(?:-c\d+)?$/i)
+    if (metricsMatch) {
+      registerMetricsDoc((metricsMatch[1] ?? '').toLowerCase())
+      continue
+    }
+    const pageTitle = pageById?.get(inner.toLowerCase())
+    if (pageTitle) {
+      const cleaned = cleanPageTitle(pageTitle, docById).trim()
+      if (cleaned && DISPLAY_CJK_RE.test(cleaned)) {
+        const target =
+          /^metrics-/i.test(inner) || cleaned.endsWith('·指标')
+            ? wrapMetricsTitle(cleaned)
+            : wrapEntityTitle(cleaned)
+        addDisplayReplacement(replacements, cleaned, target)
+      }
+      continue
+    }
+    const docMatch = inner.match(/^(d\d{3,})(?:-c\d+)?$/i)
+    if (docMatch) {
+      const doc = findDocById((docMatch[1] ?? '').toLowerCase(), docById)
+      if (doc) {
+        const cleanName = cleanDocName(doc.name).trim()
+        if (cleanName) addDisplayReplacement(replacements, cleanName, wrapDocTitle(cleanName))
+      }
+      continue
+    }
+    if (/^batches$/i.test(inner) || /^b(?=\d{3,}$)0*(\d+)$/i.test(inner)) continue
+    const stripped = cleanDocName(inner).trim()
+    if (!stripped) continue
+    let matchedDoc = false
+    docById.forEach((doc) => {
+      if (!matchedDoc && cleanDocName(doc.name).trim() === stripped) {
+        addDisplayReplacement(replacements, stripped, wrapDocTitle(stripped))
+        matchedDoc = true
+      }
+    })
+    if (matchedDoc) continue
+    if (stripped !== inner && !ASCII_SLUG_RE.test(stripped)) {
+      addDisplayReplacement(replacements, stripped, wrapDocTitle(stripped))
+      continue
+    }
+    if (pageById && DISPLAY_CJK_RE.test(stripped)) {
+      let matchedPage = false
+      pageById.forEach((title) => {
+        if (!matchedPage && cleanPageTitle(title, docById).trim() === stripped) {
+          const target = stripped.endsWith('·指标') ? wrapMetricsTitle(stripped) : wrapEntityTitle(stripped)
+          addDisplayReplacement(replacements, stripped, target)
+          matchedPage = true
+        }
+      })
+    }
+  }
+
+  const inlineRe = new RegExp(DISPLAY_INLINE_ID_RE.source, 'gi')
+  while ((match = inlineRe.exec(raw)) !== null) {
+    const isMetrics = Boolean(match[2])
+    const docId = (match[3] ?? '').toLowerCase()
+    if (!docId) continue
+    if (isMetrics) {
+      registerMetricsDoc(docId)
+    } else if (/^d\d{3,}$/i.test(docId)) {
+      const doc = findDocById(docId, docById)
+      if (doc) {
+        const cleanName = cleanDocName(doc.name).trim()
+        if (cleanName) addDisplayReplacement(replacements, cleanName, wrapDocTitle(cleanName))
+      }
+    }
+  }
+
+  return replacements
+}
+
+function formatArchivedDocsList(text: string, documents: readonly Doc[]): string {
+  const marker = '已归档文件'
+  const markerIdx = text.indexOf(marker)
+  if (markerIdx < 0) return text
+  const prefix = text.slice(0, markerIdx + marker.length)
+  const tail = text.slice(markerIdx + marker.length)
+  const replacements = new Map<string, string>()
+  for (const doc of documents) {
+    const cleanName = cleanDocName(doc.name).trim()
+    if (!cleanName) continue
+    const wrapped = wrapDocTitle(cleanName)
+    addDisplayReplacement(replacements, cleanName, wrapped)
+    const rawName = doc.name.trim()
+    if (rawName && rawName !== cleanName) addDisplayReplacement(replacements, rawName, wrapped)
+  }
+  return prefix + applyDisplayReplacements(tail, replacements)
+}
+
+export function formatIssueDisplayText(
+  text: string,
+  raw: string,
+  docById: ReadonlyMap<string, Doc>,
+  pageById?: ReadonlyMap<string, string>,
+): string {
+  if (!text || !raw) return text
+  return applyDisplayReplacements(text, collectGroundedDisplayReplacements(raw, docById, pageById))
+}
+
+export function formatCheckDisplayText(raw: string, documents: readonly Doc[], pages?: readonly PageRef[]): string {
+  const baseSummary = formatCheckText(raw, documents, pages)
+  if (!baseSummary) return baseSummary
+  const docById = new Map<string, Doc>()
+  for (const doc of documents) docById.set(doc.doc_id, { ...doc, name: cleanDocName(doc.name) })
+  const pageById = buildPageTitleMap(pages)
+  const withRefs = formatIssueDisplayText(baseSummary, raw, docById, pageById)
+  return formatArchivedDocsList(withRefs, documents)
+}
+
 export function formatCheckText(raw: string, documents: readonly Doc[], pages?: readonly PageRef[]): string {
   const docById = new Map<string, Doc>()
   for (const doc of documents) docById.set(doc.doc_id, { ...doc, name: cleanDocName(doc.name) })
@@ -128,7 +320,7 @@ export function formatCheckText(raw: string, documents: readonly Doc[], pages?: 
 }
 
 export function checkListItem(raw: string, documents: readonly Doc[], pages?: readonly PageRef[]): HTMLElement {
-  const summaryText = formatCheckText(raw, documents, pages)
+  const summaryText = formatCheckDisplayText(raw, documents, pages)
   if (summaryText.trim() === raw.trim()) return node('li', '', node('span', '', summaryText))
   const rawNode = node('p', '', raw)
   if (rawNode.style) {
@@ -143,7 +335,18 @@ export function checkListItem(raw: string, documents: readonly Doc[], pages?: re
 export type IssueSourceBadge = {
   readonly label: string
   readonly matched: boolean
+  readonly pageRef?: IssuePageLineRef
 }
+
+export type IssuePageLineRef = {
+  readonly pageId: string
+  readonly docId: string
+  readonly line: number
+}
+
+export type PageLineCitationResult =
+  | { readonly ok: true; readonly cid: string }
+  | { readonly ok: false; readonly reason: string }
 
 export type IssueDisplayModel = {
   readonly status: IssueStatus
@@ -185,6 +388,103 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+function parseMetricsPageRef(ref: string): { readonly pageId: string; readonly docId: string } | undefined {
+  const withoutAlias = (ref.trim().split('|')[0] ?? '').trim()
+  const withoutAnchor = (withoutAlias.split('#')[0] ?? '').trim()
+  const match = /^(?:pages\/)?(metrics-([a-z0-9_-]+?))(?:\.md)?$/i.exec(withoutAnchor)
+  const pageId = match?.[1]?.trim()
+  const docId = match?.[2]?.trim()
+  if (!pageId || !docId) return undefined
+  return { pageId, docId }
+}
+
+function extractMetricsPageRefs(raw: string, docById: ReadonlyMap<string, Doc>): IssuePageLineRef[] {
+  const refs: IssuePageLineRef[] = []
+  const seen = new Set<string>()
+  const refRe = /[\[［]\s*[\[［]\s*([^\[\]［］]+?)\s*[\]］]\s*[\]］]/g
+  let match = refRe.exec(raw)
+  while (match !== null) {
+    const ref = (match[1] ?? '').trim()
+    const metricsRef = ref ? parseMetricsPageRef(ref) : undefined
+    if (metricsRef && docById.has(metricsRef.docId)) {
+      const lineMatch = /^\s*第\s*(\d+)\s*行/.exec(raw.slice(refRe.lastIndex))
+      const lineNum = lineMatch?.[1] ? Number.parseInt(lineMatch[1], 10) : 0
+      if (Number.isInteger(lineNum) && lineNum > 0) {
+        const key = `${metricsRef.pageId}#${lineNum}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          refs.push({ pageId: metricsRef.pageId, docId: metricsRef.docId, line: lineNum })
+        }
+      }
+    }
+    match = refRe.exec(raw)
+  }
+  return refs
+}
+
+function stripTrailingHeadlineRef(text: string): string {
+  return text.replace(
+    /([？?])\s*(?:见|详见|参见)\s*(?:[\[［]\s*[\[［]\s*[^\[\]［］]+?\s*[\]］]\s*[\]］](?:\s*[、,，与和及]\s*[\[［]\s*[\[［]\s*[^\[\]［］]+?\s*[\]］]\s*[\]］])*)\s*[。.]?\s*$/,
+    '$1',
+  )
+}
+
+function extractMissingClause(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return trimmed
+  const match =
+    /(?:[；;。]\s*(?:(?:但是?|不过|然而)\s*)?|[，,]\s*(?:但是?|不过|然而)\s*)((?:(?:原文|材料|资料|当前材料|当前资料|现有资料|文本|文件)中?)?(?:未载|未记载|未说明|未提及|未明确|未见|未给出|未规定|未列明|未写明|未披露|缺乏|缺少|尚缺|缺漏|缺失|暂无|并无|没有)[^]*)$/.exec(
+      trimmed,
+    )
+  const clause = match?.[1]?.trim()
+  if (!clause || clause.length < 4) return trimmed
+  return clause
+}
+
+export function resolveVerifiedPageLineCitation(
+  ref: IssuePageLineRef,
+  pageDetail: {
+    readonly page?: { readonly page_id?: string }
+    readonly markdown?: string
+    readonly citations?: readonly string[]
+  },
+): PageLineCitationResult {
+  const actualPageId = pageDetail.page?.page_id?.trim()
+  if (actualPageId !== ref.pageId) {
+    return { ok: false, reason: '未能核验原文引用：返回指标页编号与来源引用不一致。' }
+  }
+  const lines = typeof pageDetail.markdown === 'string' ? pageDetail.markdown.split(/\r?\n/) : []
+  const lineText = Number.isInteger(ref.line) && ref.line >= 1 ? lines[ref.line - 1] : undefined
+  if (lineText === undefined) {
+    return { ok: false, reason: `未能核验原文引用：指标页不存在第${ref.line}行。` }
+  }
+  const sameDocCids = new Set<string>()
+  const citRe = /\[([A-Za-z0-9_-]+)-c(\d+)\]/g
+  let match = citRe.exec(lineText)
+  while (match !== null) {
+    const prevCh = match.index > 0 ? lineText[match.index - 1] : ''
+    const nextCh = lineText[match.index + match[0].length] ?? ''
+    const mDocId = match[1]
+    const mChunk = match[2]
+    if (prevCh !== '[' && nextCh !== ']' && mDocId === ref.docId && mChunk) {
+      sameDocCids.add(`${mDocId}-c${mChunk}`)
+    }
+    match = citRe.exec(lineText)
+  }
+  if (sameDocCids.size === 0) {
+    return { ok: false, reason: `未能核验原文引用：指标页第${ref.line}行未找到同文档引用编号。` }
+  }
+  if (sameDocCids.size > 1) {
+    return { ok: false, reason: `未能核验原文引用：指标页第${ref.line}行存在多个同文档引用编号，无法唯一确定原文。` }
+  }
+  const [cid] = sameDocCids
+  const citations = Array.isArray(pageDetail.citations) ? pageDetail.citations : []
+  if (!cid || !citations.includes(cid)) {
+    return { ok: false, reason: `未能核验原文引用：指标页引用列表未包含 ${cid ?? '对应编号'}。` }
+  }
+  return { ok: true, cid }
+}
+
 function resolveIssueDoc(ref: string, docById: ReadonlyMap<string, Doc>): Doc | undefined {
   const cleaned = ref.trim()
   if (!cleaned) return undefined
@@ -200,6 +500,11 @@ function resolveIssueDoc(ref: string, docById: ReadonlyMap<string, Doc>): Doc | 
   if (sourceId) {
     const sourceDoc = docById.get(sourceId)
     if (sourceDoc) return sourceDoc
+  }
+  const metricsRef = parseMetricsPageRef(withoutAnchor)
+  if (metricsRef) {
+    const metricsDoc = docById.get(metricsRef.docId)
+    if (metricsDoc) return metricsDoc
   }
   const chunkBaseMatch = /^(d\d+)-c\d+$/.exec(sourceId ?? withoutAnchor)
   const chunkDocId = chunkBaseMatch?.[1]?.trim()
@@ -312,7 +617,9 @@ function toIssueDisplayModel(item: ParsedIssueCore, docById: ReadonlyMap<string,
     item.status === '当前材料不足' || item.status === '待复核' || item.status === '未处理' ? '尚缺信息' : '核查结论'
 
   const headline = sanitizeIssueText(item.headline, docById) || '待核查问题（详情见原始记录）'
-  const cleanedDetail = sanitizeIssueText(item.detail, docById)
+  const sanitizedDetail = sanitizeIssueText(item.detail, docById)
+  const cleanedDetail = detailLabel === '尚缺信息' ? extractMissingClause(sanitizedDetail) : sanitizedDetail
+  const metricsPageRefs = extractMetricsPageRefs(item.raw, docById)
   const detailText =
     cleanedDetail ||
     (item.reliable
@@ -334,7 +641,17 @@ function toIssueDisplayModel(item: ParsedIssueCore, docById: ReadonlyMap<string,
   for (const doc of item.docs) {
     const name = doc.name.trim()
     if (name) {
-      pushSource(name, true)
+      const docPageRefs = metricsPageRefs.filter((ref) => ref.docId === doc.doc_id)
+      if (docPageRefs.length > 0) {
+        for (const ref of docPageRefs) {
+          const label = `${wrapDocTitle(cleanDocName(name))} · 指标页第${ref.line}行`
+          if (!sources.some((s) => s.label === label && s.pageRef?.pageId === ref.pageId && s.pageRef?.line === ref.line)) {
+            sources.push({ label, matched: true, pageRef: ref })
+          }
+        }
+      } else {
+        pushSource(name, true)
+      }
     } else {
       pushSource(SOURCE_REF_PENDING_LABEL, false)
     }
@@ -479,7 +796,7 @@ function parseIssue(raw: string, docById: ReadonlyMap<string, Doc>, pageById?: R
       raw,
       status,
       code,
-      headline: localizeIssueText(headline, docById, pageById),
+      headline: localizeIssueText(stripTrailingHeadlineRef(headline), docById, pageById),
       detail: localizeIssueText(detail, docById, pageById),
       docs,
       unmatchedRefs,
@@ -508,8 +825,25 @@ export function buildIssueDisplayModels(items: readonly string[], documents: rea
   return items.map((raw) => parseIssue(raw, docById, pageById).display)
 }
 
-export function issuePanel(items: readonly string[], rawDocuments: readonly Doc[], pages?: readonly PageRef[]): HTMLElement {
+export function issuePanel(
+  items: readonly string[],
+  rawDocuments: readonly Doc[],
+  pages?: readonly PageRef[],
+  onOpenPageLine?: (ref: IssuePageLineRef, label: string) => void | Promise<void>,
+): HTMLElement {
   const documents = rawDocuments.map((doc) => ({ ...doc, name: cleanDocName(doc.name) }))
+const originalDocNameById = new Map<string, string>(rawDocuments.map((doc): readonly [string, string] => [doc.doc_id, doc.name]))
+const formatOriginalDocIdentity = (docId: string, fallbackName: string): string => {
+  const rawName = originalDocNameById.get(docId)
+  const displayName = rawName !== undefined && rawName.trim().length > 0 ? rawName : fallbackName
+  return `${displayName}（${docId}）`
+}
+const formatOriginalSourceLabel = (pageRef: { readonly docId: string; readonly line: number } | null | undefined, fallbackLabel: string): string => {
+  if (!pageRef || pageRef.docId.trim().length === 0) return fallbackLabel
+  const rawName = originalDocNameById.get(pageRef.docId)
+  if (rawName === undefined || rawName.trim().length === 0) return fallbackLabel
+  return `《${rawName}》（${pageRef.docId}） · 指标页第${pageRef.line}行`
+}
   const pageById = buildPageTitleMap(pages)
   const docById = new Map<string, Doc>()
   for (const doc of documents) docById.set(doc.doc_id, doc)
@@ -561,7 +895,7 @@ export function issuePanel(items: readonly string[], rawDocuments: readonly Doc[
   sourceSelect.append(makeOption('', '全部来源'))
   for (const doc of documents) {
     const count = docCounts.get(doc.doc_id) ?? 0
-    if (count > 0) sourceSelect.append(makeOption(doc.doc_id, `${doc.name} (${count})`))
+    if (count > 0) sourceSelect.append(makeOption(doc.doc_id, `${formatOriginalDocIdentity(doc.doc_id, doc.name)} (${count})`))
   }
   if (unlinkedCount > 0) sourceSelect.append(makeOption(UNLINKED_SOURCE, `未关联资料 (${unlinkedCount})`))
   sourceSelect.value = ''
@@ -640,7 +974,7 @@ export function issuePanel(items: readonly string[], rawDocuments: readonly Doc[
           : 'flex-shrink:0;white-space:nowrap;padding:4px 10px;border-radius:6px;font-size:14px;font-weight:700;background:#f2efe8;color:#64625b;border:none'
     statusBadge.setAttribute('style', statusStyle)
 
-    const headlineEl = node('div', 'issue-headline', display.headline)
+    const headlineEl = node('div', 'issue-headline', formatIssueDisplayText(display.headline, item.raw, docById, pageById))
     headlineEl.setAttribute('style', 'flex:1;min-width:0;font-size:18px;font-weight:700;line-height:1.45;color:#23201b;word-break:break-word')
 
     const header = node('div', 'issue-header', statusBadge, headlineEl)
@@ -649,7 +983,7 @@ export function issuePanel(items: readonly string[], rawDocuments: readonly Doc[
     const detailLabelEl = node('span', 'issue-detail-label', display.detailLabel)
     detailLabelEl.setAttribute('style', 'flex-shrink:0;white-space:nowrap;font-size:15px;font-weight:700;color:#64625b')
 
-    const detailTextEl = node('p', 'issue-detail-text', display.detailText)
+    const detailTextEl = node('p', 'issue-detail-text', formatIssueDisplayText(display.detailText, item.raw, docById, pageById))
     detailTextEl.setAttribute('style', 'margin:0;flex:1;min-width:0;font-size:15px;line-height:1.65;color:#2b2925;word-break:break-word')
 
     const bodyRow = node('div', 'issue-resolution', detailLabelEl, detailTextEl)
@@ -662,6 +996,22 @@ export function issuePanel(items: readonly string[], rawDocuments: readonly Doc[
         sep.setAttribute('style', 'font-size:14px;color:#b2aba0')
         sourceChildren.push(sep)
       }
+      if (source.pageRef && onOpenPageLine) {
+        const pageRef = source.pageRef
+const resolvedSourceLabel = formatOriginalSourceLabel(pageRef, source.label)
+        const btn = node('button', 'issue-source-name', resolvedSourceLabel)
+        btn.setAttribute('type', 'button')
+        btn.setAttribute('title', '点击按需核验指标页对应原文引用')
+        btn.setAttribute(
+          'style',
+          'font-size:15px;font-weight:700;color:#167365;background:none;border:none;padding:0;margin:0;cursor:pointer;text-decoration:underline;text-underline-offset:3px;font-family:inherit;line-height:inherit',
+        )
+        btn.addEventListener('click', () => {
+          void onOpenPageLine(pageRef, resolvedSourceLabel)
+        })
+        sourceChildren.push(btn)
+        return
+      }
       const sourceEl = node('span', source.matched ? 'issue-source-name' : 'issue-source-pending', source.label)
       sourceEl.setAttribute(
         'style',
@@ -672,10 +1022,11 @@ export function issuePanel(items: readonly string[], rawDocuments: readonly Doc[
     const sourcesEl = node('div', 'issue-sources', ...sourceChildren)
     sourcesEl.setAttribute('style', 'display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0')
 
-    const evidenceTitle = node('div', 'issue-evidence-title', '核查细节（无可靠原文摘录）')
+    const hasPageRefSource = display.sources.some((source) => Boolean(source.pageRef))
+    const evidenceTitle = node('div', 'issue-evidence-title', hasPageRefSource ? '核查细节' : '核查细节（无可靠原文摘录）')
     evidenceTitle.setAttribute('style', 'font-size:14px;font-weight:700;color:#64625b;margin-bottom:4px')
 
-    const evidenceNote = node('p', 'muted issue-evidence-note', display.evidenceNote)
+    const evidenceNote = node('p', 'muted issue-evidence-note', hasPageRefSource ? '点击来源名称，按指标页行号核对原文。' : display.evidenceNote)
     evidenceNote.setAttribute('style', 'margin:0 0 8px;font-size:14px;line-height:1.6;color:#5b5852')
 
     const metaNodes: Array<Node | string | false> = []
@@ -688,7 +1039,7 @@ export function issuePanel(items: readonly string[], rawDocuments: readonly Doc[
       const docsEl = node(
         'p',
         'muted issue-meta-docs',
-        `已匹配文档：${display.matchedDocs.map((doc) => `${doc.name}（${doc.doc_id}）`).join('、')}`,
+        `已匹配文档：${display.matchedDocs.map((doc) => formatOriginalDocIdentity(doc.doc_id, doc.name)).join('、')}`,
       )
       docsEl.setAttribute('style', 'margin:0 0 6px;font-size:13px;color:#706d66')
       metaNodes.push(docsEl)

@@ -96,6 +96,219 @@ export interface EntityTableRow {
   citationIds: string[]
 }
 
+const ISSUE_TEXT_SHORT_STOPWORDS: ReadonlySet<string> = new Set([
+  '说明', '备注', '其他', '相关', '补充', '确认', '问题', '数据', '信息', '内容',
+  '明细', '汇总', '统计', '规则', '标准', '要求', '情况', '方式', '时间', '范围',
+  '条件', '金额', '比例', '上限', '下限', '口径', '定义', '指标', '实体', '文档',
+  '资料', '附件', '表格', '列表', '目录', '首页', '总览', '概览', '待定', '未知',
+  '暂无', '正常', '异常', '处理', '审核', '核查', '记录', '需要', '已经', '目前',
+  '当前', '本次', '其中', '以及', '是否', '关于', '针对', '根据', '依据', '参考',
+  '详见', '方案', '办法',
+])
+
+function formatMetricRowDefinitionText(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return text
+  return /^(?:口径|定义)\s*[：:]/.test(trimmed) ? trimmed : `口径：${trimmed}`
+}
+
+function formatEntityRowDescriptionText(text: string): string {
+  const trimmed = text.trim()
+  if (!trimmed) return text
+  return /^说明\s*[：:]/.test(trimmed) ? trimmed : `说明：${trimmed}`
+}
+
+function isBuildIssueMetricCategory(category: string | null | undefined): boolean {
+  const normalized = (category ?? '').trim().toLowerCase()
+  if (!normalized) return false
+  return (
+    normalized === 'metric' ||
+    normalized === 'metrics' ||
+    normalized === 'kpi' ||
+    normalized === 'kpis' ||
+    normalized === 'indicator' ||
+    normalized === 'indicators' ||
+    normalized.includes('metric') ||
+    normalized.includes('指标')
+  )
+}
+
+function cleanBuildIssueDocDisplayName(raw: string): string {
+  const trimmed = raw.trim().replace(/\s+/g, ' ')
+  if (!trimmed) return ''
+  const unwrapped = trimmed.replace(/^[《「『]+/, '').replace(/[》」』]+$/, '').trim()
+  const hasExt = /\.(?:pdf|docx?|xlsx?|pptx?|txt|md|markdown|csv|html?|json)$/i.test(unwrapped)
+  const looksLikePath =
+    unwrapped.includes('\\') ||
+    /^(?:[a-zA-Z]:|\/|\.\.?\/)/.test(unwrapped) ||
+    (hasExt && unwrapped.includes('/'))
+  const base = looksLikePath ? (unwrapped.split(/[\\/]/).pop() ?? '').trim() : unwrapped
+  return base.replace(/\.(?:pdf|docx?|xlsx?|pptx?|txt|md|markdown|csv|html?|json)$/i, '').trim()
+}
+
+function isBuildIssueRawDocId(name: string): boolean {
+  return (
+    /^(?:doc|file|source|src|chunk|ref|item|id)[-_:]?[a-z0-9_-]*$/i.test(name) ||
+    /^[0-9a-f]{16,}$/i.test(name) ||
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name) ||
+    /^\d+$/.test(name)
+  )
+}
+
+function isBuildIssueAsciiWordChar(ch: string): boolean {
+  return ch.length === 1 && /[A-Za-z0-9_]/.test(ch)
+}
+
+function isBuildIssueBoundaryChar(ch: string): boolean {
+  return ch === '' || /[\s，。、；：！？（）()[\]【】/|,.;:!?\x22'“”‘’+-]/.test(ch)
+}
+
+function formatBuildIssueBodyText(
+  text: string,
+  relatedLinks: readonly PageLink[],
+  docNames?: ReadonlyMap<string, string> | ReadonlyMap<string, string | undefined> | Readonly<Record<string, string | undefined>>,
+): string {
+  if (!text.trim()) return text
+
+  interface IssueTermEntry {
+    match: string
+    replacement: string
+    isMetric: boolean
+    priority: number
+    requireBoundary: boolean
+  }
+
+  const byMatch = new Map<string, IssueTermEntry>()
+
+  const registerTerm = (
+    match: string,
+    replacement: string,
+    isMetric: boolean,
+    priority: number,
+    isDoc: boolean,
+  ): void => {
+    const clean = match.trim().replace(/\s+/g, ' ')
+    if (!clean) return
+    const hasCjk = /[\u4e00-\u9fff]/.test(clean)
+    if (hasCjk) {
+      if (clean.length < 2) return
+      if (clean.length === 2 && ISSUE_TEXT_SHORT_STOPWORDS.has(clean)) return
+    } else if (clean.length < 3) {
+      return
+    }
+    const requireBoundary = isDoc && hasCjk && clean.length === 2
+    const existing = byMatch.get(clean)
+    if (!existing || priority > existing.priority) {
+      byMatch.set(clean, { match: clean, replacement, isMetric, priority, requireBoundary })
+    }
+  }
+
+  for (const link of relatedLinks) {
+    const rawTitle = link.title.trim().replace(/\s+/g, ' ')
+    const cleanTitle = rawTitle.replace(/^[「『《]+/, '').replace(/[」』》]+$/, '').trim()
+    if (!cleanTitle) continue
+    const categoryText: string = link.category ?? ''
+    if (isBuildIssueMetricCategory(categoryText)) {
+      const display = /指标$/.test(cleanTitle) ? `「${cleanTitle}」` : `「${cleanTitle}·指标」`
+      registerTerm(cleanTitle, display, true, 3, false)
+    } else {
+      registerTerm(cleanTitle, `「${cleanTitle}」`, false, 2, false)
+    }
+  }
+
+  const rawDocValues: string[] = []
+  if (docNames instanceof Map) {
+    for (const value of docNames.values()) {
+      if (typeof value === 'string') rawDocValues.push(value)
+    }
+  } else if (docNames && typeof docNames === 'object') {
+    for (const value of Object.values(docNames)) {
+      if (typeof value === 'string') rawDocValues.push(value)
+    }
+  }
+
+  for (const rawValue of rawDocValues) {
+    const cleanDoc = cleanBuildIssueDocDisplayName(rawValue)
+    if (!cleanDoc || isBuildIssueRawDocId(cleanDoc)) continue
+    registerTerm(cleanDoc, `《${cleanDoc}》`, false, 1, true)
+    const unwrapped = rawValue.trim().replace(/\s+/g, ' ').replace(/^[《「『]+/, '').replace(/[》」』]+$/, '').trim()
+    const hasPathSep = unwrapped.includes('\\') || unwrapped.includes('/')
+    if (!hasPathSep && unwrapped && unwrapped !== cleanDoc && !isBuildIssueRawDocId(unwrapped)) {
+      registerTerm(unwrapped, `《${cleanDoc}》`, false, 1, true)
+    }
+  }
+
+  if (byMatch.size === 0) return text
+
+  const candidates = Array.from(byMatch.values()).sort((a, b) => {
+    if (b.match.length !== a.match.length) return b.match.length - a.match.length
+    return b.priority - a.priority
+  })
+
+  const openToClose: Readonly<Record<string, string>> = {
+    '「': '」',
+    '『': '』',
+    '《': '》',
+  }
+
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    const ch = text.charAt(i)
+    const closeBracket = openToClose[ch]
+    if (closeBracket) {
+      const closeIdx = text.indexOf(closeBracket, i + 1)
+      if (closeIdx !== -1) {
+        out += text.slice(i, closeIdx + 1)
+        i = closeIdx + 1
+        continue
+      }
+    }
+
+    const prevChar = i > 0 ? text.charAt(i - 1) : ''
+    let matched: IssueTermEntry | undefined
+    let step = 0
+
+    if (prevChar !== '「' && prevChar !== '『' && prevChar !== '《') {
+      for (const candidate of candidates) {
+        if (!text.startsWith(candidate.match, i)) continue
+        let endIdx = i + candidate.match.length
+        if (
+          candidate.isMetric &&
+          (text.startsWith('·指标', endIdx) || text.startsWith('・指标', endIdx))
+        ) {
+          endIdx += 3
+        }
+        const nextChar = endIdx < text.length ? text.charAt(endIdx) : ''
+        if (nextChar === '」' || nextChar === '』' || nextChar === '》') continue
+        const firstCh = candidate.match.charAt(0)
+        const lastCh = text.charAt(endIdx - 1)
+        if (isBuildIssueAsciiWordChar(firstCh) && isBuildIssueAsciiWordChar(prevChar)) continue
+        if (isBuildIssueAsciiWordChar(lastCh) && isBuildIssueAsciiWordChar(nextChar)) continue
+        if (
+          candidate.requireBoundary &&
+          (!isBuildIssueBoundaryChar(prevChar) || !isBuildIssueBoundaryChar(nextChar))
+        ) {
+          continue
+        }
+        matched = candidate
+        step = endIdx - i
+        break
+      }
+    }
+
+    if (matched) {
+      out += matched.replacement
+      i += step
+    } else {
+      out += ch
+      i += 1
+    }
+  }
+
+  return out
+}
+
 export interface ParsedBuildIssue {
   title: string
   found?: string
@@ -292,6 +505,11 @@ export function resolveCitationLabel(citationId: string, docNames: ReadonlyMap<s
 }
 
 export function formatValidityPeriod(validFrom?: string, validTo?: string): string {
+  const from = validFrom?.trim() ?? ''
+  const to = validTo?.trim() ?? ''
+  if (to.toLowerCase() === 'open') {
+    return from && from !== '未注明' ? `${from}起，未设截止日期` : '未设截止日期'
+  }
   if (validFrom && validTo) return `${validFrom} 至 ${validTo}`
   if (validFrom) return `${validFrom} 起`
   if (validTo) return `至 ${validTo}`
@@ -1000,7 +1218,7 @@ export function renderMetricTable(rows: readonly MetricTableRow[], callbacks: V2
       'div',
       'v2-cell v2-cell-metric-name',
       titleEl,
-      row.definition ? node('small', 'v2-metric-def', row.definition) : false,
+      row.definition ? node('small', 'v2-metric-def', formatMetricRowDefinitionText(row.definition)) : false,
     )
     const valueCell = node('div', 'v2-cell v2-cell-metric-value', node('strong', 'v2-metric-value', row.value))
     const periodCell = node('div', 'v2-cell v2-cell-period', node('span', 'v2-metric-period', row.period))
@@ -1092,7 +1310,7 @@ export function renderEntityTable(rows: readonly EntityTableRow[], callbacks: V2
       'div',
       'v2-cell v2-cell-entity-info',
       titleBtn,
-      row.description ? node('small', 'v2-entity-desc', row.description) : false,
+      row.description ? node('small', 'v2-entity-desc', formatEntityRowDescriptionText(row.description)) : false,
     )
     const sourceCell = renderSourceCell(row.citationIds, callbacks)
     const actionBtn = button('查看详情', () => callbacks.openPage(row.page.page_id), 'v2-action-btn')
@@ -1147,10 +1365,10 @@ export function renderBuildIssueCard(
   )
   const rows: HTMLElement[] = []
   if (parsed.found) {
-    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label', '已查到'), node('div', 'v2-issue-value', parsed.found)))
+    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label', '已查到'), node('div', 'v2-issue-value', formatBuildIssueBodyText(parsed.found, parsed.relatedLinks, docNames))))
   }
   if (parsed.missing) {
-    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label is-missing', '仍需补充'), node('div', 'v2-issue-value', parsed.missing)))
+    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label is-missing', '仍需补充'), node('div', 'v2-issue-value', formatBuildIssueBodyText(parsed.missing, parsed.relatedLinks, docNames))))
   }
   if (!parsed.found && !parsed.missing) {
     rows.push(node(
@@ -2467,6 +2685,8 @@ type Reader = {
   version: string
   /** 当前材料及语种可用性。 */
   document: Doc
+  /** 同版重名时带编号的原名。 */
+  label?: string
   /** 引用的中英文定位，整份资料阅读时为空。 */
   evidence?: Evidence
 }
@@ -2492,7 +2712,7 @@ export function documentReader(options: Reader) {
     if (evidence?.as_of) information.append(node('p', 'muted', `事实截至日期 · ${evidence.as_of}`))
     if (evidence?.basis) information.append(node('p', 'muted', `统计口径 · ${evidence.basis}`))
     if (locator) {
-      information.append(node('blockquote', 'notice', node('small', '', `第 ${locator.start}–${locator.end} 行`),
+      information.append(node('blockquote', 'notice', node('small', '', locator.start === locator.end ? `第 ${locator.start} 行` : `第 ${locator.start}–${locator.end} 行`),
         node('p', '', locator.excerpt)))
     } else if (evidence && language === 'en') {
       information.append(node('p', 'notice', '此引用没有已核验的英文行段。下方可阅读英文全文。'))
@@ -2523,7 +2743,7 @@ export function documentReader(options: Reader) {
       if (revision === request) content.replaceChildren(problem(error, () => void select(language)))
     }
   }
-  reader.append(node('h2', '', doc.name), controls, information, content)
+  reader.append(node('h2', '', options.label ?? doc.name), controls, information, content)
   void select('zh')
   return reader
 }
@@ -2752,8 +2972,189 @@ export function renderKnowledge(
     return null
   }
 
+  const issueMetricPageCache = new Map<string, Promise<string | null>>()
+  const loadIssueMetricMarkdown = (pageId: string): Promise<string | null> => {
+    const cacheKey = `${version}\0${pageId}`
+    const cached = issueMetricPageCache.get(cacheKey)
+    if (cached) return cached
+    const pending = Promise.resolve()
+      .then(() => api.page(version, pageId))
+      .then(page => (page && page.page && page.page.page_id === pageId && typeof page.markdown === 'string' ? page.markdown : null))
+      .catch(() => null)
+    issueMetricPageCache.set(cacheKey, pending)
+    return pending
+  }
+  const splitMetricTableCells = (line: string): string[] | null => {
+    const trimmed = line.trim()
+    if (!trimmed || !trimmed.includes('|')) return null
+    const stripped = trimmed.replace(/^\|/, '').replace(/\|$/, '')
+    const cells = stripped.split(/(?<!\\)\|/).map(cell => cell.replace(/\\\|/g, '|').trim())
+    return cells.length >= 2 ? cells : null
+  }
+  const isMetricTableSeparator = (line: string): boolean => {
+    const cells = splitMetricTableCells(line)
+    return cells !== null && cells.every(cell => /^:?-{1,}:?$/.test(cell))
+  }
+  const cleanMetricCell = (raw: string): string =>
+    raw
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim()
+  const findUniqueIssueMetricLine = (rawItem: string, pageId: string): number | null => {
+    const refRe = /(?:\[\[|［［)\s*([^\[\]［］|]+?)(?:\|[^\[\]［］]*)?\s*(?:\]\]|］］)/g
+    const lines = new Set<number>()
+    let ambiguous = false
+    let match: RegExpExecArray | null
+    while ((match = refRe.exec(rawItem)) !== null) {
+      const target = match[1]?.trim() ?? ''
+      if (!target) continue
+      if (target !== pageId && resolveIssueLink(target)?.page_id !== pageId) continue
+      const tail = rawItem.slice(match.index + match[0].length)
+      const lineMatch = /^\s*第\s*([1-9]\d*)\s*行/.exec(tail)
+      if (lineMatch && lineMatch[1]) {
+        const afterLine = tail.slice(lineMatch[0].length)
+        if (/^\s*(?:[-–—~～]\s*第?\s*\d+\s*行|[、,，和及与/]\s*第\s*\d+\s*行)/.test(afterLine)) {
+          ambiguous = true
+          break
+        }
+        lines.add(Number(lineMatch[1]))
+        continue
+      }
+      if (/^\s*第\s*\d+\s*[-–—~～、,，]/.test(tail)) {
+        ambiguous = true
+        break
+      }
+    }
+    if (ambiguous || lines.size !== 1) return null
+    return lines.values().next().value ?? null
+  }
+  const extractIssueMetricLabel = (markdownText: string, pageId: string, lineNumber: number): string | null => {
+    const rows = markdownText.split(/\r?\n/)
+    const rowIndex = lineNumber - 1
+    if (rowIndex < 2 || rowIndex >= rows.length) return null
+    const rawLine = rows[rowIndex]
+    if (rawLine === undefined || isMetricTableSeparator(rawLine)) return null
+    const cells = splitMetricTableCells(rawLine)
+    if (!cells) return null
+    let hasHeaderAndSeparator = false
+    for (let i = rowIndex - 1; i >= 1; i--) {
+      const prev = rows[i]
+      if (prev === undefined) break
+      if (isMetricTableSeparator(prev)) {
+        const header = rows[i - 1]
+        hasHeaderAndSeparator = header !== undefined && splitMetricTableCells(header) !== null && !isMetricTableSeparator(header)
+        break
+      }
+      if (!splitMetricTableCells(prev)) break
+    }
+    if (!hasHeaderAndSeparator && !(/^metrics-d\d+$/i.test(pageId.trim()) && cells.length === 5 && /\[source:\s*[^\s\]][^\]]*\]/i.test(cells[4] ?? ''))) return null
+    const pageDocMatch = /^metrics[-_]([a-z0-9_-]+)$/i.exec(pageId.trim())
+    const pageDocId = pageDocMatch?.[1]?.toLowerCase() ?? null
+    const cids = new Set<string>()
+    const cidDocs = new Set<string>()
+    const cidRe = /(?<!\[)\[([a-z0-9_-]+)-c(\d+)\](?!\])/gi
+    let m: RegExpExecArray | null
+    while ((m = cidRe.exec(rawLine)) !== null) {
+      const doc = m[1]?.toLowerCase()
+      if (!doc) continue
+      cids.add(m[0].toLowerCase())
+      cidDocs.add(doc)
+    }
+    if (cids.size !== 1 || cidDocs.size !== 1) return null
+    const cidDoc = cidDocs.values().next().value
+    if (!cidDoc) return null
+    if (pageDocId !== null && cidDoc !== pageDocId) return null
+    const sourceDocs = new Set<string>()
+    const sourceRe = /\[source:\s*([^\]]+)\]/gi
+    while ((m = sourceRe.exec(rawLine)) !== null) {
+      const src = m[1]
+      if (!src) continue
+      for (const token of src.split(/[\s,，、;；]+/)) {
+        const clean = token.trim().toLowerCase()
+        if (clean) sourceDocs.add(clean)
+      }
+    }
+    if (sourceDocs.size > 0) {
+      if (sourceDocs.size !== 1 || !sourceDocs.has(cidDoc)) return null
+    } else if (pageDocId === null) {
+      return null
+    }
+    const rawName = cells[0]
+    const rawValue = cells[1]
+    if (rawName === undefined || rawValue === undefined) return null
+    const metricName = cleanMetricCell(rawName)
+    const metricValue = cleanMetricCell(rawValue)
+    if (!metricName || !metricValue) return null
+    if (/^:?-{1,}:?$/.test(metricName) || /^:?-{1,}:?$/.test(metricValue)) return null
+    const refTokenRe = /\[(?:[a-z0-9_-]+-c\d+|source:\s*[^\]]+)\]/i
+    if (refTokenRe.test(metricName) || refTokenRe.test(metricValue)) return null
+    return `${metricName} · ${metricValue}`
+  }
   const buildIssueCard = (rawItem: string, statusLabel: string, format: Parameters<typeof markdown>[1]) =>
-    renderBuildIssueCard(rawItem, statusLabel, () => markdown(rawItem, format, true), resolveIssueLink, link => pageControl(link), resolvedDocNames)
+    {
+      const metricEntries: Array<{
+        link: PageLink
+        control: HTMLElement
+        initialBodyToken: string
+        summaryLabel: string
+      }> = []
+      const card = renderBuildIssueCard(rawItem, statusLabel, () => markdown(rawItem, format, true), resolveIssueLink, link => {
+        const control = pageControl(link)
+        if (isBuildIssueMetricCategory(link.category) || /^metrics(?:[-_:]|$)/i.test(link.page_id.trim())) {
+          const rawTitle = link.title.trim().replace(/\s+/g, ' ')
+          const cleanTitle = rawTitle.replace(/^[「『《]+/, '').replace(/[」』》]+$/, '').trim()
+          if (cleanTitle) {
+            const baseTitle = cleanTitle
+              .replace(/\s*(?:[·•・:：\-—]\s*)?指标(?:汇总页?)?$/, '')
+              .replace(/^[「『《]+/, '')
+              .replace(/[」』》]+$/, '')
+              .trim() || cleanTitle
+            const initialBodyToken = isBuildIssueMetricCategory(link.category)
+              ? (/指标$/.test(cleanTitle) ? `「${cleanTitle}」` : `「${cleanTitle}·指标」`)
+              : `「${cleanTitle}」`
+            metricEntries.push({
+              link,
+              control,
+              initialBodyToken,
+              summaryLabel: `《${baseTitle}》指标汇总页`,
+            })
+          }
+        }
+        return control
+      }, resolvedDocNames)
+      const tokenCounts = new Map<string, number>()
+      for (const entry of metricEntries) {
+        tokenCounts.set(entry.initialBodyToken, (tokenCounts.get(entry.initialBodyToken) ?? 0) + 1)
+      }
+      const replaceCardText = (fromText: string, toText: string) => {
+        if (!fromText || fromText === toText) return
+        for (const valueEl of Array.from(card.querySelectorAll<HTMLElement>('.v2-issue-value'))) {
+          if (valueEl.childElementCount > 0) continue
+          const text = valueEl.textContent ?? ''
+          if (text.includes(fromText)) valueEl.textContent = text.split(fromText).join(toText)
+        }
+      }
+      for (const entry of metricEntries) {
+        const canReplaceBody = tokenCounts.get(entry.initialBodyToken) === 1
+        const summaryBodyToken = `「${entry.summaryLabel}」`
+        entry.control.textContent = entry.summaryLabel
+        entry.control.setAttribute('aria-label', entry.summaryLabel)
+        if (canReplaceBody) replaceCardText(entry.initialBodyToken, summaryBodyToken)
+        const lineNumber = findUniqueIssueMetricLine(rawItem, entry.link.page_id)
+        if (lineNumber === null) continue
+        void loadIssueMetricMarkdown(entry.link.page_id).then(markdownText => {
+          if (!markdownText) return
+          const metricLabel = extractIssueMetricLabel(markdownText, entry.link.page_id, lineNumber)
+          if (!metricLabel) return
+          entry.control.textContent = metricLabel
+          entry.control.setAttribute('aria-label', metricLabel)
+          if (canReplaceBody) replaceCardText(summaryBodyToken, `「${metricLabel}」`)
+        })
+      }
+      return card
+    }
 
   const renderV2Directory = (
     kind: V2CategoryKind,

@@ -120,6 +120,19 @@ const {
   renderUnmatchedPagesSection,
 } = readingMod
 
+test('formatValidityPeriod localizes open end date in Chinese and keeps normal ranges unchanged', () => {
+  assert.equal(readingMod.formatValidityPeriod('2025-01-01', 'open'), '2025-01-01起，未设截止日期')
+  assert.equal(readingMod.formatValidityPeriod('2025-01-01', 'OPEN'), '2025-01-01起，未设截止日期')
+  assert.equal(readingMod.formatValidityPeriod('2025-01-01', ' Open '), '2025-01-01起，未设截止日期')
+  assert.equal(readingMod.formatValidityPeriod('', 'open'), '未设截止日期')
+  assert.equal(readingMod.formatValidityPeriod(undefined, 'OPEN'), '未设截止日期')
+  assert.equal(readingMod.formatValidityPeriod('未注明', 'Open'), '未设截止日期')
+  assert.equal(readingMod.formatValidityPeriod('2025-01-01', '2025-12-31'), '2025-01-01 至 2025-12-31')
+  assert.equal(readingMod.formatValidityPeriod('2025-01-01', ''), '2025-01-01 起')
+  assert.equal(readingMod.formatValidityPeriod('', '2025-12-31'), '至 2025-12-31')
+  assert.equal(readingMod.formatValidityPeriod('', ''), '未注明')
+})
+
 test('metric rows strip doc file prefix and preserve distinct metric names on the same page', () => {
   const pages = [
     { page_id: 'p-m1', title: '补贴标准汇总', category: '指标', snippet: null, description: null },
@@ -455,6 +468,59 @@ test('build issue card strips internal IDs, preserves Chinese links, does not in
   assert.equal(audit.open, false)
   assert.ok(audit.textContent.includes('展开核查记录'))
   assert.ok(audit.textContent.includes('GAP-007'))
+
+  const rawFormatted = [
+    '### [GAP-008] 商品订单补贴上限在2026补贴实施细则中的口径？',
+    '- 已查到：普通商户 商品订单补贴上限 单笔消费金额·指标 参考 2026补贴实施细则 与 补贴申请规则，且已有「普通商户」和《2026补贴实施细则》不重复加括号，运费与包装费补充说明不被短名误伤。',
+    '- 仍需补充：需明确商品订单补贴上限在2026补贴实施细则中的适用范围。',
+    '- 相关知识：[普通商户](page:entity-1) [商品订单](page:entity-2) [商品订单补贴上限](page:metric-1) [单笔消费金额·指标](page:metric-2) [补贴申请规则](page:policy-1) [费](page:entity-short)',
+  ].join('\n')
+  const formatTargets = new Map([
+    ['entity-1', { page_id: 'entity-1', id: 'entity-1', path: 'entity-1', slug: 'entity-1', target: 'page:entity-1', title: '普通商户', category: 'entity' }],
+    ['entity-2', { page_id: 'entity-2', id: 'entity-2', path: 'entity-2', slug: 'entity-2', target: 'page:entity-2', title: '商品订单', category: 'entity' }],
+    ['metric-1', { page_id: 'metric-1', id: 'metric-1', path: 'metric-1', slug: 'metric-1', target: 'page:metric-1', title: '商品订单补贴上限', category: 'metric' }],
+    ['metric-2', { page_id: 'metric-2', id: 'metric-2', path: 'metric-2', slug: 'metric-2', target: 'page:metric-2', title: '单笔消费金额·指标', category: 'metric' }],
+    ['policy-1', { page_id: 'policy-1', id: 'policy-1', path: 'policy-1', slug: 'policy-1', target: 'page:policy-1', title: '补贴申请规则', category: 'policy' }],
+    ['entity-short', { page_id: 'entity-short', id: 'entity-short', path: 'entity-short', slug: 'entity-short', target: 'page:entity-short', title: '费', category: 'entity' }],
+  ])
+  const formatDocNames = new Map([
+    ['doc-1', '2026补贴实施细则.pdf'],
+    ['doc-2', '说明.md'],
+  ])
+  const formattedCard = renderBuildIssueCard(
+    rawFormatted,
+    '待确认',
+    () => ({ tagName: 'DIV', textContent: rawFormatted, findAll: () => [] }),
+    target => formatTargets.get(target) ?? formatTargets.get(target.replace(/^page:/, '')) ?? null,
+    link => ({ tagName: 'BUTTON', className: 'chip', textContent: link.title, findAll(predicate, out = []) { if (predicate(this)) out.push(this); return out } }),
+    formatDocNames,
+  )
+  const formattedTitle = formattedCard.findAll(el => el.className === 'v2-issue-title')[0]
+  assert.ok(formattedTitle)
+  assert.ok(formattedTitle.textContent.includes('商品订单补贴上限'))
+  assert.ok(!formattedTitle.textContent.includes('「'))
+  assert.ok(!formattedTitle.textContent.includes('《'))
+  const formattedValues = formattedCard.findAll(el => el.className === 'v2-issue-value')
+  assert.equal(formattedValues.length, 2)
+  assert.ok(formattedValues[0].textContent.includes('「普通商户」'))
+  assert.ok(formattedValues[0].textContent.includes('「商品订单补贴上限·指标」'))
+  assert.ok(!formattedValues[0].textContent.includes('「商品订单」补贴上限'))
+  assert.ok(formattedValues[0].textContent.includes('「单笔消费金额·指标」'))
+  assert.ok(!formattedValues[0].textContent.includes('·指标·指标'))
+  assert.ok(formattedValues[0].textContent.includes('《2026补贴实施细则》'))
+  assert.ok(formattedValues[0].textContent.includes('「补贴申请规则」'))
+  assert.ok(!formattedValues[0].textContent.includes('「「'))
+  assert.ok(!formattedValues[0].textContent.includes('《《'))
+  assert.ok(formattedValues[0].textContent.includes('运费与包装费补充说明不被短名误伤'))
+  assert.ok(!formattedValues[0].textContent.includes('「费」'))
+  assert.ok(!formattedValues[0].textContent.includes('《说明》'))
+  assert.ok(formattedValues[1].textContent.includes('「商品订单补贴上限·指标」'))
+  assert.ok(formattedValues[1].textContent.includes('《2026补贴实施细则》'))
+  const formattedChips = formattedCard.findAll(el => el.className === 'chip')
+  assert.deepEqual(formattedChips.map(el => el.textContent), ['普通商户', '商品订单', '商品订单补贴上限', '单笔消费金额·指标', '补贴申请规则', '费'])
+  const formattedAudit = formattedCard.findAll(el => el.className === 'v2-issue-audit')[0]
+  assert.ok(formattedAudit)
+  assert.ok(formattedAudit.textContent.includes('需明确商品订单补贴上限在2026补贴实施细则中的适用范围'))
 
   const rawNoMissing = '2. gap_009 退货后补贴回冲流程'
   const parsedNoMissing = parseBuildIssueCard(rawNoMissing, resolveTarget)
