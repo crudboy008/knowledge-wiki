@@ -1,5 +1,6 @@
 import { actionKey, api, ApiError } from './api/client'
-import type { Build, Library, ResumePreview, Run, RunDetail } from './api/contracts'
+import type { Build, Library, ResumePreview, Run, RunDetail as ContractRunDetail } from './api/contracts'
+type RunDetail = ContractRunDetail & { readonly latest_run_id?: string | null }
 import { connectStream } from './api/stream'
 import { BuildMaterials, checkListItem, issuePanel } from './build-materials'
 import { BuildProgress, isBuildEvent, roleName } from './build-progress'
@@ -1354,7 +1355,7 @@ export class Builds {
           ...fresh,
           events: keepPrevEvents ? prevDetail.events : fresh.events,
           last_seq: keepPrevEvents ? prevDetail.last_seq : fresh.last_seq,
-          history: fresh.history ?? prevDetail.history ?? null,
+          ...(fresh.history !== undefined && fresh.history !== null ? { history: fresh.history } : prevDetail.history !== undefined && prevDetail.history !== null ? { history: prevDetail.history } : {}),
         }
         : fresh
       if (!prevLatest || prevLatest !== discovered) {

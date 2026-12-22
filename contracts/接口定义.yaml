@@ -1809,6 +1809,10 @@ components:
           type: string
           minLength: 1
           description: 构建编号，成功后同时为版本编号
+        latest_run_id:
+          type: string
+          minLength: 1
+          description: 列表中存在已核实的同库后继时指向最新任务编号，其余省略
         status:
           type: string
           enum:
@@ -2214,6 +2218,40 @@ components:
       - failures
       - issues
       - checks
+    ResumeCounts:
+      type: object
+      description: 续接前本地核对的计数，缺证时为空
+      additionalProperties: false
+      properties:
+        source_documents: &source_documents
+          type: [integer, 'null']
+          minimum: 0
+          description: 原件数，缺证时为空
+        reused_batches: &reused_batches
+          type: [integer, 'null']
+          minimum: 0
+          description: 复用提取批数，缺证时为空
+        frozen_issues: &frozen_issues
+          type: [integer, 'null']
+          minimum: 0
+          description: 冻结疑问数，缺证时为空
+        isolated_changes: &isolated_changes
+          type: [integer, 'null']
+          minimum: 0
+          description: 隔离改动数，缺证时为空
+        derived_views: &derived_views
+          type: [integer, 'null']
+          minimum: 0
+          description: 重建派生视图数，缺证时为空
+        pending_checks: &pending_checks
+          type: [integer, 'null']
+          minimum: 0
+          description: 待核查批数，缺证时为空
+      required: [source_documents, reused_batches, frozen_issues, isolated_changes, derived_views, pending_checks]
+    ResumeDownstreamStage:
+      type: string
+      enum: [resolver, analyzer, organizer]
+      description: 提取完成后的构建角色，依次为集中解疑、核查和全库整理
     ResumePreview:
       type: object
       description: 仅本地核对同库续接条件，预览不占用构建名额
@@ -2261,7 +2299,7 @@ components:
         executed_stages:
           type: array
           uniqueItems: true
-          items: {type: string, enum: [resolver, analyzer, organizer]}
+          items: {$ref: '#/components/schemas/ResumeDownstreamStage'}
           description: 最近后继已进入的阶段，resolver（集中解疑）、analyzer（核查）、organizer（全库整理）；旧模式为空列表
         local_publish:
           type: boolean
@@ -2269,36 +2307,18 @@ components:
         restart_stages:
           type: array
           uniqueItems: true
-          items: {type: string, enum: [resolver, analyzer, organizer]}
+          items: {$ref: '#/components/schemas/ResumeDownstreamStage'}
           description: 本次还需发起的阶段，按 resolver（集中解疑）、analyzer（核查）、organizer（全库整理）的顺序给出连续尾段，已核实的阶段省略，核查仅补待查批次。旧模式为空列表
         delivery_status:
           type: [string, 'null']
           enum: [confirmed, uncertain, null]
           description: 旧请求送达终态 confirmed（已核实）或 uncertain（未明）；旧模式为空
-        source_documents:
-          type: [integer, 'null']
-          minimum: 0
-          description: 原件数，缺证时为空
-        reused_batches:
-          type: [integer, 'null']
-          minimum: 0
-          description: 复用提取批数，缺证时为空
-        frozen_issues:
-          type: [integer, 'null']
-          minimum: 0
-          description: 冻结疑问数，缺证时为空
-        isolated_changes:
-          type: [integer, 'null']
-          minimum: 0
-          description: 隔离改动数，缺证时为空
-        derived_views:
-          type: [integer, 'null']
-          minimum: 0
-          description: 重建派生视图数，缺证时为空
-        pending_checks:
-          type: [integer, 'null']
-          minimum: 0
-          description: 待核查批数，缺证时为空
+        source_documents: *source_documents
+        reused_batches: *reused_batches
+        frozen_issues: *frozen_issues
+        isolated_changes: *isolated_changes
+        derived_views: *derived_views
+        pending_checks: *pending_checks
       required: [eligible, mode, reasons, resume_run_id, resume_stage, preview_digest, successor_run_id,
                  executed_stages, restart_stages, delivery_status, source_documents, reused_batches, frozen_issues,
                  isolated_changes, derived_views, pending_checks]
@@ -2368,6 +2388,9 @@ components:
         run:
           $ref: '#/components/schemas/Run'
           description: 当前任务
+        history_pending:
+          type: boolean
+          description: 进度快照暂未核对完整历史档案时为真，可按需读取完整详情
         documents:
           type: array
           items:
@@ -2410,30 +2433,12 @@ components:
         history:
           $ref: '#/components/schemas/BuildHistory'
           description: 同库续接链时间与用量
-        source_documents:
-          type: [integer, 'null']
-          minimum: 0
-          description: 原件数，缺证时为空
-        reused_batches:
-          type: [integer, 'null']
-          minimum: 0
-          description: 复用提取批数，缺证时为空
-        frozen_issues:
-          type: [integer, 'null']
-          minimum: 0
-          description: 冻结疑问数，缺证时为空
-        isolated_changes:
-          type: [integer, 'null']
-          minimum: 0
-          description: 隔离改动数，缺证时为空
-        derived_views:
-          type: [integer, 'null']
-          minimum: 0
-          description: 重建派生视图数，缺证时为空
-        pending_checks:
-          type: [integer, 'null']
-          minimum: 0
-          description: 待核查批数，缺证时为空
+        source_documents: *source_documents
+        reused_batches: *reused_batches
+        frozen_issues: *frozen_issues
+        isolated_changes: *isolated_changes
+        derived_views: *derived_views
+        pending_checks: *pending_checks
       required:
       - run
       - documents

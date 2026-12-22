@@ -93,14 +93,14 @@ export type Build = {
   confirmed: true
   /** 内置样例编号，与旧版本互斥 */
   sample_id?: string
-  /** 专用网页同库原构建任务编号 */
+  /** 专用网页同库原任务编号 */
   resume_run_id?: string
-  /** 明确确认续接阶段，旧提取入口省略 */
-  resume_stage?: 'resolver' | 'extractor'
-  /** 与本次阶段和任务绑定的服务端预览摘要 */
+  /** 预览后明确目标库，resolver（解疑及后续）或 extractor（规划和提取），旧提取入口可省略 */
+  resume_stage?: "resolver" | "extractor"
+  /** 确认时回传的完整服务端预览摘要，绑定原汇合点、最近后继及待补轮次 */
   preview_digest?: string
-  /** 须额外授权的逻辑轮次摘要列表 */
-  extra_rounds?: string[]
+  /** 只在显式续接确认额外发送时填写。完整回传预览给出的待补轮次摘要，每值一个同名多段表单字段。每轮授权新增一次发送，可能重复计费。 */
+  extra_rounds?: Array<string>
   /** 复用的成功版本编号 */
   base_run_id?: string
   /** 从旧版本保留的资料编号，允许空数组 */
@@ -131,8 +131,8 @@ export type UncheckedRange = {
 export type Run = {
   /** 构建编号，成功后同时为版本编号 */
   run_id: string
-  /** 仅当旧段存在明确续接时，由列表接口返回同库最新构建编号 */
-  latest_run_id?: string | null
+  /** 列表中存在已核实的同库后继时指向最新任务编号，其余省略 */
+  latest_run_id?: string
   /** 状态依次为排队、运行、已发布、失败、不完整、已取消 */
   status: "queued" | "running" | "ready" | "failed" | "incomplete" | "cancelled"
   /** 自定义版本名，未命名为空 */
@@ -262,89 +262,104 @@ export type Report = {
 
 /** 续接前本地核对的计数，缺证时为空 */
 export type ResumeCounts = {
-  /** 原件数 */
+  /** 原件数，缺证时为空 */
   source_documents: number | null
-  /** 已核实复用的提取批数 */
+  /** 复用提取批数，缺证时为空 */
   reused_batches: number | null
-  /** 提取汇合处冻结的疑问数 */
+  /** 冻结疑问数，缺证时为空 */
   frozen_issues: number | null
-  /** 隔离的汇合后改动数 */
+  /** 隔离改动数，缺证时为空 */
   isolated_changes: number | null
-  /** 重建的派生视图数 */
+  /** 重建派生视图数，缺证时为空 */
   derived_views: number | null
-  /** 按原计划待核查批数 */
+  /** 待核查批数，缺证时为空 */
   pending_checks: number | null
 }
 
-/** 专用网页的同库只读预览 */
-/** 提取完成后的构建角色 */
-export type ResumeDownstreamStage = 'resolver' | 'analyzer' | 'organizer'
+/** 提取完成后的构建角色，依次为集中解疑、核查和全库整理 */
+export type ResumeDownstreamStage = "resolver" | "analyzer" | "organizer"
 
-export type ResumePreview = ResumeCounts & {
-  /** 是否允许明确确认提交 */
+/** 仅本地核对同库续接条件，预览不占用构建名额 */
+export type ResumePreview = {
+  /** 是否允许人工确认 */
   eligible: boolean
-  /** 阻断原因或历史缺口 */
-  reasons: string[]
-  /** 核对后的续接类型 */
-  mode: 'extractor' | 'resolver' | 'resolver_restart' | 'unavailable'
+  /** extractor（继续提取）、resolver（从集中解疑续接）、resolver_restart（从原提取汇合点重新开始）或 unavailable（不可确认） */
+  mode: "extractor" | "resolver" | "resolver_restart" | "unavailable"
+  /** 阻断原因或历史档案提示 */
+  reasons: Array<string>
   /** 续接来源编号；不允许从后继确认时指向同库原提取汇合任务 */
   resume_run_id: string
-  /** 新入口的集中解疑阶段 */
-  resume_stage: 'resolver' | 'extractor'
-  /** 尚未取得有效计划时为真，兼容旧提取预览时省略 */
-  planning_required?: boolean
-  /** 确认所需摘要，旧提取预览或不可用时为空 */
+  /** 解疑或提取入口 */
+  resume_stage: "resolver" | "extractor"
+  /** 绑定本次阶段、任务和待补轮次的确认摘要，无法确认或旧提取预览时为空 */
   preview_digest: string | null
-  /** 须额外授权的逻辑轮次摘要列表 */
-  extra_rounds?: string[]
-  /** 已受理的最新后继任务编号，无后继时为空 */
+  /** 已用尽自动发送名额且仍未获得结果的逻辑轮次摘要。只有预览允许确认时可提交额外授权。 */
+  extra_rounds?: Array<string>
+  /** 新版建库历史尝试的计量状态，confirmed（已核实）或 unknown（存在未知用量）。 */
+  metering_status?: "confirmed" | "unknown"
+  /** 规划和提取续接时，是否尚未取得有效计划，需另发规划请求 */
+  planning_required?: boolean
+  /** 已受理后继任务编号，无后继时为空 */
   successor_run_id: string | null
-  /** 最近后继已进入的阶段，旧模式为空列表 */
-  executed_stages: ResumeDownstreamStage[]
-  /** 本次重新执行所覆盖的阶段，旧模式为空列表 */
-  restart_stages: ResumeDownstreamStage[]
-  /** 仅服务端已核实完整整理交付时，允许在本机复验和登记，无新增模型请求 */
+  /** 最近后继已进入的阶段，resolver（集中解疑）、analyzer（核查）、organizer（全库整理）；旧模式为空列表 */
+  executed_stages: Array<ResumeDownstreamStage>
+  /** 仅已核实整理交付、旧请求终态及全部核查时返回真。本次只在本机复验并登记，不请求模型，待执行阶段为空。 */
   local_publish?: boolean
-  /** 旧请求送达终态已核实或仍未明，旧模式为空 */
-  delivery_status: 'confirmed' | 'uncertain' | null
+  /** 本次还需发起的阶段，按 resolver（集中解疑）、analyzer（核查）、organizer（全库整理）的顺序给出连续尾段，已核实的阶段省略，核查仅补待查批次。旧模式为空列表 */
+  restart_stages: Array<ResumeDownstreamStage>
+  /** 旧请求送达终态 confirmed（已核实）或 uncertain（未明）；旧模式为空 */
+  delivery_status: "confirmed" | "uncertain" | null
+  /** 原件数，缺证时为空 */
+  source_documents: number | null
+  /** 复用提取批数，缺证时为空 */
+  reused_batches: number | null
+  /** 冻结疑问数，缺证时为空 */
+  frozen_issues: number | null
+  /** 隔离改动数，缺证时为空 */
+  isolated_changes: number | null
+  /** 重建派生视图数，缺证时为空 */
+  derived_views: number | null
+  /** 待核查批数，缺证时为空 */
+  pending_checks: number | null
 }
 
-/** 同库续接链的服务端计时和逐段用量，缺证值为空 */
-export type BuildHistory = {
-  /** 按时间先后排列的任务段 */
-  segments: {
-    /** 任务编号 */
-    run_id: string
-    /** 任务状态 */
-    status: string
-    /** 本段经过毫秒数 */
-    elapsed_ms: number | null
-    /** 本段实际请求数 */
-    requests: number | null
-    /** 本段实耗输入词元数 */
-    input_tokens: number | null
-    /** 本段实耗输出词元数 */
-    output_tokens: number | null
-  }[]
-  /** 首段至末段总经过毫秒数 */
+/** 同库实际任务的一段，复用不重复计量 */
+export type HistorySegment = {
+  /** 本段任务编号 */
+  run_id: string
+  /** 本段实际状态 */
+  status: string
+  /** 本段时长毫秒，缺证时为空 */
   elapsed_ms: number | null
-  /** 任务运行区间并集毫秒数 */
+  /** 实发请求数，缺证时为空 */
+  requests: number | null
+  /** 输入词元，缺证时为空 */
+  input_tokens: number | null
+  /** 输出词元，缺证时为空 */
+  output_tokens: number | null
+}
+
+/** 同库续接链计时与缺口 */
+export type BuildHistory = {
+  /** 各段实际用量 */
+  segments: Array<HistorySegment>
+  /** 历史记录缺口 */
+  gaps: Array<string>
+  /** 经过时间毫秒，缺证时为空 */
+  elapsed_ms: number | null
+  /** 运行时间并集毫秒，缺证时为空 */
   active_ms: number | null
-  /** 各段之间间隔毫秒数 */
+  /** 间隔毫秒，缺证时为空 */
   gap_ms: number | null
-  /** 实际模型请求区间并集毫秒数 */
+  /** 模型请求区间并集毫秒，缺证时为空 */
   model_ms: number | null
-  /** 汇总无法证明的历史范围 */
-  gaps: string[]
 }
 
 /** 进度快照及历史详情 */
-export type RunDetail = Partial<ResumeCounts> & {
+export type RunDetail = {
   /** 当前任务 */
   run: Run
-  /** 仅当旧段存在明确续接时指向同库最新构建编号 */
-  latest_run_id?: string | null
-  /** 快照视图跳过完整历史档案核验时为 true，需按需拉取完整详情 */
+  /** 进度快照暂未核对完整历史档案时为真，可按需读取完整详情 */
   history_pending?: boolean
   /** 本次全部材料 */
   documents: Array<Doc>
@@ -358,14 +373,26 @@ export type RunDetail = Partial<ResumeCounts> & {
   events: Array<Event>
   /** 快照最后序号，尚无事件为零 */
   last_seq: number
-  /** 本段所用的原任务编号 */
-  resume_run_id?: string | null
-  /** 本段续接阶段，旧入口可缺省 */
-  resume_stage?: 'resolver' | 'extractor' | null
-  /** 本段最新后继任务编号 */
-  successor_run_id?: string | null
-  /** 同库续接链的计时及用量 */
-  history?: BuildHistory | null
+  /** 本段所用原任务编号 */
+  resume_run_id?: string
+  /** 最新后继编号 */
+  successor_run_id?: string
+  /** 本次从解疑或提取续接 */
+  resume_stage?: "resolver" | "extractor"
+  /** 同库续接链时间与用量 */
+  history?: BuildHistory
+  /** 原件数，缺证时为空 */
+  source_documents?: number | null
+  /** 复用提取批数，缺证时为空 */
+  reused_batches?: number | null
+  /** 冻结疑问数，缺证时为空 */
+  frozen_issues?: number | null
+  /** 隔离改动数，缺证时为空 */
+  isolated_changes?: number | null
+  /** 重建派生视图数，缺证时为空 */
+  derived_views?: number | null
+  /** 待核查批数，缺证时为空 */
+  pending_checks?: number | null
 }
 
 /** 修改显示名称 */
@@ -390,6 +417,66 @@ export type PageLink = {
 
 /** 目录或搜索结果 */
 export type Pages = Array<PageLink>
+
+/** 同一已发布版本的节点与有向边 */
+export type KnowledgeGraph = {
+  nodes: Array<GraphNode>
+  edges: Array<GraphEdge>
+}
+
+export type GraphNode = {
+  /** 同版图谱节点编号，指标编号独立于所在页 */
+  id: string
+  /** 知识页标题或事实行中的指标名称 */
+  title: string
+  /** 实体、指标、文档或普通知识页 */
+  kind: "entity" | "metric" | "document" | "page"
+  /** 跳转知识详情时使用的同版知识页编号 */
+  page_id: string
+  /** 指标采用本指标行的引用，其他节点采用所在页面引用 */
+  citation_ids?: Array<string>
+  metric?: GraphMetric
+}
+
+export type GraphMetric = {
+  /** 指标行实际记录的数值，保留原精度及同列单位 */
+  value: string
+  /** 指标行单独列明的币种 */
+  currency?: string
+  /** 单独列明的原单位 */
+  unit?: string
+  /** 指标行明示的期间 */
+  period?: string
+  /** 指标行明示的定义或口径 */
+  definition?: string
+  /** 指标行明示的事实性质，例如披露或合同约定 */
+  nature?: string
+}
+
+export type GraphEdge = {
+  /** 同版图谱边编号 */
+  id: string
+  /** 起点节点编号 */
+  source: string
+  /** 终点节点编号 */
+  target: string
+  /** 业务关系、指标归属或知识页链接 */
+  kind: "relation" | "metric" | "link"
+  /** 业务关系表述或导航类别 */
+  label?: string
+  /** 事实或页间链接所在的同版页面编号 */
+  page_id?: string
+  /** 业务边的同一事实行引用，可逐项回查。知识页链接没有此字段。 */
+  citation_ids?: Array<string>
+  /** 中文字段式关系行保留的原有效区间 */
+  effective?: string
+  /** 分列关系行保留的有效起始日期原文 */
+  valid_from?: string
+  /** 分列关系行保留的有效截止日期原文 */
+  valid_to?: string
+  /** 中文字段式关系行声明的限制或争议口径 */
+  qualifier?: string
+}
 
 /** 只读知识详情 */
 export type Page = {
