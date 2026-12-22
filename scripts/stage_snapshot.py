@@ -16,6 +16,9 @@ RESOURCES = {
     "benchmarks/银行制度50份305题/正文指纹.json": "评测基准/银行制度50份305题/正文指纹.json",
     "backend/wiki/runtime/schema.py": "智能体提示词/工具参数.py.txt",
     "backend/wiki/runtime/build_files.py": "智能体提示词/授权文件操作.py.txt",
+    "backend/wiki/runtime/question_drafts.py": "智能体提示词/疑问草稿归集.py.txt",
+    "backend/wiki/runtime/files.py": "智能体提示词/工具会话与查读权限.py.txt",
+    "backend/wiki/runtime/knowledge_files.py": "智能体提示词/候选与草稿存储.py.txt",
     "config/应用模型配置.yaml": "模型配置/应用模型配置.yaml",
     "config/银行评测模型配置.yaml": "模型配置/银行评测模型配置.yaml",
     "contracts/接口定义.yaml": "接口契约/接口定义.yaml",
@@ -100,7 +103,7 @@ def digest(path: Path) -> str:
 
 
 def resources() -> dict[str, bytes]:
-    """收集程序实际读取的资源。只允许公开模型标识与角色推理档位。"""
+    """收集程序实际读取的资源。模型配置只保留公开模型标识及获准的历史档位结构。"""
     import yaml
 
     result = {}
@@ -121,18 +124,26 @@ def resources() -> dict[str, bytes]:
                 "baseline",
             }
             if (
-                set(obj) != {"model", "roles"}
+                not isinstance(obj, dict)
+                or not isinstance(obj.get("model"), str)
                 or not re.fullmatch(r"[\w./-]+", obj["model"])
-                or set(obj["roles"]) != allowed_roles
-                or any(
-                    not re.fullmatch(r"[a-z_]+", role)
-                    or set(settings) != {"reasoning_effort"}
-                    or settings["reasoning_effort"]
-                    not in {"low", "medium", "high", "xhigh"}
-                    for role, settings in obj["roles"].items()
-                )
             ):
                 raise ValueError(f"模型配置超出快照允许字段：{source}")
+            model_only = source == "config/应用模型配置.yaml" and set(obj) == {"model"}
+            if not model_only:
+                roles = obj.get("roles")
+                if (
+                    set(obj) != {"model", "roles"}
+                    or not isinstance(roles, dict)
+                    or set(roles) != allowed_roles
+                    or any(
+                        not isinstance(settings, dict)
+                        or set(settings) != {"reasoning_effort"}
+                        or settings["reasoning_effort"] not in ("low", "medium", "high", "xhigh")
+                        for settings in roles.values()
+                    )
+                ):
+                    raise ValueError(f"模型配置超出快照允许字段：{source}")
             # 忽略本机注释，避免其携带私人说明。
             data = yaml.safe_dump(obj, allow_unicode=True, sort_keys=False).encode()
         result[target] = data
