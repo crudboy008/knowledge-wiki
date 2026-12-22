@@ -7,6 +7,7 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
+from ..application.knowledge_graph import KnowledgeGraph
 from ..application.reader import Evidence, Gap, Language, MaterialText, Page, PageLink, ReadingService
 from ..domain.materials import BuildError
 from .material_routes import _error_response
@@ -38,6 +39,10 @@ def reading_router(getter: Callable[[], ReadingService]) -> APIRouter:
     @router.get("/{run_id}/pages/{page_id}", response_model=None)
     def page(run_id: str, page_id: str) -> Page:
         return getter().page(run_id, page_id)
+
+    @router.get("/{run_id}/graph", response_model=None)
+    def graph(run_id: str) -> KnowledgeGraph:
+        return getter().graph(run_id)
 
     @router.get("/{run_id}/citations/{cid}", response_model=None)
     def citation(run_id: str, cid: str) -> Evidence:

@@ -42,12 +42,28 @@ function savedWorkspace(): Saved {
   return { active: null, workspaces: {}, recent: {} }
 }
 
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b)
+      && a.length === b.length
+      && a.every((item, index) => sameValue(item, b[index]))
+  }
+  const left = a as Record<string, unknown>
+  const right = b as Record<string, unknown>
+  const keys = Object.keys(left)
+  return keys.length === Object.keys(right).length
+    && keys.every(key => Object.prototype.hasOwnProperty.call(right, key) && sameValue(left[key], right[key]))
+}
+
 class Workspace {
   /** 全部库和构建摘要，显示前按所属库筛选。 */
   private libraries: Library[] = []
   private runs: Run[] = []
   private chats: Chats = []
   private chatRevision = 0
+  private overviewRevision = 0
   private readonly saved = savedWorkspace()
   private active: string | null = null
   private state = { ...emptyView }
@@ -200,17 +216,74 @@ class Workspace {
 
   private async refreshChats() {
     const request = ++this.chatRevision
-    const versions = this.versions()
-    const replies = await Promise.allSettled(versions.map(run => api.chats(run.run_id)))
-    if (this.chatRevision !== request) return false
-    this.chatsError = replies.some(reply => reply.status === 'rejected')
-    this.chats = replies.flatMap((reply, index) => {
-      const id = versions[index]?.run_id
-      return (reply.status === 'fulfilled' ? reply.value : this.chats).filter(chat => chat.run_id === id)
-    })
-      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
-    this.drawShell()
-    return !this.chatsError && versions.length > 0
+    const maxAttempts = 3
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const library = this.library
+      const versions = this.versions(library)
+      if (!library || !versions.length) {
+        this.chatsError = false
+        this.chats = []
+        this.drawShell()
+        return false
+      }
+      const libraryId = library.library_id
+      const initialIds = new Set(versions.map(run => run.run_id))
+      const sameVersionSet = (ids: Set<string>) =>
+        ids.size === initialIds.size && versions.every(run => ids.has(run.run_id))
+      this.chats = this.chats.filter(chat => initialIds.has(chat.run_id))
+      try {
+        const reply = await api.libraryChats(libraryId)
+        if (this.chatRevision !== request || this.active !== libraryId || this.library?.library_id !== libraryId) return false
+        const currentVersions = this.versions(this.library)
+        const versionIds = new Set(currentVersions.map(run => run.run_id))
+        if (!sameVersionSet(versionIds)) {
+          if (!currentVersions.length) {
+            this.chatsError = false
+            this.chats = []
+            this.drawShell()
+            return false
+          }
+          if (attempt + 1 < maxAttempts) continue
+          this.chatsError = true
+          this.chats = this.chats
+            .filter(chat => versionIds.has(chat.run_id))
+            .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+          this.drawShell()
+          return false
+        }
+        if (!reply || reply.library_id !== libraryId || !Array.isArray(reply.chats) || !Array.isArray(reply.failed_run_ids)) {
+          throw new Error('最近对话与当前知识库不一致。')
+        }
+        const failed = new Set(reply.failed_run_ids.filter(id => versionIds.has(id)))
+        const fresh = reply.chats.filter(chat => versionIds.has(chat.run_id) && !failed.has(chat.run_id))
+        const retained = this.chats.filter(chat => failed.has(chat.run_id))
+        this.chatsError = failed.size > 0
+        this.chats = [...fresh, ...retained]
+          .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+        this.drawShell()
+        return !this.chatsError && currentVersions.length > 0
+      } catch {
+        if (this.chatRevision !== request || this.active !== libraryId || this.library?.library_id !== libraryId) return false
+        const currentVersions = this.versions(this.library)
+        const versionIds = new Set(currentVersions.map(run => run.run_id))
+        if (!sameVersionSet(versionIds)) {
+          if (!currentVersions.length) {
+            this.chatsError = false
+            this.chats = []
+            this.drawShell()
+            return false
+          }
+          if (attempt + 1 < maxAttempts) continue
+        }
+        this.chatsError = true
+        this.chats = this.chats
+          .filter(chat => versionIds.has(chat.run_id))
+          .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+        this.drawShell()
+        return false
+      }
+    }
+    return false
   }
 
   private saveLibrary(library: Library, redraw = true) {
@@ -225,10 +298,22 @@ class Workspace {
 
   private updateRun(run: Run, libraryId?: string) {
     const previous = this.runs.find(item => item.run_id === run.run_id)
-    this.runs = [run, ...this.runs.filter(item => item.run_id !== run.run_id)]
-      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
     const library = libraryId ? this.libraries.find(item => item.library_id === libraryId) : this.owner(run.run_id)
-    if (library && !library.run_ids.includes(run.run_id)) {
+    const owned = Boolean(library && library.run_ids.includes(run.run_id))
+    if (previous && owned && sameValue(previous, run)) return
+    const runLatest = run.latest_run_id
+    const nextLatest = runLatest && runLatest !== run.run_id
+      && Boolean(library && library.run_ids.includes(runLatest))
+      ? runLatest
+      : null
+    this.runs = [run, ...this.runs.filter(item => item.run_id !== run.run_id).map(item => (
+      nextLatest && library && library.run_ids.includes(item.run_id)
+      && item.latest_run_id === run.run_id && item.run_id !== nextLatest
+        ? { ...item, latest_run_id: nextLatest }
+        : item
+    ))]
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+    if (library && !owned) {
       this.saveLibrary({ ...library, run_ids: [...library.run_ids, run.run_id] }, false)
     }
     if (run.status === 'ready' && previous?.status !== 'ready') void this.refresh()
@@ -487,6 +572,7 @@ class Workspace {
       this.drawAlerts()
       return
     }
+    const upperPosition = this.sidebar.querySelector<HTMLElement>('.sidebar-upper')?.scrollTop ?? 0
     const position = this.sidebar.querySelector<HTMLElement>('.localHistory')?.scrollTop ?? 0
     const versions = this.versions(library)
     const selected = this.current(library)
@@ -498,6 +584,17 @@ class Workspace {
       node('small', '', versionLabel + (selected ? selected === versions.at(-1) ? ' · 最新版本' : ' · 历史版本' : ''))), '⌄')
     const upload = managed ? button('查看构建进度', () => this.showRun(managed.run_id), 'primary upload-action')
       : action('上传文档', () => this.builds.upload(), 'primary upload-action')
+    const uploadExtras: Node[] = []
+    if (managed) {
+      const blockedUpload = action('上传文档', () => this.builds.upload(), 'upload-action')
+      blockedUpload.disabled = true
+      blockedUpload.title = '建库执行中，暂不可上传文档'
+      uploadExtras.push(blockedUpload, node('small', 'muted', '建库执行中，暂不可上传文档'))
+    }
+    const newChat = action('新建对话', () => this.newChat(), 'new-chat')
+    newChat.disabled = !selected
+    newChat.title = selected ? `使用 ${versionLabel} 新建对话` : '暂无已发布版本，发布后可新建对话'
+    const chatNote = node('small', 'muted chat-note', selected ? `问答使用版本：${versionLabel}（旧会话保留原版本）` : '暂无已发布版本，发布后可新建对话')
     const makeNav = (items: View[], label: string) => {
       const nav = node('nav', 'sidebar-nav')
       nav.setAttribute('aria-label', label)
@@ -515,13 +612,72 @@ class Workspace {
       }
       return nav
     }
-    this.sidebar.replaceChildren(this.brand(true), switcher, upload, node('div', 'sidebar-title', '工作空间'),
+    const upper = node('div', 'sidebar-upper')
+    upper.append(this.brand(true), switcher, upload, ...uploadExtras, node('div', 'sidebar-title', '工作空间'),
       makeNav(['overview', 'documents', 'knowledge', 'chat'], '工作空间页面'), node('div', 'sidebar-title', '本库管理'),
-      makeNav(['versions', 'runs', 'evaluation'], '本库管理'))
+      makeNav(['versions', 'runs', 'evaluation'], '本库管理'), newChat, chatNote)
+    this.sidebar.replaceChildren(upper)
+    upper.scrollTop = upperPosition
     if (selected) {
-      this.sidebar.append(action('新建对话', () => this.newChat(), 'new-chat'), node('div', 'sidebar-title', '最近对话'))
-      if (this.chatsError) this.sidebar.append(button('重试读取对话', () => void this.refreshChats(), 'link'))
+      const openAllChats = () => {
+        const content = document.createElement('div')
+        content.className = 'allChatsModal'
+        const search = document.createElement('input')
+        search.type = 'search'
+        search.className = 'allChatsSearch'
+        search.placeholder = '搜索当前知识库对话标题或版本...'
+        search.setAttribute('aria-label', '搜索当前知识库对话')
+        const summary = node('div', 'allChatsMeta muted')
+        const list = node('div', 'allChatsList')
+        const renderList = () => {
+          const keyword = search.value.trim().toLowerCase()
+          const matched = keyword ? this.chats.filter(chat =>
+            `${chat.title} ${versionNumber(versions, chat.run_id)}`.toLowerCase().includes(keyword)) : this.chats
+          summary.textContent = keyword
+            ? `匹配 ${matched.length} / ${this.chats.length} 条对话`
+            : `当前知识库共 ${this.chats.length} 条对话`
+          list.replaceChildren()
+          if (!matched.length) {
+            list.append(node('div', 'allChatsEmpty muted',
+              this.chats.length ? '未找到匹配的对话' : '当前知识库暂无对话，可点击“新建对话”开始提问。'))
+            return
+          }
+          for (const chat of matched) {
+            const active = this.state.view === 'chat' && chat.chat_id === this.state.chat
+            const item = button('', () => {
+              this.dialog.close()
+              void this.recoverChat(chat.chat_id)
+            }, `allChatItem${active ? ' on' : ''}`)
+            item.title = chat.title
+            item.append(node('span', 'allChatTitle', chat.title),
+              node('small', 'muted', `${library.name} · ${versionNumber(versions, chat.run_id)}`))
+            if (active) item.setAttribute('aria-current', 'page')
+            list.append(item)
+          }
+        }
+        search.addEventListener('input', renderList)
+        content.append(search, summary)
+        if (this.chatsError) {
+          content.append(button('重试读取对话', () => {
+            this.dialog.close()
+            void this.refreshChats()
+          }, 'link'))
+        }
+        content.append(list)
+        renderList()
+        this.dialog.show(`全部对话 · ${library.name}（${this.chats.length}）`, content)
+      }
+      const chatsSection = node('div', 'sidebar-chats')
+      const head = node('div', 'chat-head')
+      const allChats = button(`全部对话 (${this.chats.length})`, () => openAllChats(), 'all-chats-btn')
+      allChats.title = `查看当前知识库「${library.name}」的全部对话（共 ${this.chats.length} 条）`
+      head.append(node('div', 'sidebar-title', '最近对话'), allChats)
+      chatsSection.append(head)
+      if (this.chatsError) chatsSection.append(button('重试读取对话', () => void this.refreshChats(), 'link'))
       const history = node('div', 'localHistory')
+      if (!this.chats.length && !this.chatsError) {
+        history.append(node('div', 'chat-empty muted', '当前知识库暂无对话'))
+      }
       for (const chat of this.chats) {
         const active = this.state.view === 'chat' && chat.chat_id === this.state.chat
         const item = button('', () => void this.recoverChat(chat.chat_id), `recent scopedChat${active ? ' on' : ''}`)
@@ -531,7 +687,8 @@ class Workspace {
         if (active) item.setAttribute('aria-current', 'page')
         history.append(item)
       }
-      this.sidebar.append(history)
+      chatsSection.append(history)
+      this.sidebar.append(chatsSection)
       history.scrollTop = position
     }
     const fold = button('', () => {
@@ -662,6 +819,7 @@ class Workspace {
   }
 
   private drawOverview(library: Library, selected?: Run) {
+    const revision = ++this.overviewRevision
     const fresh = action('新建对话', () => this.newChat(), 'primary upload-action')
     fresh.disabled = !selected
     const versions = this.versions(library)
@@ -669,8 +827,20 @@ class Workspace {
       node('div', 'libgroup', libraryMark(), node('h1', '', library.name)), fresh),
     library.description && node('p', 'libintro', library.description))
     if (!selected) {
+      const managed = this.libraryRuns().find(activeRun)
+      const emptyUpload = managed
+        ? button('查看构建进度', () => this.showRun(managed.run_id), 'primary upload-action')
+        : action('上传文档', () => this.builds.upload(), 'primary upload-action')
+      const emptyUploadExtras: Node[] = []
+      if (managed) {
+        const blockedUpload = action('上传文档', () => this.builds.upload(), 'upload-action')
+        blockedUpload.disabled = true
+        blockedUpload.title = '建库执行中，暂不可上传文档'
+        emptyUploadExtras.push(blockedUpload)
+      }
       wrap.append(node('div', 'libempty', node('h2', '', '暂无已发布版本'),
-        node('div', 'libgroup', action('上传文档', () => this.builds.upload(), 'primary upload-action'),
+        managed ? node('small', 'muted', '建库执行中，暂不可上传文档') : null,
+        node('div', 'libgroup', emptyUpload, ...emptyUploadExtras,
           button('构建记录', () => this.navigate('runs'), 'chip'))))
       this.content.replaceChildren(wrap)
       return
@@ -702,24 +872,46 @@ class Workspace {
       button('查看全部　›', () => this.navigate('documents'), 'plain')), documents)
     this.content.replaceChildren(wrap)
     const version = selected.run_id
+    const mounted = wrap.parentNode === this.content
+    const matchesCurrent = this.current(library)?.run_id === version
+    const stale = () => this.overviewRevision !== revision
+      || this.active !== library.library_id
+      || this.library?.library_id !== library.library_id
+      || (mounted && wrap.parentNode !== this.content)
+      || (matchesCurrent ? this.current()?.run_id !== version : !this.versions().some(run => run.run_id === version))
     const setStats = (stats: { documents?: number, pages?: number }) => {
       this.statistics.set(version, { ...this.statistics.get(version), ...stats })
     }
-    void api.run(version).then(detail => {
-      if (detail.run.run_id !== version) throw new Error('资料清单与当前版本不一致。')
-      setStats({ documents: detail.documents.length })
-      docTotal.textContent = String(detail.documents.length)
-      meta.append(` · ${detail.documents.length} 份资料`)
-      documents.replaceChildren(...detail.documents.slice(0, 4).map(document => documentRow(document, () =>
+    void api.runOverview(version).then(overview => {
+      if (stale()) return
+      if (!overview || overview.run_id !== version) throw new Error('资料清单与当前版本不一致。')
+      if (
+        !Number.isInteger(overview.document_count) || overview.document_count < 0
+        || !Number.isInteger(overview.page_count) || overview.page_count < 0
+        || !Array.isArray(overview.documents)
+        || overview.documents.length !== Math.min(4, overview.document_count)
+      ) {
+        throw new Error('知识库概览数据无效。')
+      }
+      setStats({ documents: overview.document_count, pages: overview.page_count })
+      docTotal.textContent = String(overview.document_count)
+      pageTotal.textContent = String(overview.page_count)
+      meta.append(` · ${overview.document_count} 份资料`)
+      documents.replaceChildren(...overview.documents.slice(0, 4).map(document => documentRow(document, () =>
         this.dialog.show('资料详情', documentReader({ version, document })))))
     }).catch(error => {
+      if (stale()) return
       docTotal.textContent = '—'
-      documents.replaceChildren(problem(error, () => this.drawOverview(library, selected)))
+      pageTotal.textContent = '—'
+      documents.replaceChildren(problem(error, () => {
+        if (stale()) return
+        const currentLibrary = this.library
+        if (!currentLibrary || currentLibrary.library_id !== library.library_id) return
+        const target = this.versions(currentLibrary).find(run => run.run_id === version)
+        if (!target) return
+        this.drawOverview(currentLibrary, target)
+      }))
     })
-    void api.pages(version).then(pages => {
-      setStats({ pages: pages.length })
-      pageTotal.textContent = String(pages.length)
-    }).catch(() => { pageTotal.textContent = '—' })
     if (library.library_id === 'default') {
       wrap.append(button('并购历史演示样例 →', () => this.navigate('archives'), 'plain'))
     }

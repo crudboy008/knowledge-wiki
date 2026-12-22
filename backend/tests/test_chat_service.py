@@ -86,9 +86,11 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
         self.service = ChatService(self.store, self.engine)
         self.addAsyncCleanup(self.service.close)
         app = FastAPI()
+        app.state.wiki_instance = "test-instance"
         app.include_router(chat_router(lambda: self.service))
         app.include_router(reading_router(lambda: ReadingService(reader)))
-        self.client = AsyncClient(transport=ASGITransport(app), base_url="http://local.invalid")
+        self.client = AsyncClient(transport=ASGITransport(app), base_url="http://local.invalid",
+                                  headers={"X-Wiki-Instance": app.state.wiki_instance})
         self.addAsyncCleanup(self.client.aclose)
         spec = Path(__file__).resolve().parents[2] / "contracts" / "接口定义.yaml"
         self.components = yaml.safe_load(spec.read_text(encoding="utf-8"))["components"]
@@ -255,7 +257,7 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
         terminal = await self._terminal(start, stream)
         self.assertEqual(terminal["kind"], "stopped")
         self._plan(raw_result, "资料有载 [1]。")
-        restarted = await self.client.post(turn_path + "/compare", headers={"Idempotency-Key": "retry"})
+        restarted = await self.client.post(turn_path + "/compare", headers={"Idempotency-Key": "retry", "X-Wiki-Retry-Stream": stream})
         retry = cast(Turn, self._payload(restarted, 202, "Turn"))
         assert retry["raw"] is not None
         other_stream = retry["raw"]["stream_id"]
@@ -315,7 +317,9 @@ class ChatServiceTest(unittest.IsolatedAsyncioTestCase):
 
                 raw_plan = self._plan(InquiryResult(question, "原文回答。", "unverified"), "原文回答。", pause=True)
                 retried = cast(Turn, self._payload(
-                    await self.client.post(url + "/compare", headers={"Idempotency-Key": "raw-retry"}), 202, "Turn",
+                    await self.client.post(url + "/compare", headers={
+                        "Idempotency-Key": "raw-retry", "X-Wiki-Retry-Stream": started["raw"]["stream_id"],
+                    }), 202, "Turn",
                 ))
                 assert retried["raw"] is not None
                 self.assertNotEqual(retried["raw"]["stream_id"], started["raw"]["stream_id"])

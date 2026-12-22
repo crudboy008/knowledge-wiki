@@ -1,12 +1,16 @@
 """使用合成发布目录和内存分帧验证同会话只读问答。"""
 
 import asyncio
+import json
 import unittest
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import cast
+from time import monotonic
+from typing import Any, cast
 from unittest.mock import patch
 
 from backend.tests.release_fixture import prepare_release
@@ -16,12 +20,16 @@ from backend.wiki.domain.materials import BilingualMap, BuildSelection, BuiltinS
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
 from backend.wiki.infrastructure.material_files import json_bytes
 from backend.wiki.infrastructure.version_reader import VersionReader
+from backend.wiki.model_route import BANK_MODEL
+from backend.wiki.runtime.archive import current_request
+from backend.wiki.runtime.gateway import ApplicationModel
 from backend.wiki.runtime.inquiry import InquiryEngine
 from backend.wiki.runtime.inquiry_answer import InquiryAnswerFailure
 from backend.wiki.runtime.loop import Budget, ToolLoop
 from backend.wiki.runtime.protocol import (
     Json, JsonObject, ModelReply, ModelRequest, RuntimeFailure, TextDelta, ToolCall, Usage, parse_object, tool_content,
 )
+from scripts import bank_channel as bank
 
 
 def _call(number: int, name: str, **args: Json) -> ToolCall:
@@ -581,7 +589,8 @@ class InquiryRuntimeTest(unittest.IsolatedAsyncioTestCase):
             await InquiryEngine(ToolLoop(script), self.reader).answer(
                 InquiryRequest(self.run_id, "wiki", "有何依据？"), self._emit, asyncio.Event(),
             )
-        self.assertEqual(failure.exception.code, "UPSTREAM_ERROR")
+        self.assertEqual(failure.exception.code, "UPSTREAM_TIMEOUT")
+        self.assertEqual(len(script.requests), 2)
         self.assertEqual(self.deltas, [])
         self.deltas.clear()
         script = _Script((read,), _frames("未完成", f"迟到分片 [{self.cid}]。"))
@@ -591,3 +600,509 @@ class InquiryRuntimeTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(failure.exception.code, "CANCELLED")
         self.assertEqual(self.deltas, ["未完成迟到分片 [1]。"])
+
+
+class PrivateWebInquirySessionTest(unittest.IsolatedAsyncioTestCase):
+    """专用网页问答经真实工具循环与模拟传输，核对逻辑会话、逐笔回执及收尾。"""
+
+    # 由复用的合成发布夹具在 setUp 中赋值。
+    deltas: list[str]
+    cid: str
+    reader: VersionReader
+    run_id: str
+
+    def setUp(self) -> None:
+        InquiryRuntimeTest.setUp(cast(InquiryRuntimeTest, self))
+        sandbox = Path(self.enterContext(TemporaryDirectory())).resolve()
+        audit = sandbox / "audit"
+        audit.mkdir()
+        self.log = sandbox / "合成代理记录.jsonl"
+        self.log.touch()
+        self.enterContext(patch.object(bank, "LOG", self.log))
+        self.enterContext(patch.object(bank, "audit_provider", return_value=b"synthetic-provider"))
+        self.enterContext(patch.object(bank, "cli", side_effect=AssertionError("专用网页不调用代理命令")))
+        self.channel = bank.PrivateWebChannel(audit)
+        self.sent: list[dict[str, Any]] = []  # 每次物理发送的会话、轮次、路由和模型报文。
+        self.routes = count(1)
+        self.before_reply: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self.enterContext(patch.object(ApplicationModel, "_receive_transport", self._offline))
+
+    async def _emit(self, delta: str) -> None:
+        self.deltas.append(delta)
+
+    def _reply(self, role: str, step: int) -> ModelReply:
+        if role == "analyst":
+            reads = (_wiki_read(1, "_index"), _wiki_read(2))
+            if step < len(reads):
+                return ModelReply(calls=(reads[step],), usage=Usage(8, 3))
+            if step == len(reads):
+                return ModelReply(f"是合成主体 [{self.cid}]。", usage=Usage(5, 3))
+        elif step == 0:
+            return ModelReply(calls=(_call(1, "read_lines", scope="raw", target="d0001", start=1, end=1),),
+                              usage=Usage(8, 3))
+        elif step == 1:
+            return ModelReply(f"声明价格为八十元 [{self.cid}]。", usage=Usage(5, 3))
+        raise AssertionError("发生预期之外的模型请求")
+
+    def proxy_row(self, session: str, route: int, usage: Usage, **fields: object) -> None:
+        bank.append(self.log, {
+            "route_id": route, "native_session": session, "response_id": str(route), "status": 200,
+            "provider": "opencode-go", "host": "opencode.ai", "req": BANK_MODEL, "model": bank.SHORT,
+            "served": bank.SHORT, "ep": "/v1/chat/completions", "providerKeyId": "synthetic-provider",
+            "in": usage.input_tokens, "out": usage.output_tokens, "swapped": False, "handed_on": False, **fields,
+        })
+
+    async def _offline(
+        self, request: ModelRequest, on_send: Callable[[], None], *, private_session: str, diagnostics: object,
+    ) -> AsyncIterator[ModelReply]:
+        # 问答不得借用构建物理请求，否则会激活构建档案与计量。
+        self.assertIsNone(current_request.get())
+        on_send()
+        task = parse_object(str(request.messages[1]["content"]))
+        step = sum(message["role"] == "assistant" for message in request.messages)
+        reply = self._reply(request.role, step)
+        entry: dict[str, Any] = {
+            "session": private_session, "role": request.role, "step": step, "route": next(self.routes),
+            "question": task.get("本轮用户问题", task.get("完整问题")), "request": request, "usage": reply.usage,
+            "diagnostics": diagnostics,
+        }
+        self.sent.append(entry)
+        if self.before_reply is not None:
+            await self.before_reply(entry)
+        if entry.get("row", True):
+            self.proxy_row(private_session, entry["route"], reply.usage)
+        yield replace(reply, response_id=entry.get("reply_id", str(entry["route"])))
+
+    def audit(self, name: str) -> list[dict[str, Any]]:
+        path = self.channel.path / name
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def assert_settled(self) -> None:
+        self.assertFalse(self.channel.stop_file.exists())
+        self.assertFalse(self.channel.request_slots.held)
+        self.assertFalse(self.channel.active_sessions)
+        self.assertFalse(self.channel.sessions)
+        self.assertFalse(self.channel.receipts)
+        self.assertFalse(self.channel._wire_requests)
+
+    async def _wait_held(self, size: int) -> None:
+        deadline = monotonic() + 8
+        while len(self.channel.request_slots.held) != size:
+            self.assertLess(monotonic(), deadline, self.channel.request_slots.held)
+            await asyncio.sleep(0.05)
+
+    async def test_qa_session_rounds_reuse_one_session_new_question_and_baseline_isolated(self) -> None:
+        async def replay_previous(entry: dict[str, Any]) -> None:
+            if entry["step"] == 1:
+                # 上一轮已结回执原样重复追加，须按已消费路由逐笔核对后忽略。
+                previous = self.sent[-2]
+                self.proxy_row(previous["session"], previous["route"], previous["usage"])
+
+        self.before_reply = replay_previous
+        engine = InquiryEngine(ToolLoop(self.channel), self.reader)
+        question = "合成交易的主体是谁？"
+        for mode in ("wiki", "wiki", "raw"):
+            await engine.answer(InquiryRequest(self.run_id, mode, question), self._emit, asyncio.Event())
+
+        sessions = [entry["session"] for entry in self.sent]
+        self.assertEqual([entry["step"] for entry in self.sent], [0, 1, 2, 0, 1, 2, 0, 1])
+        # 同一题多轮共用逻辑会话，换题（同原句）和原文对照各自隔离。
+        self.assertEqual([len(set(sessions[0:3])), len(set(sessions[3:6])), len(set(sessions[6:8]))], [1, 1, 1])
+        self.assertEqual(len({sessions[0], sessions[3], sessions[6]}), 3)
+        self.assertEqual([entry["role"] for entry in self.sent], ["analyst"] * 6 + ["baseline"] * 2)
+        requests = self.audit("模型请求.jsonl")
+        self.assertEqual(len({row["编号"] for row in requests}), 8)  # 每次物理发送仍是全新唯一编号。
+        self.assertEqual([row["会话摘要"] for row in requests], [bank.session_tag(item) for item in sessions])
+        self.assertEqual([row["轮次"] for row in requests], [1, 2, 3, 1, 2, 3, 1, 2])
+        receipts = self.audit("模型回执.jsonl")
+        self.assertEqual([row["代理"]["route_id"] for row in receipts], list(range(1, 9)))
+        for entry in self.sent:
+            # 逻辑号只在传输关联中出现，不进入模型可见报文。
+            visible = json.dumps([list(entry["request"].messages), list(entry["request"].tools)], ensure_ascii=False)
+            self.assertNotIn(entry["session"], visible)
+        # 与不经渠道的同一脚本相比，消息、工具、流式开关和调用次数完全一致。
+        script = _Script(*((self._reply("analyst", step),) for step in range(3)))
+        await InquiryEngine(ToolLoop(script), self.reader).answer(
+            InquiryRequest(self.run_id, "wiki", question), self._emit, asyncio.Event())
+        self.assertEqual(script.requests, [entry["request"] for entry in self.sent[0:3]])
+        self.assert_settled()
+
+    async def test_qa_session_concurrent_same_question_keeps_each_conversation_separate(self) -> None:
+        barriers = [asyncio.Barrier(2) for _ in range(3)]
+
+        async def together(entry: dict[str, Any]) -> None:
+            await barriers[entry["step"]].wait()
+
+        self.before_reply = together
+        engine = InquiryEngine(ToolLoop(self.channel), self.reader)
+        await asyncio.wait_for(asyncio.gather(*(
+            engine.answer(InquiryRequest(self.run_id, "wiki", "同句并发的主体是谁？"), self._emit, asyncio.Event())
+            for _ in range(2)
+        )), 20)
+        by_session: dict[str, list[int]] = {}
+        for entry in self.sent:
+            by_session.setdefault(entry["session"], []).append(entry["step"])
+        self.assertEqual(sorted(by_session.values()), [[0, 1, 2], [0, 1, 2]])
+        requests = self.audit("模型请求.jsonl")
+        self.assertEqual(len({row["编号"] for row in requests}), 6)
+        self.assertEqual({row["会话摘要"] for row in requests}, {bank.session_tag(item) for item in by_session})
+        self.assert_settled()
+
+    async def test_qa_session_failed_or_cancelled_round_settles_late_and_next_question_is_fresh(self) -> None:
+        for mode in ("failure", "cancel"):
+            with self.subTest(mode=mode):
+                self.sent.clear()
+                stop = asyncio.Event()
+                armed = [True]
+
+                async def interrupt(entry: dict[str, Any]) -> None:
+                    if entry["step"] == 1 and armed[0]:
+                        armed[0] = False
+                        # 网关已读到带本轮响应号的部分帧后才中断；无身份的中断另有用例。
+                        entry["diagnostics"].response_id = str(entry["route"])
+                        if mode == "cancel":
+                            stop.set()
+                            await asyncio.Event().wait()
+                        raise RuntimeFailure("UPSTREAM_ERROR")
+
+                self.before_reply = interrupt
+                engine = InquiryEngine(ToolLoop(self.channel), self.reader)
+                question = "中断后的主体是谁？"
+                with self.assertRaises(RuntimeFailure) as failure:
+                    await asyncio.wait_for(engine.answer(InquiryRequest(self.run_id, "wiki", question), self._emit, stop), 10)
+                self.assertEqual(failure.exception.code, "CANCELLED" if mode == "cancel" else "UPSTREAM_ERROR")
+                lost = self.sent[-1]
+                self.assertEqual([entry["step"] for entry in self.sent], [0, 1])
+                self.assertEqual(self.sent[0]["session"], lost["session"])
+                # 已发出但终态未核实的请求继续占用许可，不能被当成失败重发或被下一题沿用。
+                await self._wait_held(1)
+                self.assertFalse(self.channel.stop_file.exists())
+
+                await engine.answer(InquiryRequest(self.run_id, "wiki", question), self._emit, asyncio.Event())
+                fresh = [entry["session"] for entry in self.sent[2:]]
+                self.assertEqual(len(fresh), 3)
+                self.assertEqual(len(set(fresh)), 1)
+                self.assertNotEqual(fresh[0], lost["session"])
+
+                self.proxy_row(lost["session"], lost["route"], lost["usage"])
+                await self._wait_held(0)
+                late = self.audit("代理终态.jsonl")[-1]
+                self.assertEqual(late["route_id"], lost["route"])
+                self.assertTrue(late["已核实终态"])
+                self.assert_settled()
+
+    async def test_qa_session_conflicting_late_receipt_of_earlier_round_stops_channel(self) -> None:
+        async def conflict(entry: dict[str, Any]) -> None:
+            if entry["step"] == 1:
+                previous = self.sent[-2]
+                self.proxy_row(previous["session"], previous["route"], Usage(8, 4))
+
+        self.before_reply = conflict
+        with self.assertRaises(RuntimeFailure) as failure:
+            await InquiryEngine(ToolLoop(self.channel), self.reader).answer(
+                InquiryRequest(self.run_id, "wiki", "回执冲突时的主体是谁？"), self._emit, asyncio.Event())
+        self.assertEqual(failure.exception.code, "CHANNEL_STOPPED")
+        self.assertEqual([entry["step"] for entry in self.sent], [0, 1])
+        self.assertTrue(self.channel.stop_file.exists())
+        self.assertEqual(len(self.audit("代理冲突.jsonl")), 1)
+        self.assertEqual(len(self.audit("模型回执.jsonl")), 1)
+
+    def _fresh_channel(self) -> None:
+        audit = Path(self.enterContext(TemporaryDirectory())).resolve() / "audit"
+        audit.mkdir()
+        self.channel = bank.PrivateWebChannel(audit)
+        self.sent.clear()
+
+    async def test_qa_session_late_new_route_of_settled_round_cannot_settle_next_round(self) -> None:
+        # 旧轮已结清后又落一个新路由终态，用量与第二轮相同；第二轮自身记录尚未落盘。
+        cases = (("missing", False), ("replayed", True), ("unseen", True))
+        for late_id, drop_reply_id in cases:
+            with self.subTest(late=late_id, drop_reply_id=drop_reply_id):
+                self._fresh_channel()
+
+                async def late_terminal(entry: dict[str, Any], late_id: str = late_id,
+                                        drop_reply_id: bool = drop_reply_id) -> None:
+                    if entry["step"] != 1:
+                        return
+                    previous = self.sent[-2]
+                    response = {"missing": None, "replayed": str(previous["route"]),
+                                "unseen": f"late-{entry['route']}"}[late_id]
+                    self.proxy_row(previous["session"], 900 + entry["route"], entry["usage"], response_id=response)
+                    entry["row"] = False
+                    if drop_reply_id:
+                        entry["reply_id"] = None
+
+                self.before_reply = late_terminal
+                with self.assertRaises(RuntimeFailure) as failure:
+                    await InquiryEngine(ToolLoop(self.channel), self.reader).answer(
+                        InquiryRequest(self.run_id, "wiki", "旧账能否串入下一轮？"), self._emit, asyncio.Event())
+                self.assertEqual(failure.exception.code, "CHANNEL_STOPPED")
+                self.assertEqual([entry["step"] for entry in self.sent], [0, 1])
+                self.assertTrue(self.channel.stop_file.exists())
+                self.assertEqual(len(self.audit("模型回执.jsonl")), 1)
+
+    async def test_qa_session_first_round_without_response_id_isolates_later_rounds(self) -> None:
+        for missing in ("reply", "proxy"):
+            with self.subTest(missing=missing):
+                self._fresh_channel()
+
+                async def drop_first(entry: dict[str, Any], missing: str = missing) -> None:
+                    if entry["step"] != 0:
+                        return
+                    if missing == "reply":
+                        entry["reply_id"] = None
+                    else:
+                        self.proxy_row(entry["session"], entry["route"], entry["usage"], response_id=None)
+                        entry["row"] = False
+
+                self.before_reply = drop_first
+                await InquiryEngine(ToolLoop(self.channel), self.reader).answer(
+                    InquiryRequest(self.run_id, "wiki", "首轮缺号后的主体是谁？"), self._emit, asyncio.Event())
+                sessions = [entry["session"] for entry in self.sent]
+                self.assertEqual([entry["step"] for entry in self.sent], [0, 1, 2])
+                # 首轮无法稳定关联时，后续轮按原逐笔新会话隔离，仍正常完成。
+                self.assertEqual(len(set(sessions)), 3)
+                requests = self.audit("模型请求.jsonl")
+                self.assertEqual([row["会话摘要"] for row in requests], [bank.session_tag(item) for item in sessions])
+                self.assertEqual([row["轮次"] for row in requests], [1, 2, 3])
+                self.assertEqual(len(self.audit("模型回执.jsonl")), 3)
+                self.assert_settled()
+
+    async def _lose_second_round(self, *, identity: bool, cancel: bool = False,
+                                 http_status: int | None = None) -> dict[str, Any]:
+        """第二轮复用会话在途时中断，返回仍占许可、待核终态的那笔发送。"""
+        stop = asyncio.Event()
+
+        async def interrupt(entry: dict[str, Any]) -> None:
+            if entry["step"] != 1:
+                return
+            if identity:
+                entry["diagnostics"].response_id = str(entry["route"])
+            if http_status is not None:
+                entry["diagnostics"].http_status = http_status
+            if cancel:
+                stop.set()
+                await asyncio.Event().wait()
+            raise RuntimeFailure("UPSTREAM_ERROR")
+
+        self.before_reply = interrupt
+        with self.assertRaises(RuntimeFailure) as failure:
+            await asyncio.wait_for(InquiryEngine(ToolLoop(self.channel), self.reader).answer(
+                InquiryRequest(self.run_id, "wiki", "中断后迟到终态归谁？"), self._emit, stop), 10)
+        self.assertEqual(failure.exception.code, "CANCELLED" if cancel else "UPSTREAM_ERROR")
+        self.assertEqual([entry["step"] for entry in self.sent], [0, 1])
+        self.assertEqual(self.sent[0]["session"], self.sent[1]["session"])
+        await self._wait_held(1)
+        return self.sent[1]
+
+    async def test_qa_session_interrupted_round_without_identity_keeps_late_terminal_pending(self) -> None:
+        for cancel in (False, True):
+            for late in ("own", "unseen", "missing"):
+                with self.subTest(cancel=cancel, late=late):
+                    self._fresh_channel()
+                    lost = await self._lose_second_round(identity=False, cancel=cancel)
+                    route = lost["route"] if late == "own" else 900 + lost["route"]
+                    response = {"own": str(lost["route"]), "unseen": f"late-{route}", "missing": None}[late]
+                    self.proxy_row(lost["session"], route, lost["usage"], response_id=response)
+                    self.channel.collect()
+                    await asyncio.sleep(0.3)  # 迟到扫描也不得据此释放。
+                    self.assertEqual(len(self.channel.request_slots.held), 1)
+                    self.assertFalse(self.channel.stop_file.exists())
+                    self.assertFalse((self.channel.path / "代理终态.jsonl").exists())
+
+    async def test_qa_session_interrupted_round_with_identity_rejects_old_or_unproven_late_terminal(self) -> None:
+        cases = ("unseen", "replayed", "failed_replayed", "failed_missing", "failed_own")
+        for late in cases:
+            with self.subTest(late=late):
+                self._fresh_channel()
+                lost = await self._lose_second_round(identity=True)
+                previous = str(self.sent[0]["route"])
+                own = late == "failed_own"
+                route = lost["route"] if own else 900 + lost["route"]
+                response = {"unseen": f"late-{route}", "replayed": previous, "failed_replayed": previous,
+                            "failed_missing": None, "failed_own": str(lost["route"])}[late]
+                status = {"status": 422, "served": None} if late.startswith("failed") else {}
+                self.proxy_row(lost["session"], route, lost["usage"], response_id=response, **status)
+                self.channel.collect()
+                self.assertFalse((self.channel.path / "代理终态.jsonl").exists())
+                failures = ([row for row in self.audit("代理失败.jsonl")]
+                            if (self.channel.path / "代理失败.jsonl").exists() else [])
+                if late in ("unseen", "replayed", "failed_replayed"):
+                    # 旧号或异号先判后写：直接停发，不留已核实失败。
+                    self.assertTrue(self.channel.stop_file.exists())
+                    self.assertEqual(len(self.audit("代理冲突.jsonl")), 1)
+                    self.assertFalse(any(row.get("已核实终态") for row in failures))
+                elif late == "failed_missing":
+                    # 本笔已读到响应号，无号失败不能证明属于本笔，保留待核。
+                    self.assertFalse(self.channel.stop_file.exists())
+                    self.assertEqual(len(self.channel.request_slots.held), 1)
+                    self.assertEqual(len(failures), 1)
+                    self.assertFalse(failures[0].get("已核实终态"))
+                else:
+                    # 同号的正常失败有明确来源，照常收尾并归还许可。
+                    self.assertFalse(self.channel.stop_file.exists())
+                    self.assertEqual(len(failures), 1)
+                    self.assertTrue(failures[0]["已核实终态"])
+                    await self._wait_held(0)
+                    self.assert_settled()
+
+    async def test_qa_session_late_422_without_ids_on_both_sides_stays_pending(self) -> None:
+        # 本笔与迟到记录都无响应号，仅 HTTP 状态相同，不能排除旧轮额外路由。
+        for own_route in (True, False):
+            with self.subTest(own_route=own_route):
+                self._fresh_channel()
+                lost = await self._lose_second_round(identity=False, http_status=422)
+                route = lost["route"] if own_route else 900 + lost["route"]
+                self.proxy_row(lost["session"], route, lost["usage"], response_id=None, status=422, served=None)
+                self.channel.collect()
+                await asyncio.sleep(0.3)
+                self.assertFalse(self.channel.stop_file.exists())
+                self.assertEqual(len(self.channel.request_slots.held), 1)
+                failures = self.audit("代理失败.jsonl")
+                self.assertEqual(len(failures), 1)
+                self.assertFalse(failures[0].get("已核实终态"))
+                self.assertFalse((self.channel.path / "代理终态.jsonl").exists())
+
+    async def test_qa_session_early_failure_record_is_not_confirmed_before_transport_ends(self) -> None:
+        self._fresh_channel()
+        stop = asyncio.Event()
+
+        async def early_failure(entry: dict[str, Any]) -> None:
+            if entry["step"] != 1:
+                return
+            diagnostics = entry["diagnostics"]
+            diagnostics.response_id = str(entry["route"])
+            # 传输尚未结束时先落同号失败记录，不能先写已核实。
+            self.proxy_row(entry["session"], entry["route"], entry["usage"], response_id=str(entry["route"]),
+                           status=422, served=None)
+            self.channel.collect()
+            # 传输内断言会被异常收尾吞掉，故只记录结果，由外层核对。
+            entry["confirmed_early"] = str(entry["route"]) in self.channel._used_routes
+            # 随后读到不同编号的帧，本笔实际响应号已不可靠。
+            diagnostics.response_id = None
+            diagnostics.response_conflict = True
+            raise RuntimeFailure("UPSTREAM_ERROR")
+
+        self.before_reply = early_failure
+        with self.assertRaises(RuntimeFailure) as failure:
+            await InquiryEngine(ToolLoop(self.channel), self.reader).answer(
+                InquiryRequest(self.run_id, "wiki", "提前失败记录归谁？"), self._emit, stop)
+        self.assertEqual(failure.exception.code, "UPSTREAM_ERROR")
+        self.assertFalse(self.sent[1]["confirmed_early"])
+        await self._wait_held(1)
+        await asyncio.sleep(0.3)
+        self.assertEqual(len(self.channel.request_slots.held), 1)
+        self.assertFalse(self.channel.stop_file.exists())
+        failures = self.audit("代理失败.jsonl")
+        self.assertEqual(len(failures), 1)
+        self.assertFalse(any(row.get("已核实终态") for row in failures))
+
+    async def _wait_until(self, predicate: Callable[[], bool]) -> None:
+        deadline = monotonic() + 8
+        while not predicate():
+            self.assertLess(monotonic(), deadline)
+            await asyncio.sleep(0.05)
+
+    def _write_cross(self, entry: dict[str, Any], *, failure_first: bool, success_id: bool = True) -> None:
+        """同一请求写入同号 422（新路由）与 200（本路由）两条终态，顺序可调。"""
+        own = str(entry["route"])
+
+        def failed() -> None:
+            self.proxy_row(entry["session"], 900 + entry["route"], entry["usage"], response_id=own,
+                           status=422, served=None)
+
+        def succeeded() -> None:
+            self.proxy_row(entry["session"], entry["route"], entry["usage"], response_id=own if success_id else None)
+
+        for write in ((failed, succeeded) if failure_first else (succeeded, failed)):
+            write()
+
+    def assert_unconfirmed(self) -> None:
+        self.assertFalse((self.channel.path / "代理终态.jsonl").exists())
+        if (self.channel.path / "代理失败.jsonl").exists():
+            self.assertFalse(any(row.get("已核实终态") for row in self.audit("代理失败.jsonl")))
+
+    async def test_qa_session_in_flight_same_id_failure_and_success_never_settle_either(self) -> None:
+        for failure_first in (True, False):
+            for cancel in (False, True):
+                with self.subTest(failure_first=failure_first, cancel=cancel):
+                    self._fresh_channel()
+                    stop = asyncio.Event()
+
+                    async def cross(entry: dict[str, Any], failure_first: bool = failure_first,
+                                    cancel: bool = cancel, stop: asyncio.Event = stop) -> None:
+                        if entry["step"] != 1:
+                            return
+                        entry["diagnostics"].response_id = str(entry["route"])
+                        self._write_cross(entry, failure_first=failure_first)
+                        self.channel.collect()  # 收流途中两条候选都已到达，均不得先结。
+                        if cancel:
+                            stop.set()
+                            await asyncio.Event().wait()
+                        raise RuntimeFailure("UPSTREAM_ERROR")
+
+                    self.before_reply = cross
+                    with self.assertRaises(RuntimeFailure):
+                        await asyncio.wait_for(InquiryEngine(ToolLoop(self.channel), self.reader).answer(
+                            InquiryRequest(self.run_id, "wiki", "同号交叉终态归谁？"), self._emit, stop), 10)
+                    await self._wait_until(self.channel.stop_file.exists)
+                    self.assert_unconfirmed()
+
+    async def test_qa_session_pending_batch_with_two_terminals_stops_without_confirming(self) -> None:
+        for success_id in (True, False):
+            for failure_first in (True, False):
+                with self.subTest(success_id=success_id, failure_first=failure_first):
+                    self._fresh_channel()
+                    lost = await self._lose_second_round(identity=True)
+                    self._write_cross(lost, failure_first=failure_first, success_id=success_id)
+                    with self.assertRaises(RuntimeFailure):
+                        self.channel.collect()
+                    self.assertTrue(self.channel.stop_file.exists())
+                    self.assert_unconfirmed()
+
+    async def test_qa_session_exact_duplicate_failure_counts_once_including_relay(self) -> None:
+        for timing in ("in_flight", "pending", "relay"):
+            with self.subTest(timing=timing):
+                self._fresh_channel()
+                status = 502 if timing == "relay" else 422
+
+                def final(entry: dict[str, Any], status: int = status) -> None:
+                    self.proxy_row(entry["session"], entry["route"], entry["usage"], response_id=str(entry["route"]),
+                                   status=status, served=None)
+
+                if timing == "in_flight":
+                    async def twice(entry: dict[str, Any]) -> None:
+                        if entry["step"] != 1:
+                            return
+                        entry["diagnostics"].response_id = str(entry["route"])
+                        final(entry)
+                        final(entry)
+                        self.channel.collect()
+                        raise RuntimeFailure("UPSTREAM_ERROR")
+
+                    self.before_reply = twice
+                    with self.assertRaises(RuntimeFailure) as failure:
+                        await InquiryEngine(ToolLoop(self.channel), self.reader).answer(
+                            InquiryRequest(self.run_id, "wiki", "重复失败只认一次吗？"), self._emit, asyncio.Event())
+                    self.assertEqual(failure.exception.code, "UPSTREAM_ERROR")
+                    lost = self.sent[1]
+                else:
+                    lost = await self._lose_second_round(identity=True)
+                    if timing == "relay":
+                        # 同端点中转：先报暂态转交，再报同路由同号的最终失败，并精确重复一次。
+                        self.proxy_row(lost["session"], lost["route"], lost["usage"], response_id=str(lost["route"]),
+                                       status=502, served=None, handed_on=True)
+                    final(lost)
+                    final(lost)
+                    self.channel.collect()
+                await self._wait_held(0)
+                failures = self.audit("代理失败.jsonl")
+                self.assertEqual(len(failures), 1)
+                self.assertTrue(failures[0]["已核实终态"])
+                self.assertEqual(failures[0]["route_id"], lost["route"])
+                # 结清后再来一次精确重复，只按已消费路由忽略。
+                final(lost)
+                self.channel.collect()
+                self.assertEqual(len(self.audit("代理失败.jsonl")), 1)
+                self.assert_settled()
+                self.assertFalse(self.channel.pending_retries)

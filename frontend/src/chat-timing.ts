@@ -7,6 +7,11 @@ export type ClockView = {
   row: HTMLElement
   first: HTMLElement
   total: HTMLElement
+  firstItem?: HTMLElement
+  firstLabel?: HTMLElement
+  totalItem?: HTMLElement
+  totalLabel?: HTMLElement
+  serverElapsed?: number | null
   /** 正文与终态的可见性各自取对应元素。 */
   body: HTMLElement | null
   end: HTMLElement | null
@@ -14,7 +19,14 @@ export type ClockView = {
 
 const empty: Readings = { first: null, total: null }
 const valid = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
-const seconds = (value: number | null) => value === null ? '未采集' : (value / 1000).toFixed(2) + ' 秒'
+const seconds = (value: number) => (value / 1000).toFixed(2) + ' 秒'
+const setMetric = (item: HTMLElement | undefined, labelEl: HTMLElement | undefined, valueEl: HTMLElement, label: string, value: string | null) => {
+  const show = value !== null
+  if (item) { item.hidden = !show; if (item.style) item.style.display = show ? '' : 'none' }
+  const p = show ? label : '', t = show ? value : ''
+  if (labelEl && labelEl.textContent !== p) labelEl.textContent = p
+  if (valueEl.textContent !== t) valueEl.textContent = t
+}
 
 export class AnswerTiming {
   private first: Readings['first']
@@ -38,7 +50,7 @@ export class AnswerTiming {
       const stored = sessionStorage.getItem(AnswerTiming.key(chat, stream))
       const value = stored ? JSON.parse(stored) as Partial<Readings> | null : null
       return new AnswerTiming(null, {
-        first: valid(value?.first) || value?.first === 'no-text' ? value.first : null,
+        first: valid(value?.first) ? value.first : null,
         total: valid(value?.total) ? value.total : null,
       })
     } catch {
@@ -79,22 +91,24 @@ export class AnswerTiming {
   }
 
   update(view: ClockView, active: boolean) {
-    const first = this.first === 'no-text' ? '无正文' : this.first === null && active && this.startedAt !== null ? '等待正文' : seconds(this.first)
-    const elapsed = active && this.startedAt !== null ? performance.now() - this.startedAt : this.total
-    if (view.first.textContent !== first) view.first.textContent = first
-    const total = seconds(elapsed)
-    if (view.total.textContent !== total) view.total.textContent = total
+    const first = this.first === 'no-text' ? '无正文' : this.first !== null ? seconds(this.first) : active && this.startedAt !== null ? '等待正文' : null
+    setMetric(view.firstItem, view.firstLabel, view.first, '首段响应 ', first)
+    const server = valid(view.serverElapsed) ? view.serverElapsed : null
+    let label = '总耗时 ', total: string | null = null
+    if (active) total = this.startedAt !== null ? seconds(performance.now() - this.startedAt) : '计时中'
+    else if (this.total !== null) total = seconds(this.total)
+    else if (server !== null) { label = '后端耗时 '; total = seconds(server) }
+    setMetric(view.totalItem, view.totalLabel, view.total, label, total)
   }
 }
 
-export function clockView(timing: AnswerTiming, active: boolean, tokens: number | null, body: HTMLElement | null, end: HTMLElement | null) {
-  const first = node('b')
-  const total = node('b')
+export function clockView(timing: AnswerTiming, active: boolean, tokens: number | null, body: HTMLElement | null, end: HTMLElement | null, serverElapsed: number | null | undefined = null) {
+  const firstLabel = node('bdi'), first = node('b'), firstItem = node('span', '', firstLabel, first)
+  const totalLabel = node('bdi'), total = node('b'), totalItem = node('span', '', totalLabel, total)
   const usage = active ? '词元待返回' : tokens === null ? '词元未返回' : tokens.toLocaleString('zh-CN') + ' 词元'
-  const row = node('p', 'muted answer-metrics answer-clock',
-    node('span', '', '首段响应 ', first), node('span', '', '总耗时 ', total), node('span', 'answer-usage', usage))
-  row.title = '从本次操作到正文或结束状态可见的浏览器耗时。词元为本次执行返回的总量。'
-  const view = { row, first, total, body, end }
+  const row = node('p', 'muted answer-metrics answer-clock', firstItem, totalItem, node('span', 'answer-usage', usage))
+  row.title = '浏览器可见耗时；无浏览器总耗时时标注后端耗时。词元为本次执行返回的总量。'
+  const view: ClockView = { row, first, total, firstItem, firstLabel, totalItem, totalLabel, serverElapsed: valid(serverElapsed) ? serverElapsed : null, body, end }
   timing.update(view, active)
   return view
 }

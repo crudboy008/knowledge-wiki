@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TypedDict
 from unittest.mock import patch
@@ -141,6 +142,20 @@ class PlanTests(unittest.TestCase):
 
 
 class BuildGraphTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_graph_caps_106_active_batch_nodes_at_five(self) -> None:
+        prepared = _prepared()
+        batch_ids = tuple(f"b{number:04d}" for number in range(1, 107))
+        run = replace(prepared, batches=tuple(replace(prepared.batches[0], batch_id=batch) for batch in batch_ids))
+        worker = _Worker(failures=(("extractor", batch_ids[48], 1),))
+        graph = BuildGraph(ToolLoop(_Planner(_raw(_steps(batch_ids)))), batch_parallelism=5,
+                           subscription_metered=True)
+        result = await graph.run(run, worker, _Events().emit, asyncio.Event())
+        self.assertEqual(result.status, "candidate")
+        self.assertEqual(worker.peak, 5)
+        self.assertEqual(len(result.analyzed), 106)
+        self.assertIn(("extractor", batch_ids[48], 2), worker.order)
+        self.assertEqual(len(worker.order), 215)
+
     async def test_real_graph_follows_exact_model_order_and_count(self) -> None:
         for size, extract_indexes, analyze_indexes in (
             (16, (0, 1, 2), (2, 0, 1)), (16, (2, 1, 0), (1, 2, 0)), (64, (0,), (0,)),
@@ -607,11 +622,15 @@ class BuildGraphTests(unittest.IsolatedAsyncioTestCase):
                 worker = _Worker(failures=((agent, None, 1),))
                 events = _Events()
                 result = await BuildGraph(ToolLoop(_Planner(raw))).run(run, worker, events.emit, asyncio.Event())
-                self.assertEqual(result.status, "candidate" if agent == "resolver" else "incomplete")
+                self.assertEqual(result.status, "failed" if agent == "resolver" else "incomplete")
                 errors = tuple(e.message for e in events if e.agent == agent and "执行失败" in e.message)
                 self.assertEqual(len(errors), 1)
-                self.assertEqual(result.failures, errors if agent == "organizer" else ())
-                self.assertEqual(result.warnings, errors if agent == "resolver" else ())
+                self.assertEqual(result.failures, errors)
+                self.assertEqual(result.warnings, ())
+                if agent == "resolver":
+                    self.assertEqual(result.analyzed, ())
+                    self.assertEqual(worker.order, extract_and_resolve)
+                    continue
                 self.assertEqual(worker.calls[-1].failures, result.warnings)
                 self.assertEqual(result.analyzed, batches)
                 self.assertEqual(worker.order, [

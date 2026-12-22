@@ -19,8 +19,9 @@ from .files import (
 )
 from .inquiry_answer import InquiryText
 from .limits import ROLE_LIMITS
-from .loop import RequestRecord, ToolLoop
+from .loop import InquiryCheckpoint, RequestRecord, ToolLoop
 from .protocol import JsonObject, RuntimeFailure, Scope, tool_content
+from .prompts import product
 
 _WIKI = """你是一名知识库问答助手。你唯一的知识来源是随附的只读知识库。
 你读的每一行都要付费，所以请按知识库的布局来阅读。
@@ -43,11 +44,17 @@ _RAW = """你是一名尽职调查分析师智能体。你唯一的知识来源�
 如果文档无法回答这个问题，先明确说“资料室中没有该信息”，再指出需要什么文档。绝不要猜测。
 安静地工作，得到答案后只回复一次。保持简洁，用几句话加上引用。"""
 _CITATIONS = "用中文回答。引用时，把读取结果中对应的可用证据编号原样放在方括号内，每个编号单独一对。"
-_WIKI_MOUNT = """只读知识库。_index.md（知识库索引）开头是一张说明从哪里开始的地图。
-知识库按主题组织，节点是 entities/（主体）下的文件，每个实体、合同或文档部分各有一个文件，旁边还有按文档分别存放的 relations/（关系）、metrics/（指标）和 open_questions/（待解疑问），以本版目录回执为准。
-长节点以“现状概览”一节开头，escalations.md（重点风险）以按重要性排序的风险信号摘要开头，_schema.md（结构规范）解释布局。先读文件开头，再只读你需要的章节。
+_WIKI_MOUNT_START = "只读知识库。_index.md（知识库索引）开头是一张说明从哪里开始的地图。"
+_WIKI_MOUNT_END = """长节点以“现状概览”一节开头，escalations.md（重点风险）以按重要性排序的风险信号摘要开头，_schema.md（结构规范）解释布局。先读文件开头，再只读你需要的章节。
 事实附有 [source | as-of]（来源与截至日期）出处信息，请引用它。如果知识库没有答案，就说“知识库中没有该信息”，并指出所需的文档。
 通过工具访问本版已发布的文件。read_lines（按行读取）使用索引入口或工具返回的页面编号作 target（资源编号）。list_pages（知识目录）列出已发布页。search（检索）省略 target（资源编号）时查全库，传页面编号时只查该页。scope（范围）使用 wiki（知识范围）。"""
+_WIKI_MOUNT = (
+    f"{_WIKI_MOUNT_START}\n"
+    "知识库按主题组织，节点是 entities/（主体）下的文件，每个实体、合同或文档部分各有一个文件，"
+    "旁边还有按文档分别存放的 relations/（关系）、metrics/（指标）和 open_questions/（待解疑问），以本版目录回执为准。\n"
+    f"{_WIKI_MOUNT_END}"
+)
+_PRODUCT_WIKI_MOUNT = product.WIKI_MOUNT
 _RAW_MOUNT = """本版已导入的只读交易资料室文档以中文标准文本提供，长文档分段读取。搜索这些文档，阅读你需要的段落，并引用来源文件。如果文档没有答案，就说“资料室中没有该信息”。绝不要猜测。
 search（检索）返回匹配文档、命中位置和可读行段，list_docs（原文目录）返回授权文档和分段。search（检索）和 read_lines（按行读取）使用工具返回的资料编号作 target（资源编号）。按行读取一次填写同一授权区间的起止行。scope（范围）使用 raw（原文范围）。"""
 
@@ -239,29 +246,32 @@ class InquiryEngine:
         context: RuntimeContext, checkpoint: Callable[[], None],
     ) -> InquiryResult:
         checkpoint()
+        general_materials = self._loop.general_materials
         try:
             if request.mode == "wiki":
                 pages = await asyncio.to_thread(self._reader.read_inquiry_pages, request.run_id)
                 entry = next(item for item in pages if item.is_index)
                 task: JsonObject = {
                     "本轮用户问题": request.question,
-                    "只读挂载说明": _WIKI_MOUNT,
+                    "只读挂载说明": _PRODUCT_WIKI_MOUNT if general_materials else _WIKI_MOUNT,
                     "本版目录入口": {"页面编号": entry.page.page_id, "标题": entry.page.title,
                                      "文件名": entry.path.removeprefix("wiki/"),
                                      "总行数": len(entry.page.markdown.splitlines())},
                 }
                 tools = _InquiryTools(context, pages=pages, progress=request.progress)
                 history = bounded_history(request.history)
-                prompt = f"{_WIKI}\n{_CITATIONS}"
+                prompt = product.WIKI_SYSTEM if general_materials else f"{_WIKI}\n{_CITATIONS}"
                 if history:
                     task["历史用户提问"] = [turn.question for turn in history]
                     tools.may_rephrase = True
-                    prompt = f"{prompt}\n{_FOLLOW_UP}"
+                    follow_up = product.WIKI_FOLLOW_UP if general_materials else _FOLLOW_UP
+                    prompt = f"{prompt}\n{follow_up}"
             else:
-                task = {"完整问题": request.question, "只读挂载说明": _RAW_MOUNT}
+                mount = product.RAW_MOUNT if general_materials else _RAW_MOUNT
+                task = {"完整问题": request.question, "只读挂载说明": mount}
                 documents = await asyncio.to_thread(self._reader.read_inquiry_documents, request.run_id)
                 tools = _InquiryTools(context, documents=documents)
-                prompt = f"{_RAW}\n{_CITATIONS}"
+                prompt = product.RAW_SYSTEM if general_materials else f"{_RAW}\n{_CITATIONS}"
         except BuildError:
             raise RuntimeFailure("TOOL_ERROR") from None
         checkpoint()
@@ -269,6 +279,8 @@ class InquiryEngine:
         async def verify_citations(ids: tuple[str, ...]) -> tuple[Evidence, ...]:
             return await self._citations(request.run_id, ids, tools, checkpoint)
 
+        if self._loop.generic_recovery and request.progress.checkpoint is None:
+            request.progress.checkpoint = InquiryCheckpoint()
         terminal = InquiryText(emit, checkpoint, verify_citations, preview=request.progress.preview)
         observer = request.progress.observer
 
@@ -279,6 +291,7 @@ class InquiryEngine:
         attempt = await self._loop.run_tools(tools, system=prompt, task=tool_content(task),
                                              stop=stop, inquiry_text=terminal,
                                              inquiry_id=request.progress.request_id,
+                                             inquiry_checkpoint=request.progress.checkpoint,
                                              inquiry_observer=observe if observer is not None else None)
         checkpoint()
         parsed = terminal.result

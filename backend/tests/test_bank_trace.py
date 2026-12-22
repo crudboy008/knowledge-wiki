@@ -12,7 +12,7 @@ from backend.tests.test_inquiry_runtime import _call, _frames, _Script, _wiki_re
 from backend.wiki.application.chat_service import ChatService
 from backend.wiki.application.inquiry_port import InquiryIdentity
 from backend.wiki.application.material_intake import MaterialIntake
-from backend.wiki.domain.materials import BuildSelection, BuiltinSample, SourceInput
+from backend.wiki.domain.materials import BuildError, BuildSelection, BuiltinSample, SourceInput
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
 from backend.wiki.infrastructure.version_reader import VersionReader
 from backend.wiki.runtime.inquiry import InquiryEngine
@@ -234,10 +234,15 @@ class BankTraceTest(unittest.IsolatedAsyncioTestCase):
         raw1 = service.compare(chat1, 1, "compare1")["raw"]
         assert raw1 is not None
         self.assertEqual((await outcome(chat1, raw1["stream_id"]))["status"], "failed")
-        raw2 = service.compare(chat1, 1, "compare2")["raw"]
+        with self.assertRaises(BuildError) as missing_predecessor:
+            service.compare(chat1, 1, "compare2")
+        self.assertEqual(missing_predecessor.exception.code, "STATE_CHANGED")
+        raw2 = service.compare(chat1, 1, "compare2", retry_stream=raw1["stream_id"])["raw"]
         assert raw2 is not None
         raw_reply = await outcome(chat1, raw2["stream_id"])
         self.assertEqual(raw_reply["status"], "done")
+        self.assertNotEqual(raw2["stream_id"], raw1["stream_id"])
+        self.assertEqual((await outcome(chat1, raw1["stream_id"]))["status"], "failed")
         raw_root = self.root / "问答查读" / "QA-001" / "1" / "raw"
         self.assertEqual({path.stem for path in raw_root.glob("*.jsonl")}, {raw1["stream_id"], raw2["stream_id"]})
 

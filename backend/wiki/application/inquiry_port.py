@@ -1,12 +1,17 @@
 """一次只读问答的边界。模型执行只接收本侧可见信息，服务统一提交终态。"""
 
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypeAlias, TypedDict
 from uuid import uuid4
 
 from .reader import Evidence
+
+if TYPE_CHECKING:
+    from ..runtime.loop import InquiryCheckpoint
 
 Mode = Literal["wiki", "raw"]  # 知识侧、原文侧。
 InquiryObserver: TypeAlias = Callable[[str, dict[str, object]], None]  # 单次执行的只读诊断事件出口。
@@ -61,6 +66,7 @@ class InquiryProgress:
 
     request_id: str = field(default_factory=lambda: uuid4().hex)  # 关联本次工具诊断与终态错误。
     resolved_question: str | None = None  # 首次成功查读时已接收的补全，失败或停止也能用于对照。
+    checkpoint: InquiryCheckpoint | None = field(default=None, repr=False, compare=False)  # 实例内的问答查读断点。
     observer: InquiryObserver | None = field(default=None, repr=False, compare=False)  # 仅本次执行的诊断回调。
     preview: Callable[[str | None], Awaitable[None]] | None = field(default=None, repr=False, compare=False)  # 临时普通正文，空值清除。
 

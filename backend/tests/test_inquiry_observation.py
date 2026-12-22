@@ -240,7 +240,9 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
                         InquiryRequest(self.run_id, "wiki", "本轮用户问题", progress=InquiryProgress(observer=self.observe)),
                         self.emit, asyncio.Event(),
                     )
-                self.assertEqual(failed.exception.code, "UPSTREAM_ERROR")
+                expected_code = "UPSTREAM_ERROR" if before_send else "UPSTREAM_TIMEOUT"
+                self.assertEqual(failed.exception.code, expected_code)
+                self.assertEqual(len(model.requests), int(not before_send))
                 if before_send:
                     self.assertEqual(self.events, [])
                 else:
@@ -367,7 +369,7 @@ class InquiryObservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.turn(chat, 1)["wiki"], wiki)
         with patch("backend.wiki.application.inquiry_observation.InquiryCapture.record",
                    side_effect=OSError("模拟临时投影失败")):
-            retry = service.compare(chat, 1, "raw2")["raw"]
+            retry = service.compare(chat, 1, "raw2", retry_stream=raw_stream)["raw"]
             assert retry is not None
             self.assertNotEqual(retry["stream_id"], raw_stream)
             retried = await terminal(retry["stream_id"])

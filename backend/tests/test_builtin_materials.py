@@ -10,12 +10,12 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from backend.tests.test_one_entry import create_fixture_app
 from backend.tests.release_fixture import prepare_release
 from backend.wiki.application.build_service import BuildService
 from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import BuildSelection, BuiltinSample, PreparedRun, SourceInput, digest
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
-from backend.wiki.main import create_app
 from backend.wiki.runtime.build_graph import BuildGraph
 
 
@@ -39,7 +39,7 @@ class BuiltinReviewTest(unittest.TestCase):
             patch.object(BuildGraph, "check_manifest", autospec=True, side_effect=BuildGraph.check_manifest) as preflight,
         ):
             os.environ.pop("WIKI_BATCH_CHARS", None)
-            with TestClient(create_app(data_dir=Path(directory), sample_root=_SAMPLES)) as client:
+            with TestClient(create_fixture_app(data_dir=Path(directory), sample_root=_SAMPLES)) as client:
                 sample = next(row for row in client.get("/api/v1/samples").json() if row["sample_id"] == "review10")
                 self.assertEqual(sample["name"], "十份中文短版 · 并购与财务（含两份模拟资料）")
                 self.assertEqual([item["sha256"] for item in sample["documents"]], [row["chinese"]["sha256"] for row in rows])
@@ -90,7 +90,7 @@ class BuiltinReviewTest(unittest.TestCase):
                 patch("backend.wiki.main.project_key", return_value="synthetic-offline"),
                 patch.object(BuildService, "_build", return_value=None),
                 patch.object(BuildGraph, "check_manifest", autospec=True, side_effect=BuildGraph.check_manifest) as preflight,
-                TestClient(create_app(data_dir=Path(directory), sample_root=Path(directory) / "absent")) as client,
+                TestClient(create_fixture_app(data_dir=Path(directory), sample_root=Path(directory) / "absent")) as client,
             ):
                 response = client.post("/api/v1/runs", headers={"Idempotency-Key": "configuration"}, files=files)
                 self.assertEqual(response.status_code, 202, response.text)
@@ -107,7 +107,7 @@ class BuiltinReviewTest(unittest.TestCase):
                     TemporaryDirectory() as directory,
                     patch.dict(os.environ, {"WIKI_BATCH_CHARS": invalid}),
                     self.assertRaisesRegex(ValueError, "WIKI_BATCH_CHARS.*正整数"),
-                    TestClient(create_app(data_dir=Path(directory), sample_root=Path(directory) / "absent")),
+                    TestClient(create_fixture_app(data_dir=Path(directory), sample_root=Path(directory) / "absent")),
                 ):
                     self.fail("错误的字符软目标应在启动时拒绝。")
 
@@ -143,7 +143,7 @@ class BuiltinReviewTest(unittest.TestCase):
                     if state == "清单摘要不符":
                         (root / _MANIFEST).parent.mkdir(parents=True)
                         (root / _MANIFEST).write_bytes(b'{"documents":[]}')
-                    with TestClient(create_app(data_dir=data, sample_root=root)) as client:
+                    with TestClient(create_fixture_app(data_dir=data, sample_root=root)) as client:
                         self.assertEqual([item["sample_id"] for item in client.get("/api/v1/samples").json()],
                                          ["demo", "excerpts"])
                         self.assertEqual(len(client.get("/api/v1/archives").json()), 1)

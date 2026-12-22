@@ -4,12 +4,13 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.tests.test_one_entry import create_fixture_app
 from backend.tests.release_fixture import prepare_release
 from backend.wiki.api.library_routes import library_router
 from backend.wiki.api.material_routes import material_router
@@ -17,7 +18,6 @@ from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import DEFAULT_LIBRARY_ID, BuildSelection, BuiltinSample, SourceInput
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
 from backend.wiki.infrastructure.library_repository import LibraryRepository
-from backend.wiki.main import create_app
 
 
 def _intake(store: KnowledgeStore) -> MaterialIntake:
@@ -126,13 +126,13 @@ class LibraryTest(unittest.TestCase):
             runs = "/api/v1/runs"
             chats = "/api/v1/chats"
             with patch("backend.wiki.main.project_key", return_value=None):
-                app = create_app(data_dir=root, sample_root=root / "samples")
+                app = create_fixture_app(data_dir=root, sample_root=root / "samples")
                 with TestClient(app) as client:
                     prior, = client.get(libraries).json()
                     self.assertEqual(prior["run_ids"], [old_run])
                     self.assertEqual(prior["current_run_id"], old_run)
                     self.assertIsNone(prior["evaluation_run_id"])
-                    headers = {"Idempotency-Key": "existing-chat"}
+                    headers = {"Idempotency-Key": "existing-chat", "X-Wiki-Instance": cast(FastAPI, client.app).state.wiki_instance}
                     payload = {"run_id": old_run}
                     response = client.post(chats, headers=headers, json=payload)
                     self.assertEqual(response.status_code, 201)

@@ -23,6 +23,8 @@ class _ChatRoute(APIRoute):
 
         async def handle(request: Request) -> Response:
             try:
+                if request.method == 'POST':
+                    _instance(request)
                 return await route(request)
             except BuildError as error:
                 return _error_response(error)
@@ -62,9 +64,25 @@ def _text(body: dict[str, object], field: str) -> str:
     return value
 
 
+def _instance(request: Request) -> None:
+    instances = request.headers.getlist("X-Wiki-Instance")
+    expected = getattr(request.app.state, "wiki_instance", None)
+    if len(instances) != 1 or not expected or instances[0] != expected:
+        raise BuildError(409, "STATE_CHANGED", "服务实例已变更，请重新打开会话。", ("X-Wiki-Instance",))
+
+
+def _retry_stream(request: Request) -> str | None:
+    streams = request.headers.getlist("X-Wiki-Retry-Stream")
+    if not streams:
+        return None
+    if len(streams) != 1 or not streams[0].strip() or "," in streams[0]:
+        raise BuildError(422, "INVALID_INPUT", "请提供一个待重试的原文流编号。", ("X-Wiki-Retry-Stream",))
+    return streams[0]
+
+
 def _key(request: Request) -> str:
     keys = request.headers.getlist("Idempotency-Key")
-    if len(keys) != 1 or not keys[0].strip():
+    if len(keys) != 1 or not keys[0].strip() or "," in keys[0]:
         raise BuildError(422, "INVALID_INPUT", "请提供一个动作去重键。", ("Idempotency-Key",))
     return keys[0]
 
@@ -127,9 +145,7 @@ def chat_router(
     @router.post("/{chat_id}/turns", status_code=202)
     async def ask(chat_id: str, request: Request) -> JSONResponse:
         question = _text(await _object(request), "question")
-        if check_model is not None:
-            check_model()
-        return JSONResponse(getter().ask(chat_id, question, _key(request)), status_code=202)
+        return JSONResponse(getter().ask(chat_id, question, _key(request), check_model=check_model), status_code=202)
 
     @router.get("/{chat_id}/turns/{turn_no}")
     def turn(chat_id: str, turn_no: _TurnNo) -> JSONResponse:
@@ -139,9 +155,8 @@ def chat_router(
     async def compare(chat_id: str, turn_no: _TurnNo, request: Request) -> JSONResponse:
         if await request.body():
             raise BuildError(422, "INVALID_INPUT", "原文对照请求无需提交正文。")
-        if check_model is not None:
-            check_model()
-        return JSONResponse(getter().compare(chat_id, turn_no, _key(request)), status_code=202)
+        turn = getter().compare(chat_id, turn_no, _key(request), _retry_stream(request), check_model=check_model)
+        return JSONResponse(turn, status_code=202)
 
     @router.post("/{chat_id}/turns/{turn_no}/stop", status_code=202)
     async def stop(chat_id: str, turn_no: _TurnNo, stream_id: _RequiredQuery, request: Request) -> JSONResponse:

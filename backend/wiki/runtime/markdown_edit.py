@@ -6,7 +6,7 @@ import re
 from collections.abc import Collection, Hashable, Sequence
 from dataclasses import replace
 from typing import Any, cast
-from unicodedata import category
+from unicodedata import category, normalize
 
 import yaml
 
@@ -290,24 +290,23 @@ def validate_removal(page: PageSnapshot, start: int, stop: int, replacement: Seq
     if not any(line.strip() for line in (*after[frontmatter_end(after):], *replacement)):
         raise PageTextError("删除后知识文件须保留有效正文。")
     remaining = {fact_key(line) for line in (*after, *replacement)} | set(moved_facts)
-    missing = [set(CITATION.findall(markup_view(line))) for line in dict.fromkeys(before) if fact_key(line) not in remaining]
-    missing = [citations for citations in missing if citations]
+    missing = {citation for line in before if fact_key(line) not in remaining
+               for citation in CITATION.findall(markup_view(line))}
     if not missing:
         return
     previous = {fact_key(line) for line in before}
-    introduced = [set(CITATION.findall(markup_view(line))) for line in dict.fromkeys(replacement)
-                  if fact_key(line) not in previous and not _HEADING.fullmatch(line)]
-    introduced = [citations for citations in introduced if citations]
-    if len(missing) <= len(introduced):
-        old_ids, new_ids = set().union(*missing), set().union(*introduced)
-        if old_ids <= new_ids or (role in ("analyzer", "extractor") and new_ids & set(raw_evidence)):
+    introduced = {citation for line in replacement if fact_key(line) not in previous and not _HEADING.fullmatch(line)
+                  for citation in CITATION.findall(markup_view(line))}
+    missing -= introduced
+    if not missing:
+        return
+    if missing.issubset(raw_evidence):
+        # 逐一约束被撤下的依据。查过一条替代引证不能代替查读另一条原始依据。
+        if role in ("analyzer", "extractor") and introduced.intersection(raw_evidence):
             return
-    if role == "analyzer" and not introduced:
-        # 删除已经从同批原文核查的多余注记时，正文仍需保留其原始引证。
-        retained_ids = {item.id for item in references(after)}
-        if set().union(*missing) <= retained_ids.intersection(raw_evidence):
+        if role == "analyzer" and not introduced:
             return
-    raise PageTextError("请保留有独立引证的事实、历史及冲突。已核实错误可用正确事实与已读证据替换。")
+    raise PageTextError("请保留有独立引证的事实、历史及冲突。纠错时先核实每条将被撤下的原始依据，替换时也要查读新依据。")
 
 
 def compose_text(
@@ -328,6 +327,59 @@ def compose_text(
             first = len(page.lines) - len(lines) + 1
             return PageChange(page.info.id, first, first + len(lines), lines, references(lines, body_only=True))
     return PageChange(page.info.id, start, stop, lines, references(lines, body_only=True))
+
+
+
+def append_identity(
+    page: PageSnapshot, change: PageChange,
+) -> tuple[tuple[object, ...], tuple[str, ...], bool]:
+    key, value, matches = append_matches(page, change)
+    return key, value, matches > 0
+
+
+def append_matches(
+    page: PageSnapshot, change: PageChange,
+) -> tuple[tuple[object, ...], tuple[str, ...], int]:
+    """返回稳定的追加身份、规范化内容与同节中互不重叠的段落数。"""
+    lines = tuple(normalize("NFC", line.rstrip()) for line in change.lines)
+    citations = tuple(sorted({item.id for item in change.evidence}))
+    headings: dict[int, str] = {}
+
+    def heading(line: str) -> None:
+        if match := _HEADING.fullmatch(line):
+            depth = len(line.lstrip().split(maxsplit=1)[0])
+            for level in tuple(headings):
+                if level >= depth:
+                    del headings[level]
+            headings[depth] = normalize("NFC", _CLOSING_HASHES.sub("", match[1] or "").strip())
+
+    sequence = tuple(normalize("NFC", line.rstrip()) for line in page.lines)
+    body = frontmatter_end(sequence)
+    first_heading = next((line for line in lines if line.strip()), "")
+    heading_at_start = _HEADING.fullmatch(first_heading) is not None
+    for line in sequence[body:change.start - 1]:
+        heading(line)
+    if heading_at_start:
+        heading(first_heading)
+    section = tuple(headings.items())
+    explicit = tuple(match[1] for line in lines if (match := FACT.fullmatch(line)))
+    anchor = explicit or lines
+    # 匹配实际连续段落，不能用其他节的相同文字证明本次追加已经生效。
+    headings.clear()
+    matches = 0
+    next_start = body
+    for index in range(body, len(sequence)):
+        if lines and index >= next_start and sequence[index:index + len(lines)] == lines:
+            before = headings.copy()
+            if heading_at_start:
+                heading(first_heading)
+            present = tuple(headings.items()) == section
+            headings = before
+            if present:
+                matches += 1
+                next_start = index + len(lines)
+        heading(sequence[index])
+    return ("追加", page.info.id, section, anchor, citations), lines, matches
 
 
 def create_text(

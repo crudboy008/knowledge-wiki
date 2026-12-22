@@ -181,7 +181,7 @@ def _stage_pages(index: TraceIndex, *, stage: int, batch: int = 0) -> dict[str, 
 
 def _stage_item(index: TraceIndex, path: str, kind: str, **extra: Any) -> TraceObject:
     ref = index.pages.get(path)
-    return {"path": path, "title": _clean(ref.title, 500) if ref else kind, "kind": kind, "changes": 1,
+    return {"path": path, "title": _page(ref)["title"] if ref else kind, "kind": kind, "changes": 1,
             "published": path in index.published, **extra}
 
 
@@ -300,7 +300,8 @@ def _compare(index: TraceIndex, query: TraceQuery) -> TraceObject:
             row.update(seq=first.seq, stage=first.stage)
         groups["added"].append(row)
     rows = [row for kind, group in groups.items() if not query.filter or query.filter == kind for row in group
-            if _matches(query.q, *((page or {}).get("title", "") for page in (row["before"], row["after"])))]
+            if _matches(query.q, *(page[key] for page in (row["before"], row["after"]) if page
+                                   for key in ("title", "path")))]
     focus = next((i for i, row in enumerate(rows) if str(row.get("seq")) == query.focus), None)
     result = _response(query, rows, {"extracted": len(extracted), "published": len(published),
                                     **{kind: len(group) for kind, group in groups.items()}}, position=focus)
@@ -344,7 +345,7 @@ def _history(index: TraceIndex, query: TraceQuery) -> TraceObject:
         _need_doc(index, query.doc)
     changes = [item for item in index.changes.get(ref.path, ()) if _matches(query.q, item.op, item.seq)]
     focus = next((i for i, item in enumerate(changes) if str(item.seq) == query.focus), None)
-    summary: TraceObject = {"title": _clean(ref.title, 500), "published": ref.path in index.published}
+    summary: TraceObject = {"title": _page(ref)["title"], "published": ref.path in index.published}
     if (chain := _merge_chain(index, ref.path)) and (target := chain[-1].target) in index.published:
         if not query.doc or target in index.publication.get(query.doc, {}):
             summary["destination"] = _page(index.pages[target])
@@ -428,8 +429,9 @@ _VIEWS = {"batches": _batch_items, "documents": _document_items, "segments": _do
 
 
 class TraceReader:
-    def __init__(self, store: KnowledgeStore) -> None:
+    def __init__(self, store: KnowledgeStore, *, max_file_bytes: int | None = None) -> None:
         self._store = store  # 与当前服务共用的构建登记库，不对档案写入。
+        self._max_file_bytes = max_file_bytes  # 私用独立服务可指定扫描总字节上限。
         self._lock = Lock()  # 并行请求共享已构建索引，不重复扫描大档案。
         self._cache: OrderedDict[tuple[Path, int, int, int, tuple[tuple[str, str], ...]], TraceIndex] = OrderedDict()
 
@@ -439,7 +441,7 @@ class TraceReader:
         with self._lock:
             if key not in self._cache:
                 pages = self._store.trace_page_digests(run_id) if "pages.json" in files else {}
-                self._cache[key] = load_index(root, run_id, {**files, **pages})
+                self._cache[key] = load_index(root, run_id, {**files, **pages}, max_file_bytes=self._max_file_bytes)
                 if len(self._cache) > 2:
                     self._cache.popitem(last=False)
             self._cache.move_to_end(key)

@@ -635,8 +635,8 @@ export class Conversation {
     this.finishingClocks.add(timing)
   }
 
-  private showClock(timing: AnswerTiming, active: boolean, tokens: number | null, body: HTMLElement | null = null, end: HTMLElement | null = null) {
-    const view = clockView(timing, active, tokens, body, end)
+  private showClock(timing: AnswerTiming, active: boolean, tokens: number | null, body: HTMLElement | null = null, end: HTMLElement | null = null, serverElapsed: number | null | undefined = null) {
+    const view = clockView(timing, active, tokens, body, end, serverElapsed)
     if (timing.startedAt !== null && !timing.finished) this.clockViews.push({ timing, view, active })
     return view.row
   }
@@ -752,7 +752,10 @@ export class Conversation {
     this.jump(turn.turn_no, 'raw', false)
     const scope = this.revision
     try {
-      const updated = await api.compare(turn.chat_id, turn.turn_no, actionKey())
+      const retryFrom = turn.raw && (turn.raw.status === 'failed' || turn.raw.status === 'stopped') ? turn.raw.stream_id : undefined
+      const updated = retryFrom === undefined
+        ? await api.compare(turn.chat_id, turn.turn_no, actionKey())
+        : await api.compare(turn.chat_id, turn.turn_no, actionKey(), retryFrom)
       if (scope === this.revision) this.setTurn(updated)
     } catch (error) {
       if (scope === this.revision) {
@@ -1050,7 +1053,7 @@ export class Conversation {
     }
     const expectsGap = mode === 'wiki' && (answer.evidence === 'partial' || answer.evidence === 'missing')
     if (expectsGap && turn.gap) block.append(node('p', 'notice answer-gaps', `资料未覆盖 · ${turn.gap}`))
-    block.append(this.showClock(timing, false, answer.tokens, body, end))
+    block.append(this.showClock(timing, false, answer.tokens, body, end, (answer as { tokens: number | null, elapsed_ms?: number | null | undefined }).elapsed_ms))
     const controls = node('div', 'answer-actions')
     const selected = this.drawer && 'turn' in this.drawer && this.drawer.turn === turn.turn_no && this.drawer.mode === mode
     if (citations.length) controls.append(pressed(button('查看证据', () => this.showEvidence(turn, mode, 'evidence'), 'chip'),

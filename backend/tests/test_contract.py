@@ -105,6 +105,33 @@ class ContractTest(unittest.TestCase):
             with self.subTest(反例=reason):
                 self.assert_schema_rejects("Build", payload)
 
+    def test_build_extra_rounds_require_explicit_resume_and_complete_preview(self) -> None:
+        selection = {
+            "confirmed": True, "resume_run_id": "r-" + "a" * 32, "resume_stage": "extractor",
+            "preview_digest": "b" * 64, "extra_rounds": ["c" * 64, "d" * 64],
+        }
+        self.validate("Build", selection)
+        for field in ("resume_run_id", "resume_stage", "preview_digest"):
+            with self.subTest(missing=field):
+                self.assert_schema_rejects("Build", {key: value for key, value in selection.items() if key != field})
+        for rounds in ([], [""], ["c" * 64, "c" * 64], ["x" * 64]):
+            with self.subTest(rounds=rounds):
+                self.assert_schema_rejects("Build", {**selection, "extra_rounds": rounds})
+
+    def test_chat_post_instance_and_comparison_retry_headers(self) -> None:
+        definition = yaml.safe_load((CONTRACTS_DIR / "接口定义.yaml").read_text(encoding="utf-8"))
+        instance = definition["components"]["parameters"]["WikiInstance"]
+        self.assertEqual((instance["name"], instance["in"], instance["required"]), ("X-Wiki-Instance", "header", True))
+        for path in ("/chats", "/chats/{chat_id}/turns", "/chats/{chat_id}/turns/{turn_no}/compare",
+                     "/chats/{chat_id}/turns/{turn_no}/stop"):
+            with self.subTest(path=path):
+                operation = definition["paths"][path]["post"]
+                self.assertIn({"$ref": "#/components/parameters/WikiInstance"}, operation["parameters"])
+                self.assertIn("STATE_CHANGED", operation["responses"]["409"]["description"])
+        comparison = definition["paths"]["/chats/{chat_id}/turns/{turn_no}/compare"]["post"]
+        retry_header, = [item for item in comparison["parameters"] if item.get("name") == "X-Wiki-Retry-Stream"]
+        self.assertEqual((retry_header["in"], retry_header["required"]), ("header", False))
+
     def test_build_budget_requires_a_complete_cost_snapshot_and_accepts_old_records(self) -> None:
         from backend.wiki.domain.build_usage import BuildUsage
 

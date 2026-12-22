@@ -243,7 +243,11 @@ class BatchDraftTests(IsolatedAsyncioTestCase):
                 self.assertNotIn("no_facts", prompt)
                 self.assertNotIn("/mnt/memory", prompt)
         self.assertIn("documents_filed", SYSTEM["extractor"])
-        self.assertIn("resolve_issue", SYSTEM["resolver"])
+        from backend.wiki.runtime.prompts.product import SYSTEM as product_prompts
+        for prompts in (SYSTEM, product_prompts):
+            self.assertNotIn("resolve_issue", prompts["resolver"])
+            self.assertIn("edit（编辑）替换完整原行", prompts["resolver"])
+            self.assertIn("实际收到的查读回执", prompts["resolver"])
         self.assertIn("三轮冲突", SYSTEM["analyzer"])
         self.assertIn("MOVED TO", SYSTEM["organizer"])
         self.assertIn("index_entries", SYSTEM["organizer"])

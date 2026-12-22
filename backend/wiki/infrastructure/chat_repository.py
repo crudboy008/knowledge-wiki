@@ -4,15 +4,19 @@ import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from hashlib import sha256
 from typing import Literal, NotRequired, TypedDict, cast
 
 from ..application.inquiry_port import HISTORY_TURNS, HistoryTurn, InquiryResult, Judgment, Mode, RetrievalEvent, bounded_history
 from ..application.reader import Evidence
 from ..domain.materials import BuildError, SourceInput, doc_summary
+from ..domain.preparation import normalize, text_lines
 from .knowledge_store import KnowledgeStore, now, unavailable
 from .library_repository import require_active_run
-from .material_files import SourceManifest
-from .version_reader import _locator
+from .material_files import CitationEntry, SourceManifest
+from .version_reader import _locator_from_lines
+
+ActionScope = tuple[str, str, int, str]
 
 Status = Literal["queued", "running", "done", "failed", "stopped"]
 
@@ -92,6 +96,9 @@ class ChatTransaction:
         self._db = database  # 当前线程持锁期间使用的业务连接。
         self._store = store  # 同一连接的已发布版本校验入口。
         self._versions: dict[str, tuple[SourceManifest, tuple[SourceInput, ...]]] = {}  # 单次事务内复用验证结果。
+        self._citation_indices: dict[str, dict[str, tuple[str, SourceInput, CitationEntry]]] = {}
+        self._evidence_rows: dict[tuple[str, str], sqlite3.Row] = {}  # 本次事务已查询的引用登记。
+        self._source_lines: dict[tuple[str, str, str], list[str]] = {}  # 本版、资料、语言对应的物理行。
 
     def version(self, run_id: str) -> tuple[SourceManifest, tuple[SourceInput, ...]]:
         if run_id not in self._versions:
@@ -133,6 +140,46 @@ class ChatTransaction:
         self.require_access(chat_id)
         self.require_idle(chat_id)
         self._db.execute("DELETE FROM temp.chats WHERE chat_id=?", (chat_id,))
+
+        self._db.execute("UPDATE temp.chat_actions SET snapshot_json=NULL WHERE chat_id=?", (chat_id,))
+
+    def action(self, scope: ActionScope, body: str) -> Chat | Turn | None:
+        if not scope[-1].strip():
+            raise BuildError(422, "INVALID_INPUT", "请提供动作去重键。", ("Idempotency-Key",))
+        row = self._db.execute(
+            "SELECT fingerprint,chat_id,snapshot_json FROM temp.chat_actions "
+            "WHERE action=? AND scope_chat=? AND turn_no=? AND action_key=?", scope,
+        ).fetchone()
+        if row is None:
+            return None
+        if row["fingerprint"] != sha256(body.encode()).hexdigest():
+            raise BuildError(409, "KEY_CONFLICT", "同一动作去重键已用于不同内容。")
+        self.require_access(row["chat_id"])
+        return cast(Chat | Turn, json.loads(row["snapshot_json"]))
+
+    def record_action(self, scope: ActionScope, body: str, snapshot: Chat | Turn) -> None:
+        self._db.execute(
+            "INSERT INTO temp.chat_actions VALUES (?,?,?,?,?,?,?)",
+            (*scope, sha256(body.encode()).hexdigest(), snapshot["chat_id"], json.dumps(snapshot, ensure_ascii=False)),
+        )
+
+    def terminal(self, chat_id: str, turn_no: int, stream_id: str) -> tuple[int, Answer] | None:
+        row = self._db.execute(
+            "SELECT seq,snapshot_json FROM temp.answer_terminals WHERE chat_id=? AND turn_no=? AND stream_id=?",
+            (chat_id, turn_no, stream_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return row["seq"], cast(Answer, json.loads(row["snapshot_json"]))
+
+    def record_terminal(self, chat_id: str, turn_no: int, seq: int, answer: Answer) -> None:
+        self._db.execute(
+            "INSERT INTO temp.answer_terminals VALUES (?,?,?,?,?)",
+            (answer["stream_id"], chat_id, turn_no, seq, json.dumps(answer, ensure_ascii=False)),
+        )
+
+    def record_retry(self, prior_stream_id: str, stream_id: str) -> None:
+        self._db.execute("INSERT INTO temp.raw_retries VALUES (?,?)", (prior_stream_id, stream_id))
 
     def require_idle(self, chat_id: str) -> None:
         if self._db.execute(
@@ -209,10 +256,10 @@ class ChatTransaction:
     ) -> bool:
         cursor = self._db.execute(
             "UPDATE temp.answers SET status=?,elapsed_ms=?,error_json=?,retrieval_events_json=?,tokens=? "
-            "WHERE stream_id=? AND status IN ('queued','running')",
+            "WHERE chat_id=? AND stream_id=? AND status IN ('queued','running')",
             (status, elapsed_ms, json.dumps(error, ensure_ascii=False) if error else None,
              json.dumps(retrieval_events, ensure_ascii=False) if retrieval_events is not None else None,
-             tokens, stream_id),
+             tokens, chat_id, stream_id),
         )
         if cursor.rowcount == 1:
             if resolved:
@@ -229,27 +276,42 @@ class ChatTransaction:
     def evidence(self, run_id: str, cids: Sequence[str]) -> list[Evidence]:
         if not cids:
             return []
-        manifest, sources = self.version(run_id)
-        documents = {document.doc_id: (document, source)
-                     for document, source in zip(manifest.documents, sources, strict=True)}
+        if run_id not in self._citation_indices:
+            manifest, sources = self.version(run_id)
+            self._citation_indices[run_id] = {
+                citation.cid: (document.doc_id, source, citation)
+                for document, source in zip(manifest.documents, sources, strict=True)
+                for citation in document.citations
+            }
+        by_cid = self._citation_indices[run_id]
         citations: list[Evidence] = []
         for cid in cids:
-            row = self._db.execute("SELECT doc_id,as_of FROM main.citations WHERE run_id=? AND cid=?",
-                                   (run_id, cid)).fetchone()
-            if row is None:
-                raise BuildError(404, "NOT_FOUND", "此版本没有该引用。")
-            document, source = documents[row["doc_id"]]
-            citation = next((entry for entry in document.citations if entry.cid == cid), None)
-            if citation is None:
+            key = (run_id, cid)
+            if key not in self._evidence_rows:
+                row = self._db.execute("SELECT doc_id,as_of FROM main.citations WHERE run_id=? AND cid=?", key).fetchone()
+                if row is None:
+                    raise BuildError(404, "NOT_FOUND", "此版本没有该引用。")
+                self._evidence_rows[key] = row
+            row = self._evidence_rows[key]
+            entry = by_cid.get(cid)
+            if entry is None or entry[0] != row["doc_id"]:
                 raise unavailable()
+            doc_id, source, citation = entry
             original = None
             if citation.en is not None:
                 if source.en_bytes is None:
                     raise unavailable()
-                original = _locator(source.en_bytes, citation.en)
-            citations.append({"cid": cid, "doc_id": document.doc_id, "zh": _locator(source.zh_bytes, citation.zh),
+                original = _locator_from_lines(self._lines(run_id, doc_id, "en", source.en_bytes), citation.en)
+            zh = _locator_from_lines(self._lines(run_id, doc_id, "zh", source.zh_bytes), citation.zh)
+            citations.append({"cid": cid, "doc_id": doc_id, "zh": zh,
                               "original": original, "as_of": row["as_of"] or None, "basis": None})
         return citations
+
+    def _lines(self, run_id: str, doc_id: str, lang: str, content: bytes) -> list[str]:
+        key = (run_id, doc_id, lang)
+        if key not in self._source_lines:
+            self._source_lines[key] = text_lines(normalize(content))
+        return self._source_lines[key]
 
     def complete(
         self, chat_id: str, turn_no: int, mode: Mode, stream_id: str, run_id: str, result: InquiryResult,
@@ -257,10 +319,12 @@ class ChatTransaction:
     ) -> bool:
         cursor = self._db.execute(
             "UPDATE temp.answers SET status='done',answer=?,evidence=?,elapsed_ms=?,tokens=?,trace_json=?,"
-            "trace_complete=?,retrieval_events_json=? WHERE stream_id=? AND status='running'",
+            "trace_complete=?,retrieval_events_json=? WHERE chat_id=? AND turn_no=? AND mode=? "
+            "AND stream_id=? AND status='running'",
             (result.answer, result.evidence, elapsed_ms, result.tokens, json.dumps(result.trace, ensure_ascii=False),
              int(result.retrieval_complete),
-             json.dumps(retrieval_events, ensure_ascii=False) if retrieval_events is not None else None, stream_id),
+             json.dumps(retrieval_events, ensure_ascii=False) if retrieval_events is not None else None,
+             chat_id, turn_no, mode, stream_id),
         )
         if cursor.rowcount != 1:
             return False

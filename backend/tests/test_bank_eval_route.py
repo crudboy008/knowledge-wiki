@@ -48,6 +48,10 @@ class BankSelectionTest(TestCase):
 class BankGatewayTest(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.enterContext(patch.object(gateway, "BANK_EVAL", True))
+        self.enterContext(patch.object(gateway, "COMPAT_MODE", False))
+        self.enterContext(patch.object(gateway, "MAGPIE_MODE", True))
+        self.enterContext(patch.object(protocol, "BANK_EVAL", True))
+        self.enterContext(patch.object(protocol, "COMPAT_MODE", False))
         self.enterContext(patch.object(gateway, "MODEL", BANK_MODEL))
         self.enterContext(patch.object(protocol, "MODEL", BANK_MODEL))
         self.efforts = AsyncMock(return_value=frozenset({"high"}))

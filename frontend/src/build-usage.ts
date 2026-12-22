@@ -7,6 +7,149 @@ const roleLabels: Record<RoleUsage['agent'], string> = {
 
 const integerFormat = new Intl.NumberFormat('zh-CN')
 const secondsFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 })
+const tokenUnits = [
+  { threshold: 1_000_000_000, divisor: 1_000_000_000, suffix: 'B', cap: false },
+  { threshold: 1_000_000, divisor: 1_000_000, suffix: 'M', cap: true },
+  { threshold: 1_000, divisor: 1_000, suffix: 'K', cap: true },
+] as const
+
+function compactTokenText(value: number) {
+  if (!Number.isFinite(value)) return String(value)
+  const abs = Math.abs(value)
+  const sign = value < 0 ? '-' : ''
+  for (const unit of tokenUnits) {
+    if (abs < unit.threshold) continue
+    const step = unit.divisor / 100
+    let hundredths = Math.round(abs / step)
+    if (unit.cap && hundredths >= 100_000) hundredths = 99_999
+    const whole = Math.floor(hundredths / 100)
+    const frac = hundredths % 100
+    const fracText = frac === 0 ? '' : `.${String(frac).padStart(2, '0').replace(/0+$/, '')}`
+    return `${sign}${whole}${fracText}${unit.suffix}`
+  }
+  return integerFormat.format(value)
+}
+
+function rawDurationText(ms: number) {
+  return `${integerFormat.format(ms)} 毫秒`
+}
+
+function on(element: HTMLElement, event: string, handler: (event?: Event) => void) {
+  if (typeof element.addEventListener === 'function') {
+    element.addEventListener(event, handler)
+    return
+  }
+  const prop = `on${event}`
+  ;(element as unknown as Record<string, unknown>)[prop] = handler
+}
+
+function inspectableValue(display: string, exact: string, rawLabel: string) {
+  let hovered = false
+  let focused = false
+  let pinned = false
+  const tip = node('span', 'usage-raw-tip')
+  tip.setAttribute('role', 'tooltip')
+  tip.hidden = true
+  tip.style.display = 'none'
+  tip.style.position = 'absolute'
+  tip.style.bottom = 'calc(100% + 6px)'
+  tip.style.left = '50%'
+  tip.style.transform = 'translateX(-50%)'
+  tip.style.whiteSpace = 'nowrap'
+  tip.style.padding = '3px 8px'
+  tip.style.borderRadius = '6px'
+  tip.style.border = '1px solid #e2c7a8'
+  tip.style.backgroundColor = '#fffaf2'
+  tip.style.color = '#8a3d10'
+  tip.style.fontSize = '12px'
+  tip.style.fontWeight = '500'
+  tip.style.lineHeight = '1.4'
+  tip.style.boxShadow = '0 4px 12px rgba(74, 46, 20, 0.12)'
+  tip.style.pointerEvents = 'none'
+  tip.style.zIndex = '20'
+
+  const sync = () => {
+    const preview = hovered || focused
+    trigger.textContent = pinned ? exact : display
+    trigger.setAttribute('aria-pressed', pinned ? 'true' : 'false')
+    trigger.style.backgroundColor = pinned ? '#fff3e2' : preview ? '#faf4ea' : 'transparent'
+    trigger.style.borderColor = pinned ? '#d96b27' : preview ? '#e3b88f' : 'transparent'
+    trigger.style.borderBottomColor = pinned ? '#d96b27' : '#d89b66'
+    const showTip = preview && !pinned
+    tip.hidden = !showTip
+    tip.style.display = showTip ? 'inline-block' : 'none'
+    tip.textContent = showTip ? rawLabel : ''
+  }
+
+  const trigger = button(display, () => {
+    pinned = !pinned
+    sync()
+  }, 'usage-raw-trigger')
+  trigger.title = rawLabel
+  trigger.dataset.rawValue = exact
+  trigger.dataset.displayValue = display
+  trigger.setAttribute('aria-label', `${display}，${rawLabel}`)
+  trigger.setAttribute('aria-pressed', 'false')
+  trigger.style.backgroundColor = 'transparent'
+  trigger.style.border = '1px solid transparent'
+  trigger.style.borderBottom = '1px dashed #d89b66'
+  trigger.style.borderRadius = '4px'
+  trigger.style.color = 'inherit'
+  trigger.style.cursor = 'pointer'
+  trigger.style.font = 'inherit'
+  trigger.style.lineHeight = 'inherit'
+  trigger.style.padding = '0 2px'
+  trigger.style.margin = '0'
+  trigger.style.textAlign = 'inherit'
+
+  on(trigger, 'mouseenter', () => {
+    hovered = true
+    sync()
+  })
+  on(trigger, 'mouseleave', () => {
+    hovered = false
+    sync()
+  })
+  on(trigger, 'focus', () => {
+    focused = true
+    sync()
+  })
+  on(trigger, 'blur', () => {
+    focused = false
+    sync()
+  })
+  on(trigger, 'keydown', (event) => {
+    if (pinned && event && 'key' in event && (event as KeyboardEvent).key === 'Escape') {
+      pinned = false
+      sync()
+    }
+  })
+
+  const wrap = node('span', 'usage-raw-wrap', trigger, tip)
+  wrap.style.position = 'relative'
+  wrap.style.display = 'inline-flex'
+  wrap.style.alignItems = 'center'
+  return wrap
+}
+
+function tokenValue(value: number | null): string | Node {
+  const display = tokenText(value)
+  if (value === null) return display
+  const exact = integerFormat.format(value)
+  return display === exact ? display : inspectableValue(display, exact, `原始值：${exact} 词元`)
+}
+
+function durationValue(ms: number): string | Node {
+  const display = durationText(ms)
+  if (ms <= 0 || ms < 1000) return display
+  const exact = rawDurationText(ms)
+  return display === exact ? display : inspectableValue(display, exact, `原始值：${exact}`)
+}
+
+function budgetAmount(display: string, exact: string | null, rawUnit: string): string | Node {
+  if (exact === null || display === exact) return display
+  return inspectableValue(display, exact, `原始值：${exact}${rawUnit}`)
+}
 const percentFormat = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 })
 const precisePercentFormat = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 14 })
 const microCnyPerYuan = 1_000_000
@@ -85,19 +228,30 @@ export function budgetRatio(current: number, limit: number) {
 }
 
 function tokenText(value: number | null) {
-  return value === null ? '—' : integerFormat.format(value)
+  return value === null ? '—' : compactTokenText(value)
 }
 
-function durationText(ms: number) {
+export function durationText(ms: number) {
   if (ms > 0 && ms < 1000) return `${integerFormat.format(ms)} 毫秒`
-  return `${secondsFormat.format(ms / 1000)} 秒`
+  if (ms < 60_000) return `${secondsFormat.format(ms / 1000)} 秒`
+  const totalSeconds = Math.round(ms / 1000)
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const seconds = totalSeconds % 60
+  if (hours > 0) {
+    const parts = [`${integerFormat.format(hours)} 小时`]
+    if (minutes > 0 || seconds > 0) parts.push(`${minutes} 分`)
+    if (seconds > 0) parts.push(`${seconds} 秒`)
+    return parts.join(' ')
+  }
+  return seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`
 }
 
-function budgetLine(id: string, label: string, current: number, limit: number | null, format: (value: number) => string) {
+function budgetLine(id: string, label: string, current: number, limit: number | null, format: (value: number) => string, rawFormat?: (value: number) => string, rawUnit = '') {
   if (limit === null) {
     const line = node('div', 'usage-budget-line usage-count-line',
       node('span', 'usage-budget-label', label),
-      node('span', 'usage-budget-amount', format(current)))
+      node('span', 'usage-budget-amount', budgetAmount(format(current), rawFormat ? rawFormat(current) : null, rawUnit)))
     line.dataset.usageBudget = id
     return line
   }
@@ -108,13 +262,13 @@ function budgetLine(id: string, label: string, current: number, limit: number | 
   track.setAttribute('aria-hidden', 'true')
   const line = node('div', `usage-budget-line${ratio.exceeded ? ' usage-budget-exceeded' : ''}`,
     node('span', 'usage-budget-label', label), track,
-    node('span', 'usage-budget-amount', `${format(current)} / ${format(limit)}`),
+    node('span', 'usage-budget-amount', budgetAmount(`${format(current)} / ${format(limit)}`, rawFormat ? `${rawFormat(current)} / ${rawFormat(limit)}` : null, rawUnit)),
     node('span', 'usage-budget-percent', ratio.text))
   line.dataset.usageBudget = id
   return line
 }
 
-function summaryItem(label: string, value: string, note?: string | null) {
+function summaryItem(label: string, value: string | Node, note?: string | null) {
   return node('div', 'usage-summary-item', node('dt', '', label),
     node('dd', '', value, note && node('small', 'muted', note)))
 }
@@ -144,19 +298,20 @@ function cumulativeCost(usage: BuildUsage) {
 
 const roleColumns = [
   { label: '请求', format: (role: UsageValues) => integerFormat.format(role.requests) },
-  { label: '已报输入', format: (role: UsageValues) => tokenText(role.input_tokens) },
-  { label: '已报输出', format: (role: UsageValues) => tokenText(role.output_tokens) },
-  { label: '其中推理', format: (role: UsageValues) => tokenText(role.reasoning_tokens) },
-  { label: '已报合计', format: (role: UsageValues) => tokenText(reportedTokens(role)) },
-  { label: '估算及预留', format: (role: UsageValues) => integerFormat.format(role.estimated_tokens) },
-  { label: '模型等待', format: (role: UsageValues) => durationText(role.elapsed_ms) },
+  { label: '已报输入', format: (role: UsageValues) => tokenValue(role.input_tokens) },
+  { label: '已报输出', format: (role: UsageValues) => tokenValue(role.output_tokens) },
+  { label: '其中推理', format: (role: UsageValues) => tokenValue(role.reasoning_tokens) },
+  { label: '已报合计', format: (role: UsageValues) => tokenValue(reportedTokens(role)) },
+  { label: '估算及预留', format: (role: UsageValues) => tokenValue(role.estimated_tokens) },
+  { label: '模型等待', format: (role: UsageValues) => durationValue(role.elapsed_ms) },
 ]
 
-function usageCell(label: string, value: string, secondary?: string) {
+function usageCell(label: string, value: string | Node, secondary?: string) {
   const mobileLabel = node('span', 'usage-mobile-label', label)
   mobileLabel.setAttribute('aria-hidden', 'true')
-  const text = node('span', value === '—' ? 'muted' : '', value)
-  if (value === '—') text.title = '未返回'
+  const missingSpan = typeof value === 'string' ? node('span', value === '—' ? 'muted' : '', value) : null
+  if (value === '—' && missingSpan) missingSpan.title = '未返回'
+  const text = missingSpan ?? (typeof value === 'string' ? node('span', '', value) : value)
   return node('td', '', mobileLabel, node('span', 'usage-cell-value', text,
     secondary && node('small', 'muted', secondary)))
 }
@@ -235,11 +390,11 @@ export function modelUsagePanel(run: Run, usage: unknown, expanded: boolean, rem
     ...(cost ? [cost, node('h3', '', '本次构建用量')] : []),
     node('div', 'usage-budgets',
       budgetLine('requests', requestsUncapped ? '累计模型请求' : '模型请求', requests, usage.request_limit, integerFormat.format),
-      budgetLine('tokens', tokensUncapped ? '累计词元' : '词元预算', totals.budgetTokens, usage.token_limit, integerFormat.format),
-      budgetLine('time', '构建耗时', usage.elapsed_ms, usage.time_limit_ms, durationText)),
+      budgetLine('tokens', tokensUncapped ? '累计词元' : '词元预算', totals.budgetTokens, usage.token_limit, compactTokenText, integerFormat.format, ' 词元'),
+      budgetLine('time', '构建耗时', usage.elapsed_ms, usage.time_limit_ms, durationText, rawDurationText)),
     node('dl', 'usage-summary',
-      summaryItem('网关已报 Token（词元）', tokenText(totals.reported)),
-      summaryItem('估算及预留词元', integerFormat.format(estimated)),
+      summaryItem('网关已报 Token（词元）', tokenValue(totals.reported)),
+      summaryItem('估算及预留词元', tokenValue(estimated)),
       summaryItem('完整回执 / 总请求', receipts, receiptNote)),
     node('p', 'usage-legend muted', tokensUncapped
       ? '累计词元包含已报输入、输出及估算预留。推理已计入输出。「—」表示用量未返回。'

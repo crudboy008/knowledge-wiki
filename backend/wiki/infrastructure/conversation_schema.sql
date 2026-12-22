@@ -48,6 +48,33 @@ CREATE TEMP TABLE turns (
     PRIMARY KEY (chat_id, turn_no)
 ) STRICT;
 
+-- 当前实例内的受理回执和终态。窗口切换、通知失败均可回读，重启随连接关闭。
+CREATE TEMP TABLE chat_actions (
+    action TEXT NOT NULL,
+    scope_chat TEXT NOT NULL,
+    turn_no INTEGER NOT NULL,
+    action_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    snapshot_json TEXT CHECK(json_type(snapshot_json)='object'),
+    PRIMARY KEY (action,scope_chat,turn_no,action_key)
+) STRICT;
+
+CREATE TEMP TABLE answer_terminals (
+    stream_id TEXT PRIMARY KEY NOT NULL,
+    chat_id TEXT NOT NULL,
+    turn_no INTEGER NOT NULL,
+    seq INTEGER NOT NULL CHECK(seq > 0),
+    snapshot_json TEXT NOT NULL CHECK(json_type(snapshot_json)='object'),
+    FOREIGN KEY (chat_id,turn_no) REFERENCES turns(chat_id,turn_no) ON DELETE CASCADE
+) STRICT;
+
+-- 已获一次授权的旧流只能生成一个直接后继。该行与新流一起提交。
+CREATE TEMP TABLE raw_retries (
+    prior_stream_id TEXT PRIMARY KEY NOT NULL REFERENCES answer_terminals(stream_id) ON DELETE CASCADE,
+    stream_id TEXT NOT NULL UNIQUE
+) STRICT;
+
 -- 每轮默认只有知识库执行。用户点击对照后另建原文执行记录。
 CREATE TEMP TABLE answers (
     chat_id TEXT NOT NULL, -- 会话编号
@@ -69,7 +96,7 @@ CREATE TEMP TABLE answers (
     PRIMARY KEY (chat_id,turn_no,mode),
     FOREIGN KEY (chat_id,turn_no) REFERENCES turns(chat_id,turn_no) ON DELETE CASCADE
 ) STRICT;
--- 约束同会话的两种查询模式。失败或停止后重新对照，在同一事务中删除旧执行并插入新流。
+-- 约束同会话的两种查询模式。重新对照只切换当前流，旧终态保存在 answer_terminals。
 CREATE UNIQUE INDEX one_active_answer ON answers(chat_id)
     WHERE status IN ('queued','running');
 CREATE TEMP TRIGGER guard_answer_transition BEFORE UPDATE ON answers

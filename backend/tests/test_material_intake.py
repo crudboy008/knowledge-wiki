@@ -12,13 +12,17 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.tests.test_one_entry import create_fixture_app
 from backend.wiki.api.material_routes import material_router
 from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import BilingualMap, BuildError, BuildSelection, BuiltinSample, LineMapping, SourceInput, digest
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
+from backend.wiki.infrastructure.candidate_journal import begin_group, finish_group
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore, now
 from backend.wiki.infrastructure.material_files import read_source
-from backend.wiki.main import create_app
+from backend.wiki.runtime.files import PageInfo, PageSnapshot
+from backend.wiki.runtime.knowledge_editor import path_for, references
+from backend.wiki.runtime.operation_journal import _pack
 from backend.tests.release_fixture import prepare_release
 
 
@@ -70,7 +74,17 @@ class MaterialIntakeTest(unittest.TestCase):
                 with self.assertRaises(BuildError):
                     self.store.publish(run_id, replace(proof, digests={**proof.digests, name: digest(b"{}")}))
                 target.write_bytes(original)
-        # 即使清单和摘要完全匹配，也不能把仅有导航与说明的空架子发布为知识版本。
+        # 给原有实体及其引证登记真实候选提交，随后模拟通过改清单和重算摘要静默丢掉该实体。
+        committed = {}
+        for page in (PageInfo("_schema", "schema", "规范"), PageInfo("_index", "index", "索引"),
+                     PageInfo("skill", "guide", "阅读指南"), PageInfo("escalations", "risks", "风险清单"),
+                     PageInfo("example", "entities", "合成主体")):
+            lines = tuple((root / "wiki" / path_for(page, None)).read_text(encoding="utf-8").splitlines())
+            committed[f"page:{page.id}"] = _pack(PageSnapshot(page, lines, references(lines)), 1)
+        with self.store.transaction() as db:
+            begin_group(db, run_id, {"group_id": "original-candidate", "operation": "初始化候选",
+                                     "before": {}, "after": committed})
+            finish_group(db, run_id, "original-candidate")
         original_pages = (root / "pages.json").read_bytes()
         empty = json.loads(original_pages)
         empty["pages"] = [p for p in empty["pages"] if p["page_id"] != "example"]
@@ -85,6 +99,12 @@ class MaterialIntakeTest(unittest.TestCase):
             hashes[name] = digest(payload)
         with self.assertRaises(BuildError):
             self.store.publish(run_id, replace(proof, digests=hashes))
+        original_fact = root / "wiki/entities/example.md"
+        fact_bytes = original_fact.read_bytes()
+        original_fact.unlink()
+        with self.assertRaises(BuildError):
+            self.store.publish(run_id, replace(proof, digests=hashes))
+        original_fact.write_bytes(fact_bytes)
         (root / "pages.json").write_bytes(original_pages)
         (root / "wiki/_index.md").write_bytes(index_text)
         self.assertEqual(self.store.get_run(run_id).status, "running")
@@ -151,7 +171,7 @@ class MaterialIntakeTest(unittest.TestCase):
             registered = load_archives(root)
             self.assertEqual(len(registered), 1)
             self.assertIn("历史演示材料", registered[0]["markdown"])
-            with TestClient(create_app(data_dir=self.store.data_dir, sample_root=root)) as client:
+            with TestClient(create_fixture_app(data_dir=self.store.data_dir, sample_root=root)) as client:
                 self.assertEqual(client.get("/api/v1/archives").json(), list(registered))
                 self.assertEqual(client.get("/api/v1/runs").json(), [])
             path.write_text("未经登记", encoding="utf8")
@@ -160,7 +180,7 @@ class MaterialIntakeTest(unittest.TestCase):
     def test_production_catalog_uses_real_database_and_rejects_empty_selection(self) -> None:
         run_id = self._publish("registered")
         store_path = self.store.data_dir
-        app = create_app(data_dir=store_path, sample_root=store_path / "absent-samples")
+        app = create_fixture_app(data_dir=store_path, sample_root=store_path / "absent-samples")
         with TestClient(app) as client:
             self.assertEqual(client.get("/api/v1/samples").json(), [])
             self.assertEqual(client.get("/api/v1/archives").json(), [])

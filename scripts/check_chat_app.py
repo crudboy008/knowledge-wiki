@@ -20,7 +20,8 @@ from backend.tests.test_inquiry_runtime import _call, _frames, _Script
 from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import BilingualMap, BuildSelection, BuiltinSample, LineMapping, SourceInput, digest
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
-from backend.wiki.main import create_app
+from backend.wiki.main import PROJECT_DIR, create_app
+from backend.wiki.private_web import PrivateWebRoot
 from backend.wiki.runtime.protocol import ModelReply, ModelRequest, TextDelta
 
 from .check_baseline import serve
@@ -269,17 +270,17 @@ def main() -> None:
     restrict_network(blocked)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="knowledge-wiki-chat-mock-") as folder:
-        data, samples = Path(folder) / "data", Path(folder) / "samples"
-        samples.mkdir()
-        run_id, citation = publish(data)
+        runtime = PrivateWebRoot(Path(folder).resolve())
+        with runtime.hold(PROJECT_DIR):
+            run_id, citation = publish(runtime.data)
         script = _BrowserScript(citation)
         # 两侧各在一次会话中查读，终轮核引后交付正文，使用隔离打包路径与临时发布目录。
         with patch("backend.wiki.main.INDEX_FILE", DIST / "index.html"), patch(
             "backend.wiki.main.ASSETS_DIR", DIST / "assets",
-        ), patch("backend.wiki.main.project_key", return_value=None), patch(
-            "backend.wiki.main.ApplicationModel", return_value=script,
+        ), patch(
+            "backend.wiki.main._product_model", return_value=(script, None),
         ) as model, serve(create_app(
-            data_dir=data, sample_root=samples,
+            private_web=runtime,
         )) as base, sync_playwright() as driver:
             browser = driver.chromium.launch(channel=os.getenv("WIKI_BROWSER", "chrome"), args=[
                 "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-quic",
@@ -288,7 +289,7 @@ def main() -> None:
             try:
                 print(f"正式单体入口 {base}，浏览器 {browser.version}；正式模型已由内存桩替换。")
                 check_browser(browser, base, script, run_id, citation)
-                model.assert_called_once_with(stream=True, api_key=None)
+                model.assert_called_once_with(runtime)
                 assert not blocked, blocked
                 print("未记录非回环访问尝试。")
             finally:

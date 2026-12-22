@@ -153,36 +153,27 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(meter.requests, 1)
                 self.assertGreater(meter.snapshot().cost_reserved_micro_cny or 0, 0)
 
-    async def test_rejected_or_timed_out_preflight_does_not_consume_request_budget(self) -> None:
+    async def test_application_ignores_configured_preflight_callback(self) -> None:
         sent: list[httpx.Request] = []
 
         async def handle(request: httpx.Request) -> httpx.Response:
             sent.append(request)
             return httpx.Response(503)
 
-        async def failed_efforts() -> frozenset[str]:
-            raise OSError("合成预检故障")
+        async def unexpected_preflight() -> frozenset[str]:
+            self.fail("普通应用不得调用档位预检")
 
-        async def stalled_efforts() -> frozenset[str]:
-            await asyncio.Event().wait()
-            raise AssertionError("预检应被超时中断")
-
-        for efforts, code in ((_low_only, "UPSTREAM_ERROR"), (failed_efforts, "UPSTREAM_ERROR"),
-                              (stalled_efforts, "UPSTREAM_TIMEOUT")):
-            with self.subTest(efforts=efforts.__name__):
-                meter = BuildMeter(BuildLimits())
-                quota = BatchQuota(requests_left=1)
-                model = ApplicationModel(api_key=_TEST_KEY, transport=httpx.MockTransport(handle), efforts=efforts)
-                loop = ToolLoop(model, budget=Budget(request_timeout=0.05))
-                with build_scope(meter), self.assertRaises(RuntimeFailure) as rejected:
-                    await loop.run_tools(FileTools(RuntimeContext("extractor", "v1", True, "b1")),
-                                         system="提取", task="合成资料", batch_quota=quota)
-                self.assertEqual(rejected.exception.code, code)
-                self.assertEqual(quota.requests_left, 1)
-                self.assertEqual(meter.requests, 0)
-                self.assertEqual(meter.tokens, 0)
-                self.assertEqual(meter.snapshot().roles[1].elapsed_ms, 0)
-        self.assertEqual(sent, [])
+        meter = BuildMeter(BuildLimits())
+        quota = BatchQuota(requests_left=1)
+        model = ApplicationModel(api_key=_TEST_KEY, transport=httpx.MockTransport(handle), efforts=unexpected_preflight)
+        loop = ToolLoop(model, budget=Budget(request_timeout=0.05))
+        with build_scope(meter), self.assertRaises(RuntimeFailure) as rejected:
+            await loop.run_tools(FileTools(RuntimeContext("extractor", "v1", True, "b1")),
+                                 system="提取", task="合成资料", batch_quota=quota)
+        self.assertEqual(rejected.exception.code, "UPSTREAM_ERROR")
+        self.assertEqual(quota.requests_left, 0)
+        self.assertEqual(meter.requests, 1)
+        self.assertEqual(len(sent), 1)
 
     async def test_rejected_reply_settles_only_with_approved_route_and_complete_transport(self) -> None:
         tool = {"id": "t1", "type": "function", "function": {"name": "list_docs", "arguments": "{}"}}
@@ -527,7 +518,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.code, "BUDGET_EXHAUSTED")
         self.assertIn("阶段=等待完整响应", "\n".join(captured.output))
 
-    async def test_request_requires_high_and_uses_fixed_route_without_redirect(self) -> None:
+    async def test_request_uses_provider_default_and_fixed_route_without_redirect(self) -> None:
         requests: list[httpx.Request] = []
 
         async def handle(request: httpx.Request) -> httpx.Response:
@@ -536,16 +527,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         context = RuntimeContext("builder", "v1", True)
         transport = httpx.MockTransport(handle)
-        with self.assertRaises(RuntimeFailure) as missing:
-            await ToolLoop(ApplicationModel(api_key=_TEST_KEY, transport=transport, efforts=_low_only)).generate(context, system="规划", task="合成批次")
-        self.assertEqual(missing.exception.code, "UPSTREAM_ERROR")
-        self.assertEqual(requests, [])
         with self.assertRaises(RuntimeFailure):
-            await ToolLoop(ApplicationModel(api_key=_TEST_KEY, transport=transport, efforts=_high)).generate(context, system="规划", task="合成批次")
+            await ToolLoop(ApplicationModel(api_key=_TEST_KEY, transport=transport, efforts=_low_only)).generate(
+                context, system="规划", task="合成批次",
+            )
         self.assertEqual(len(requests), 1)
         self.assertEqual(str(requests[0].url), "https://api.deepseek.com/chat/completions")
         body = json.loads(requests[0].content)
-        self.assertEqual(body["reasoning_effort"], "high")
+        self.assertNotIn("reasoning_effort", body)
         self.assertEqual(body["model"], MODEL)
         self.assertIs(body["stream"], False)
         self.assertNotIn("tools", body)
@@ -583,6 +572,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.headers["Authorization"], f"Bearer {_TEST_KEY}")
         body = json.loads(request.content)
         self.assertEqual(body["thinking"], {"type": "enabled"})
+        self.assertNotIn("reasoning_effort", body)
+        self.assertIsNone(ModelRequest("builder", ()).reasoning_effort)
         self.assertEqual(body["stream_options"], {"include_usage": True})
         self.assertEqual(output.text, "合成正文")
         self.assertEqual(output.request.usage, Usage(17, 9, 4))
@@ -889,7 +880,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(request_sizes), 1)
         log = "\n".join(captured.output)
         self.assertIn(f"未压缩请求字节={request_sizes[0]} ", log)
-        self.assertRegex(log, r"档位检查耗时毫秒=\d+ 响应头耗时毫秒=\d+ HTTP状态=200")
+        self.assertRegex(log, r"档位检查耗时毫秒=未知 响应头耗时毫秒=\d+ HTTP状态=200")
         self.assertRegex(log, r"首个有效帧耗时毫秒=\d+ 完整响应耗时毫秒=\d+ 中断耗时毫秒=未知 阶段=已完整接收")
         for value in ("127.0.0.1", "请求正文测试", "响应正文测试", "私有推理测试", "凭据测试".encode().hex()):
             self.assertNotIn(value, log)

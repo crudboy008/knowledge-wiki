@@ -112,16 +112,21 @@ class _PublicContinuationArchive(PublicFixtureModel):
                 ("read", {"file_path": "wiki/entities/star.md"}),
             ]
             if len(outputs) >= 2:
-                issue = outputs[0]["data"]["lines"][0].split("〔疑问 ")[1].split("〕")[0]
-                base: JsonObject = {"issue_id": issue, "calls": [outputs[1]["data"]["lookup_id"]], "citations": ["d0001-c0001"]}
-                answer: JsonObject = {**base, "outcome": "resolved", "target": "wiki/entities/star.md", "rows": [7], "needed": None}
-                commands.extend((
-                    ("resolve_issue", {**answer, "reason": "第一次确认登记"}),
-                    ("resolve_issue", {**base, "outcome": "unresolvable", "target": None,
-                                       "needed": "登记回执", "reason": "待核登记回执"}),
-                    ("resolve_issue", {**answer, "reason": "再次核对后确认登记"}),
-                    ("finish", {"result": {"resolved": 1, "unresolvable": 0, "still_open": 0}}),
-                ))
+                # 现行公开工具通过原行编辑处置。每次重新读取，验证最新处置替代历史决定。
+                lookup = outputs[1]["data"]["lookup_id"]
+                path = "wiki/open_questions/questions-d0001.md"
+                for pos, reason in enumerate(("第一次确认登记", "待核登记回执", "再次核对后确认登记")):
+                    index = 0 if not pos else 2 * pos + 1
+                    if len(outputs) <= index:
+                        break
+                    line = outputs[index]["data"]["lines"][0]
+                    prefix = line.partition("状态：")[0]
+                    status = (f"当前资料不足 | 说明：{reason} | 待补：登记回执" if pos == 1 else
+                              f"已解决 | 说明：{reason} | 回链：[[star]] | 依据行：7 | 处置依据：[d0001-c0001]")
+                    commands.append(("edit", {"file_path": path, "old_string": line,
+                                              "new_string": f"{prefix}状态：{status} | 查读：{lookup}"}))
+                    commands.append(("read", {"file_path": path}))
+                commands.append(("finish", {"result": {"resolved": 1, "unresolvable": 0, "still_open": 0}}))
         name, args = commands[len(outputs)]
         self.calls += 1
         yield ModelReply(calls=(ToolCall(f"upstream-{self.calls}", name, json.dumps(args, ensure_ascii=False)),),
@@ -221,11 +226,13 @@ class ResolvedRestoreTests(unittest.IsolatedAsyncioTestCase):
         records: list[tuple[str, dict[str, object]]] = []
         with recording(lambda kind, data: records.append((kind, data))):
             self.worker.restore_resolved(_SOURCE)
-        kind, restored = records[0]
+        self.assertEqual([k for k, _ in records[:2]], ["暂存候选操作", "提交候选操作"])
+        self.assertEqual(records[0][1]["group_id"], records[1][1]["group_id"])
+        kind, restored = records[2]
         self.assertEqual(kind, "接续恢复已解疑候选")
         self.assertEqual(restored["checkpoint_seq"], 1136)
         self.assertEqual(restored["carried_sequences"], [1665, 1667, 1673, 1675, 1723, 1758, 1768, 1769, 1770])
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 3)
         self.assertEqual(self.model.requests, [])
 
         audit = self.worker.audit()
@@ -275,10 +282,12 @@ class ResolvedRestoreTests(unittest.IsolatedAsyncioTestCase):
         records: list[tuple[str, dict[str, object]]] = []
         with recording(lambda kind, data: records.append((kind, data))):
             self.worker.restore_organizing(_ORGANIZER_SOURCE)
-        kind, restored = records[0]
+        self.assertEqual([k for k, _ in records[:2]], ["暂存候选操作", "提交候选操作"])
+        self.assertEqual(records[0][1]["group_id"], records[1][1]["group_id"])
+        kind, restored = records[2]
         self.assertEqual(kind, "接续恢复整理候选")
         self.assertEqual(restored["checkpoint_seq"], 3123)
-        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records), 3)
         audit = self.worker.audit()
         self.assertEqual(audit.digests, restored["snapshot"])
         self.assertEqual(len(audit.digests), 61)

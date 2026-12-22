@@ -20,6 +20,20 @@ type Options = {
   status: (state: ConnectionState, error?: unknown) => void
 }
 
+/** 长时间无有效业务事件时触发只读快照回查的空闲阈值（毫秒）。 */
+const IDLE_TIMEOUT_MS = 30_000
+/** 仅对聊天事件流启用空闲只读快照回查。 */
+const CHAT_STREAM_PATH_PREFIX = '/api/v1/chats/'
+
+/** 判断订阅地址（支持绝对与相对 URL）是否属于聊天事件流。 */
+function isChatStreamUrl(url: string): boolean {
+  try {
+    return new URL(url, 'http://localhost').pathname.startsWith(CHAT_STREAM_PATH_PREFIX)
+  } catch {
+    return false
+  }
+}
+
 export function connectStream(initial: number, options: Options) {
   let after = initial
   let source: EventSource | undefined
@@ -29,11 +43,42 @@ export function connectStream(initial: number, options: Options) {
   let rejectedConnections = 0
   let checking = false
   let onOnline: (() => void) | undefined
+  let idleTimer: number | undefined
+  let idleToken = 0
+  let idleEnabled = false
+
+  /** 清理当前空闲计时器并令既有迟到回调失效。 */
+  function clearIdle() {
+    idleToken += 1
+    if (idleTimer !== undefined) {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(idleTimer)
+      }
+      idleTimer = undefined
+    }
+  }
+
+  /** 仅对当前活跃聊天连接启动或重置空闲回查计时器。 */
+  function armIdle(connection: EventSource) {
+    clearIdle()
+    if (!idleEnabled || closed || checking || source !== connection) return
+    if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return
+    const token = idleToken
+    idleTimer = window.setTimeout(() => {
+      if (!idleEnabled || closed || checking || source !== connection || token !== idleToken) return
+      idleTimer = undefined
+      void recover()
+    }, IDLE_TIMEOUT_MS)
+  }
 
   function close() {
     closed = true
+    idleEnabled = false
+    clearIdle()
     source?.close()
-    window.clearTimeout(timer)
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(timer)
+    }
     if (onOnline) window.removeEventListener('online', onOnline)
   }
 
@@ -49,6 +94,8 @@ export function connectStream(initial: number, options: Options) {
 
   async function recover(rejected = false) {
     if (closed || checking) return
+    idleEnabled = false
+    clearIdle()
     source?.close()
     source = undefined
     if (!navigator.onLine) {
@@ -92,8 +139,11 @@ export function connectStream(initial: number, options: Options) {
       waitForNetwork(() => void recover())
       return
     }
-    const connection = new EventSource(options.url(after))
+    const url = options.url(after)
+    const connection = new EventSource(url)
+    idleEnabled = isChatStreamUrl(url)
     source = connection
+    armIdle(connection)
     connection.onopen = () => {
       if (!closed && source === connection) {
         rejectedConnections = 0
@@ -127,6 +177,8 @@ export function connectStream(initial: number, options: Options) {
       if (result === 'advance') {
         after = sequence
         attempts = 0
+        // 仅收到推进游标的有效业务事件时刷新空闲计时，避免无效事件无限延期。
+        armIdle(connection)
       }
     }
   }

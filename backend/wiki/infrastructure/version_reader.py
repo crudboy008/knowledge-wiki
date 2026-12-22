@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -14,7 +14,7 @@ from ..domain.preparation import normalize, text_lines
 from .knowledge_store import KnowledgeStore, unavailable
 from .library_repository import require_active_run
 from .material_files import DocumentEntry, SourceManifest, read_verified
-from .page_manifest import PageEvidence, delivery_text, validate_pages
+from .page_manifest import PageEvidence, PageNames, delivery_text, validate_pages
 
 
 @dataclass(frozen=True)
@@ -56,8 +56,7 @@ def _source(
     raise BuildError(404, "NOT_FOUND", "此版本没有该资料。")
 
 
-def _locator(content: bytes, span: LineRange) -> Locator:
-    lines = text_lines(normalize(content))
+def _locator_from_lines(lines: list[str], span: LineRange) -> Locator:
     start, end = span
     if not 1 <= start <= end <= len(lines):
         raise unavailable()
@@ -73,12 +72,15 @@ class VersionReader:
 
     @contextmanager
     def _published(
-        self, run_id: str,
+        self, run_id: str, *, retained: dict[str, bytes] | None = None,
+        retain_file: Callable[[str], bool] | None = None,
     ) -> Iterator[tuple[sqlite3.Connection, SourceManifest, tuple[SourceInput, ...]]]:
         try:
             with self._store.transaction() as connection:
                 require_active_run(connection, run_id)
-                manifest, sources = self._store.published_sources(connection, run_id)
+                manifest, sources = self._store.published_sources(
+                    connection, run_id, retained=retained, retain_file=retain_file,
+                )
                 yield connection, manifest, sources
         except (OSError, ValueError, sqlite3.Error):
             raise unavailable() from None
@@ -86,18 +88,32 @@ class VersionReader:
     def read_pages(self, run_id: str) -> tuple[PublishedPage, ...]:
         return tuple(item.page for item in self.read_inquiry_pages(run_id, for_display=True))
 
+    def read_page_catalog(self, run_id: str, page_id: str | None = None) -> tuple[PublishedPage, ...]:
+        """目录只装配摘要，单页请求只转换目标正文。"""
+        return tuple(item.page for item in self._read_pages(
+            run_id, for_display=True, catalog=True, page_id=page_id,
+        ))
+
     def read_inquiry_pages(self, run_id: str, *, for_display: bool = False) -> tuple[InquiryPage, ...]:
-        with self._published(run_id) as (connection, sources, _):
+        return self._read_pages(run_id, for_display=for_display)
+
+    def _read_pages(
+        self, run_id: str, *, for_display: bool, catalog: bool = False, page_id: str | None = None,
+    ) -> tuple[InquiryPage, ...]:
+        retained: dict[str, bytes] = {}
+        with self._published(
+            run_id, retained=retained, retain_file=lambda path: path == "pages.json" or path.startswith("wiki/"),
+        ) as (connection, sources, _):
             root = self._store.path(run_id)
             digests = dict(connection.execute(
-                "SELECT relative_path, sha256 FROM published_files WHERE run_id=? AND "
-                "(relative_path='pages.json' OR relative_path LIKE 'wiki/%')", (run_id,),
+                "SELECT relative_path, sha256 FROM published_files WHERE run_id=? AND relative_path LIKE 'wiki/%'",
+                (run_id,),
             ))
-            pages_digest = digests.pop("pages.json", None)
-            if pages_digest is None:
-                raise unavailable()
-            content = read_verified(root, "pages.json", pages_digest)
-            pages = validate_pages(root, sources, content, digests)
+            content = retained.pop("pages.json")
+            bodies = {path: body.decode("utf-8") for path, body in retained.items()}
+            retained.clear()
+            pages = validate_pages(root, sources, content, digests, verified_pages=bodies)
+            names = PageNames(pages) if for_display and (not catalog or page_id is not None) else None
             source_index = {} if for_display else {
                 item.cid: InquirySource(item.cid, doc.doc_id, item.zh, item.en)
                 for doc in sources.documents for item in doc.citations
@@ -106,7 +122,7 @@ class VersionReader:
                 InquiryPage(
                     PublishedPage(
                         page.page_id, page.title, page.category, page.aliases,
-                        (delivery_text(body, page, pages) if for_display else body), page.links,
+                        (delivery_text(body, page, pages, names=names) if for_display and body else body), page.links,
                         tuple(dict.fromkeys(item.cid for item in sorted(page.evidence, key=lambda item: item.start))),
                         description=page.description, split_pages=page.split_pages,
                     ),
@@ -117,7 +133,7 @@ class VersionReader:
                           if cid in source_index),
                 )
                 for page in pages.pages
-                for body in (read_verified(root, page.path, digests[page.path]).decode("utf-8"),)
+                for body in (bodies[page.path] if not catalog or page.page_id == page_id else "",)
             )
 
     def read_inquiry_documents(self, run_id: str) -> tuple[InquiryDocument, ...]:
@@ -166,6 +182,9 @@ class VersionReader:
                 for item in doc.citations
             }
             result: list[Evidence] = []
+            zh_lines: dict[str, list[str]] = {}
+            en_lines: dict[str, list[str]] = {}
+            root = self._store.path(run_id)
             for cid in citations:
                 if cid not in dates:
                     raise BuildError(404, "NOT_FOUND", "此版本没有该引用。")
@@ -176,21 +195,20 @@ class VersionReader:
                 if citation.en is not None:
                     if source.en_bytes is None:
                         raise unavailable()
-                    original = _locator(source.en_bytes, citation.en)
-                file = standard[doc_id]
-                text = read_verified(self._store.path(run_id), file.path, file.sha256)
-                result.append({"cid": cid, "doc_id": doc_id, "zh": _locator(text, citation.zh),
+                    if doc_id not in en_lines:
+                        en_lines[doc_id] = text_lines(normalize(source.en_bytes))
+                    original = _locator_from_lines(en_lines[doc_id], citation.en)
+                if doc_id not in zh_lines:
+                    file = standard[doc_id]
+                    zh_lines[doc_id] = text_lines(normalize(read_verified(root, file.path, file.sha256)))
+                result.append({"cid": cid, "doc_id": doc_id, "zh": _locator_from_lines(zh_lines[doc_id], citation.zh),
                                "original": original, "as_of": dates[cid] or None, "basis": None})
             return tuple(result)
 
     def read_gaps(self, run_id: str) -> list[Gap]:
-        with self._published(run_id) as (connection, _, _):
-            row = connection.execute(
-                "SELECT sha256 FROM published_files WHERE run_id=? AND relative_path='report.json'", (run_id,),
-            ).fetchone()
-            if row is None:
-                raise unavailable()
-            report = json.loads(read_verified(self._store.path(run_id), "report.json", row[0]))
+        retained: dict[str, bytes] = {}
+        with self._published(run_id, retained=retained, retain_file=lambda path: path == "report.json") as (connection, _, _):
+            report = json.loads(retained["report.json"])
             if not isinstance(report, dict):
                 raise unavailable()
             issues = report.get("issues")

@@ -78,6 +78,27 @@
 }
 .trace-quick b { color: var(--rust); white-space: nowrap; }
 .trace-quick span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trace-record-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.trace-page-meta { display: flex; flex-direction: column; gap: 4px; margin: 0 0 10px; }
+.trace-page-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.trace-page-path { word-break: break-all; }
+.trace-code-tag { background: var(--trace-selected); border-color: var(--trace-border); color: var(--rust); }
+.trace-overview { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.trace-overview-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 10px; border: 1px solid var(--trace-border); border-radius: 8px; background: var(--trace-soft); font-size: 13px; }
+.trace-overview-note { flex: 1 1 220px; min-width: 0; }
+.trace-overview-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.trace-inline-btn { border: 1px solid var(--trace-border); border-radius: 6px; background: #fff; color: var(--rust); padding: 2px 8px; font-size: 12px; cursor: pointer; }
+.trace-inline-btn:hover { background: var(--trace-hover); }
+.trace-overview-card { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--trace-soft); display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 14px; }
+.trace-overview-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.trace-overview-field dt { font-size: 12px; }
+.trace-overview-val { margin: 0; font-size: 13px; line-height: 1.5; word-break: break-word; }
+.trace-overview-section { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.trace-overview-title { margin: 0; font-size: 12px; }
+.trace-overview-excerpt { max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--trace-soft); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.55; }
+.trace-overview-line { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.trace-overview-lineno { flex: 0 0 auto; font-size: 12px; min-width: 24px; text-align: right; }
+.trace-overview-text { min-width: 0; white-space: pre-wrap; word-break: break-word; }
 .trace-all-files {
   flex: none;
   padding: 5px 12px;

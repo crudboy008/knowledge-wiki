@@ -181,10 +181,9 @@ export class BuildUpload {
       button('取消', () => this.dialog.close(), 'chip'), this.submit))
   }
 
-  open(title: string, pickImmediately: boolean) {
+  open(title: string, _pickImmediately: boolean) {
     this.dialog.show(title, this.form)
     this.changeSource()
-    if (pickImmediately && !this.useSample) this.fileInput.click()
   }
 
   private isOpen = () => this.form.isConnected && (this.dialog.element?.open ?? true)
@@ -239,8 +238,8 @@ export class BuildUpload {
     try {
       if (useSample) this.samples = await api.samples()
       else {
-        const data = await api.run(base)
-        if (data.run.run_id !== base || data.run.status !== 'ready') throw new Error('资料清单与所选发布版本不一致。')
+        const data = await api.runDocuments(base)
+        if (data.run_id !== base) throw new Error('资料清单与所选发布版本不一致。')
         draft.docs = data.documents
         const previous = this.options.previous
         if (previous?.base_run_id === base) {
@@ -366,26 +365,77 @@ export class BuildUpload {
       ...(draft.warning ? [node('p', 'rust', draft.warning)] : []),
     ] : []))
     const size = 4
-    const pages = Math.max(1, Math.ceil(subset.length / size))
-    draft.page = Math.min(draft.page, pages)
-    const shown = subset.slice((draft.page - 1) * size, draft.page * size)
-    this.list.replaceChildren(...shown.map(row => {
-      const label = reviewLabels[row.kind]
-      const control = row.action && button(label, () => { row.action?.(); draft.warning = ''; this.changed() }, 'link')
-      if (control) control.setAttribute('aria-label', `${label} ${row.name}`)
-      const tag = row.kind === 'added' ? '新增' : row.kind === 'replaced' ? '替换' : ''
-      return node('li', 'row', node('span', '', tag && node('span', 'tag', tag), row.name), control)
-    }))
-    if (!shown.length) this.list.append(node('li', 'muted', draft.loading ? '正在核对资料。'
-      : rows.length ? '无匹配文件。' : this.useSample ? '请选择内置案例。' : '请选择文件，或添加示例资料。'))
+    const waitingFiles = !this.useSample && draft.docs === null ? draft.waiting : []
+    const waitingQuery = draft.query.trim().toLowerCase()
+    const waitingShown = waitingQuery ? waitingFiles.filter(file => file.name.toLowerCase().includes(waitingQuery)) : waitingFiles
+    const totalCount = waitingFiles.length ? waitingShown.length : subset.length
+    const pages = Math.max(1, Math.ceil(totalCount / size))
+    draft.page = Math.min(Math.max(1, draft.page), pages)
+    if (waitingFiles.length) {
+      const shown = waitingShown.slice((draft.page - 1) * size, draft.page * size)
+      this.list.replaceChildren(...shown.map(file => node('li', 'row',
+        node('span', '', node('span', 'tag', '待核对'), file.name),
+        node('span', 'muted', draft.loading ? '正在核对资料' : '待加载清单'))))
+      if (!shown.length) this.list.append(node('li', 'muted', '无匹配文件。'))
+    } else {
+      const shown = subset.slice((draft.page - 1) * size, draft.page * size)
+      this.list.replaceChildren(...shown.map(row => {
+        const label = reviewLabels[row.kind]
+        const control = row.action && button(label, () => { row.action?.(); draft.warning = ''; this.changed() }, 'link')
+        if (control) control.setAttribute('aria-label', `${label} ${row.name}`)
+        const tag = row.kind === 'added' ? '新增' : row.kind === 'replaced' ? '替换' : ''
+        return node('li', 'row', node('span', '', tag && node('span', 'tag', tag), row.name), control)
+      }))
+      if (!shown.length) this.list.append(node('li', 'muted', draft.loading ? '正在核对资料。'
+        : rows.length ? '无匹配文件。' : this.useSample ? '请选择内置案例。' : '请选择文件，或添加示例资料。'))
+    }
     this.pagination.replaceChildren()
     if (pages > 1) {
-      const change = (step: number) => { draft.page += step; this.renderList() }
-      const prev = button('上一页', () => change(-1), 'chip')
-      const next = button('下一页', () => change(1), 'chip')
+      const start = (draft.page - 1) * size + 1
+      const end = Math.min(totalCount, draft.page * size)
+      const goto = (target: number) => {
+        const clamped = Math.min(pages, Math.max(1, target))
+        if (clamped === draft.page) return
+        draft.page = clamped
+        this.renderList()
+      }
+      const prev = button('上一页', () => goto(draft.page - 1), 'chip')
+      const next = button('下一页', () => goto(draft.page + 1), 'chip')
       prev.disabled = draft.page <= 1
       next.disabled = draft.page >= pages
-      this.pagination.append(node('span', 'muted', `共 ${subset.length} 份`), prev, `${draft.page} / ${pages}`, next)
+      const pageInput = node('input', 'build-upload-page')
+      pageInput.type = 'text'
+      pageInput.size = 3
+      pageInput.value = String(draft.page)
+      pageInput.setAttribute('inputmode', 'numeric')
+      pageInput.setAttribute('aria-label', '页码')
+      const jump = () => {
+        const raw = pageInput.value.trim()
+        const target = /^\d+$/.test(raw) ? Number(raw) : NaN
+        if (!Number.isInteger(target) || target < 1 || target > pages) {
+          pageInput.value = String(draft.page)
+          return
+        }
+        if (target === draft.page) {
+          pageInput.value = String(draft.page)
+          return
+        }
+        goto(target)
+      }
+      pageInput.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return
+        event.preventDefault()
+        jump()
+      })
+      const go = button('跳转', jump, 'chip')
+      this.pagination.append(
+        node('span', 'muted', `第 ${start}–${end} 份，共 ${totalCount} 份`),
+        prev,
+        `${draft.page} / ${pages}`,
+        next,
+        pageInput,
+        go,
+      )
     }
   }
 

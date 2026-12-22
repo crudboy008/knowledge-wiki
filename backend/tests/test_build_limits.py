@@ -23,7 +23,7 @@ from backend.wiki.main import _build_worker_loop
 from backend.wiki.runtime.limits import MAX_INPUT_TOKENS, BuildLimits, BuildMeter, current_meter
 from backend.wiki.runtime.loop import Budget, ToolLoop
 from backend.wiki.runtime.protocol import (
-    MODEL, BatchQuota, ModelReply, ModelRequest, RuntimeFailure, ToolCall, Usage, request_bytes,
+    EFFORT, MODEL, BatchQuota, ModelReply, ModelRequest, RuntimeFailure, ToolCall, Usage, request_bytes,
 )
 
 _USAGE = Usage(input_tokens=2, output_tokens=1)
@@ -103,8 +103,14 @@ class BuildLimitsTests(unittest.IsolatedAsyncioTestCase):
     async def test_graph_retry_charges_only_dispatched_requests_and_settles_truncation(self) -> None:
         run = _prepared(64)
         graph = BuildGraph(ToolLoop(_Planner(run)))
-        for output_tokens, status in ((2, "candidate"), (65_536, "failed")):
-            with self.subTest(output_tokens=output_tokens):
+        for bank_eval, output_tokens, status in (
+            (False, 2, "candidate"), (False, 65_536, "failed"),
+            (True, 2, "candidate"), (True, 65_536, "failed"),
+        ):
+            with (self.subTest(bank_eval=bank_eval, output_tokens=output_tokens),
+                  patch("backend.wiki.runtime.gateway.BANK_EVAL", bank_eval),
+                  patch("backend.wiki.runtime.protocol.BANK_EVAL", bank_eval),
+                  patch("backend.wiki.runtime.gateway._settings", return_value={"extractor": EFFORT})):
                 efforts = 0
                 sent = 0
                 attempts: list[int] = []
@@ -119,7 +125,12 @@ class BuildLimitsTests(unittest.IsolatedAsyncioTestCase):
                 async def handle(request: httpx.Request) -> httpx.Response:
                     nonlocal sent
                     sent += 1
-                    self.assertNotIn("max_tokens", json.loads(request.content))
+                    body = json.loads(request.content)
+                    self.assertNotIn("max_tokens", body)
+                    if bank_eval:
+                        self.assertEqual(body["reasoning_effort"], EFFORT)
+                    else:
+                        self.assertNotIn("reasoning_effort", body)
                     message = {"role": "assistant", "tool_calls": [{
                         "id": "done", "type": "function", "function": {
                             "name": "finish", "arguments": '{"result":{"fragments":[],"pages":[],"issues":[]}}',
@@ -140,17 +151,21 @@ class BuildLimitsTests(unittest.IsolatedAsyncioTestCase):
                             files = FileTools(RuntimeContext(stage.agent, run.run_id, True, stage.batch))
                             await loop.run_tools(files, system="提取", task="合成资料", stop=stop, batch_quota=quota)
 
-                result = await graph.run(run, Worker(), _Events().emit, asyncio.Event(), finish_usage=usage.append)
+                events = _Events()
+                result = await graph.run(run, Worker(), events.emit, asyncio.Event(), finish_usage=usage.append)
                 self.assertEqual(result.status, status, result.failures)
-                self.assertEqual(attempts, [1, 2])
-                self.assertEqual((efforts, sent, quota.requests_left), (2, 1, 0))
+                self.assertEqual(attempts, [1, 2] if bank_eval or status == "failed" else [1])
+                self.assertEqual((efforts, sent, quota.requests_left), (2 if bank_eval else 0, 1, 0))
                 self.assertEqual(sum(row.requests for row in usage[0].roles), 2)
                 extractor = usage[0].roles[1]
                 self.assertEqual((extractor.requests, extractor.input_tokens, extractor.output_tokens,
                                   extractor.estimated_tokens), (1, 5500, output_tokens, 0))
                 self.assertEqual(usage[0].cost_reserved_micro_cny, 0)
                 if status == "failed":
-                    self.assertIn("模型达到长度限制，输出被截断", result.failures[-1])
+                    failures = [event.message for event in events if event.batch_state == "failed"]
+                    self.assertEqual(len(failures), 2)
+                    self.assertIn("模型达到长度限制，输出被截断", failures[1 if bank_eval else 0])
+                    self.assertEqual(result.failures[-1], failures[-1])
 
     def test_usage_snapshot_counts_partial_reply_zero_and_pending_reservation(self) -> None:
         meter = BuildMeter(BuildLimits(requests=13, tokens=2_200_000, seconds=8.25))
@@ -281,7 +296,7 @@ class BuildLimitsTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_failures_charge_only_actual_attempts_including_organizer(self) -> None:
         run = _prepared()
         second = run.batches[1].batch_id
-        for agent, batch, counts in (("resolver", None, (1, 3, 1, 3, 1)), ("analyzer", second, (1, 3, 1, 4, 1))):
+        for agent, batch, counts in (("resolver", None, (1, 3, 1, 0, 0)), ("analyzer", second, (1, 3, 1, 4, 1))):
             with self.subTest(agent=agent):
                 async def behavior(stage: StageTask, stop: asyncio.Event) -> None:
                     if stage.agent == agent and stage.batch == batch:
@@ -292,11 +307,16 @@ class BuildLimitsTests(unittest.IsolatedAsyncioTestCase):
                 result = await BuildGraph(ToolLoop(_Planner(run))).run(
                     run, _Worker(behavior), events.emit, asyncio.Event(), finish_usage=usage.append,
                 )
-                self.assertEqual(result.status, "candidate")
-                self.assertEqual(result.failures, ())
                 failures = [e.message for e in events if (e.agent, e.batch) == (agent, batch) and "执行失败" in e.message]
-                self.assertEqual(result.warnings, (failures[-1],))
-                self.assertEqual(events[-1].agent, "organizer")
+                if agent == "resolver":
+                    self.assertEqual(result.status, "failed")
+                    self.assertTrue(result.failures)
+                    self.assertFalse(any(e.agent in ("analyzer", "organizer") for e in events))
+                else:
+                    self.assertEqual(result.status, "candidate")
+                    self.assertEqual(result.failures, ())
+                    self.assertEqual(result.warnings, (failures[-1],))
+                    self.assertEqual(events[-1].agent, "organizer")
                 self.assertEqual(len(usage), 1)
                 self.assertEqual(tuple(row.requests for row in usage[0].roles), counts)
                 event_usage = events[-1].usage

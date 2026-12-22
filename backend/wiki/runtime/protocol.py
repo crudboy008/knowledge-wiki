@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Literal, Protocol, TypeAlias, cast, runtime_checkable
 
-from ..model_route import MAGPIE_FLASH_MODEL, MODEL as MODEL, OFFICIAL_MODEL
+from ..model_route import BANK_EVAL, COMPAT_MODE, MAGPIE_FLASH_MODEL, MODEL as MODEL, OFFICIAL_MODEL, Connection
 
 Role = Literal["builder", "extractor", "resolver", "analyzer", "organizer", "analyst", "baseline"]
 Scope = Literal["wiki", "raw"]
@@ -16,6 +16,9 @@ Json: TypeAlias = str | int | float | bool | None | list["Json"] | dict[str, "Js
 JsonObject: TypeAlias = dict[str, Json]
 
 EFFORT = "high"
+REPORTED_EFFORT_LABELS = {
+    "none": "关闭", "minimal": "最低", "low": "低", "medium": "中", "high": "高", "xhigh": "极高", "max": "最高",
+}  # 已识别的上游档位回显及日志中文名称，不作为请求配置。
 ROLES = frozenset(("builder", "extractor", "resolver", "analyzer", "organizer", "analyst", "baseline"))
 
 ErrorCode = Literal[
@@ -46,6 +49,28 @@ class RuntimeFailure(Exception):
     def __init__(self, code: ErrorCode) -> None:
         self.code = code  # 稳定的错误类别，供应用层决定收尾方式
         super().__init__(_MESSAGES[code])
+
+
+class RetryableTransport(RuntimeFailure):
+    """没有完整结果，允许由业务轮账本决定是否补试。"""
+
+    def __init__(self, code: ErrorCode = "UPSTREAM_ERROR", *, retry_after: float | None = None) -> None:
+        self.retry_after = retry_after
+        super().__init__(code)
+
+
+class NonRetryableTransport(RuntimeFailure):
+    """传输拒绝或本地执行者未能确认退出。"""
+
+    def __init__(self, code: ErrorCode = "UPSTREAM_ERROR", *, connection_invalid: bool = False,
+                 cleanup_unconfirmed: bool = False) -> None:
+        self.connection_invalid = connection_invalid
+        self.cleanup_unconfirmed = cleanup_unconfirmed
+        super().__init__(code)
+        if cleanup_unconfirmed:
+            self.args = ("无法确认本地传输进程已退出，暂停该并发许可，请检查本机。",)
+        elif connection_invalid and code == "FORBIDDEN":
+            self.args = ("模型连接被拒绝，请核对地址、模型与认证配置。",)
 
 
 class InquiryReviewRequired(RuntimeFailure):
@@ -93,6 +118,19 @@ class Usage:
     input_tokens: int | None = None  # 输入词元数，缺失表示上游未提供
     output_tokens: int | None = None  # 输出词元数，缺失表示上游未提供
     reasoning_tokens: int | None = None  # 推理词元数，缺失表示上游未提供
+
+
+class DeliveryStopped(RuntimeFailure):
+    """本轮不可再发送，留待人工续接。"""
+
+    def __init__(self, message: str = "无法确认送达或上游终态，已停止后续派发。", *, uncertain: bool = True) -> None:
+        self.uncertain = uncertain  # 送达不明需全局停止，已确认终态的纠错耗尽只结束当前角色。
+        super().__init__("UPSTREAM_ERROR")
+        self.args = (message,)
+
+
+class LocalToolLoop(RuntimeFailure):
+    """本机代理明确未外发，要求纠正工具循环。"""
 
 
 class RejectedModelReply(RuntimeFailure):
@@ -164,8 +202,8 @@ class ModelRequest:
         return MODEL
 
     @property
-    def reasoning_effort(self) -> str:
-        return EFFORT
+    def reasoning_effort(self) -> str | None:
+        return EFFORT if BANK_EVAL else None
 
 
 @dataclass(frozen=True)
@@ -221,27 +259,39 @@ def tool_content(value: Json) -> str:
 PRODUCTION_STREAM = True  # 正式应用所有角色（含无工具规划）统一流式传输。
 
 
-def request_body(request: ModelRequest, *, stream: bool) -> JsonObject:
+def request_body(
+    request: ModelRequest, *, stream: bool, bank_eval: bool | None = None, compatible: bool | None = None,
+    connection: Connection | None = None,
+) -> JsonObject:
     """统一构造网关报文，调用预算和实际发送覆盖相同字段。"""
+    bank_eval = BANK_EVAL if bank_eval is None else bank_eval
+    compatible = COMPAT_MODE if compatible is None else compatible
+    messages = list(request.messages)
+    if (not connection.pass_reasoning if connection is not None else compatible):
+        messages = [
+            {key: value for key, value in message.items() if key not in ("reasoning_content", "reasoning")}
+            for message in messages
+        ]
     body: JsonObject = {
-        "model": request.model,  # 已获准的模型路由
-        "reasoning_effort": request.reasoning_effort,  # 已核对的角色推理档位
-        "messages": list(request.messages),  # 含工具回填和历史消息
+        "model": connection.model if connection is not None else request.model,  # 启动时固定的模型路由
+        "messages": cast(list[Json], messages),  # 含工具回填和历史消息
         "stream": stream,  # 是否请求流式响应
     }
-    if request.model == OFFICIAL_MODEL:
-        body["thinking"] = {"type": "enabled"}  # 官方思考模式，档位沿用原角色设置。
+    if bank_eval:
+        body["reasoning_effort"] = EFFORT  # 独立评测保留原档位。
+    if (connection.thinking if connection is not None else not compatible and request.model == OFFICIAL_MODEL):
+        body["thinking"] = {"type": "enabled"}  # 固定官方直连保留原思考开关。
     if request.tools:
         body["tools"] = list(request.tools)  # 仅包含当前角色获准工具
     if request.max_tokens is not None:
         body["max_tokens"] = request.max_tokens  # 本轮可用的生成额度，含推理
-    if stream and (request.model in (OFFICIAL_MODEL, MAGPIE_FLASH_MODEL)
+    if stream and (connection is not None or compatible or request.model in (OFFICIAL_MODEL, MAGPIE_FLASH_MODEL)
                    or request.role not in ("analyst", "baseline") or request.max_tokens is not None):
         body["stream_options"] = {"include_usage": True}  # 请求结束前返回词元用量，缺失时按预留值记账
     return body
 
 
-def request_bytes(request: ModelRequest) -> int:
+def request_bytes(request: ModelRequest, *, connection: Connection | None = None) -> int:
     """按正式网关的流式策略和 HTTPX 的紧凑 UTF-8 编码计算完整请求体字节。"""
-    body = request_body(request, stream=PRODUCTION_STREAM)
+    body = request_body(request, stream=PRODUCTION_STREAM, connection=connection)
     return len(json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))

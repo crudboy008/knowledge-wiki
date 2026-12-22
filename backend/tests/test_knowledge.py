@@ -171,7 +171,10 @@ class KnowledgeFixtureModel:
             denied, = updates
             self._require_fixture(denied["code"] == "FORBIDDEN" and "data" not in denied)
             self._require_fixture("请" in denied["message"] and source_key not in denied["message"])
-            updates = yield (self._write("metrics-d0002", f"{name}披露的交易价格",
+            foreign, = yield (self._write("metrics-d0002", f"{name}披露的交易价格",
+                                          self._fact(f"[[{entity_page}]] 披露星桥交易价格{price}。", citations)),)
+            self._require_fixture(foreign["code"] == "FORBIDDEN" and "data" not in foreign)
+            updates = yield (self._write(f"metrics-{part['source_key']}", f"{name}披露的交易价格",
                                          self._fact(f"[[{entity_page}]] 披露星桥交易价格{price}。", citations)),)
         self._require_fixture(all(update["ok"] for update in updates))
         yield tuple(self._read_changed(update["data"]) for update in updates)
@@ -618,12 +621,12 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum(event.tool == "read_lines" for event in self.events), 9)
         self.assertEqual(worker.audit().extracted, frozenset(("f0001",)))
 
-    async def test_unknown_source_refused_and_registered_cross_batch_source_accepted(self) -> None:
+    async def test_unknown_and_other_batch_metric_writes_refused_then_own_source_accepted(self) -> None:
         model = KnowledgeFixtureModel(check_source_scope=True)
         worker = self.worker(model)
         await worker.execute(StageTask("extractor", "合成测试", "b0001", 1), Event())
         path, = self.root.joinpath("wiki/metrics").iterdir()
-        self.assertEqual(path.stem, "metrics-d0002")
+        self.assertEqual(path.stem, "metrics-d0001")
         self.assertIn("[d0001-c0001]", path.read_text(encoding="utf-8"))
         self.assertEqual(len(list(self.root.joinpath("wiki/entities").iterdir())), 1)
         self.assertEqual(worker.audit().extracted, frozenset(("f0001",)))

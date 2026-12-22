@@ -43,22 +43,31 @@ class SharedEditAccessTest(TestCase):
         old_page = self.worker._pages[key]
         row = created["end"]
         self.read(second, key, 1, len(old_page.lines))
+        self.assertIn(proof, self.read(second, "d1", 1, 3, scope="raw")["citations"])
         with self.assertRaises(LookupDenied) as error:
-            self.read(second, "d1", 1, 3, scope="raw")
-        self.assertEqual(error.exception.reason, "raw_batch")
+            self.read(second, "d99", 1, 3, scope="raw")
+        self.assertEqual(error.exception.reason, "raw_document")
         other = self.read(second, "d2", 1, 1, scope="raw")["citations"][0]
         second.begin_response()
+        with self.assertRaises(LookupDenied) as denied:
+            self.tool(second, EditText(page_id=key, start=row, end=row, content=f"另份披露确认乙事项。 [{other}]"))
+        self.assertEqual(denied.exception.reason, "source_scope")
+        self.assertEqual(self.worker._pages[key], old_page)
+        # 跨批原文可供引用，指标页只有本来源的负责批次能改，且只交付本批片段。
+        self.assertIn(other, self.read(first, "d2", 1, 1, scope="raw")["citations"])
+        self.read(first, key, 1, len(old_page.lines))
+        first.begin_response()
         for bad in ("d3-c0001", "d99-c1000"):
             with self.subTest(citation=bad), self.assertRaises(PageTextError):
-                self.tool(second, EditText(page_id=key, start=row, end=row,
+                self.tool(first, EditText(page_id=key, start=row, end=row,
                                            content=f"有据事实 [{other}]\n未经查证 [{bad}]"))
             self.assertEqual(self.worker._pages[key], old_page)
-        updated = self.tool(second, EditText(page_id=key, start=row, end=row,
+        updated = self.tool(first, EditText(page_id=key, start=row, end=row,
                                             content=f"另份披露确认乙事项。 [{other}]"))
         with self.assertRaises(PendingReadback):
-            self.tool(second, EditText(page_id=key, content=f"继续追加。 [{other}]"))
-        self.assertEqual(self.read_back(second, updated)["citations"], [other])
-        self.assertEqual(second.finish({"fragments": ["f0002"]})["pages"], [key])
+            self.tool(first, EditText(page_id=key, content=f"继续追加。 [{other}]"))
+        self.assertEqual(self.read_back(first, updated)["citations"], [other])
+        self.assertEqual(first.finish({"fragments": ["f0001"]})["pages"], [key])
 
         current = self.worker._pages[key]
         self.assertEqual(current.source_doc_id, "d1")

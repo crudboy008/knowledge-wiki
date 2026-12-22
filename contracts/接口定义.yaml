@@ -70,6 +70,33 @@ paths:
           $ref: '#/components/responses/E422'
         '500':
           $ref: '#/components/responses/E500'
+  /libraries/{library_id}/chats:
+    get:
+      summary: 按最近更新时间倒序列出库内已发布版本的会话
+      parameters:
+      - {name: library_id, in: path, description: 知识库编号, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: 返回可读取的会话及未通过本地校验的有会话版本
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [library_id, chats, failed_run_ids]
+                properties:
+                  library_id: {type: string, description: 知识库编号}
+                  chats: {$ref: '#/components/schemas/Chats'}
+                  failed_run_ids:
+                    type: array
+                    items: {type: string}
+                    description: 本库有会话但无法通过本地校验的已发布版本编号
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '500':
+          $ref: '#/components/responses/E500'
   /samples:
     get:
       summary: 列出样例及资料
@@ -103,7 +130,7 @@ paths:
     post:
       summary: 确认材料并启动全量构建
       parameters:
-      - {name: X-Library-Id, in: header, description: 目标知识库编号，旧客户端省略时使用默认库, required: false, schema: {type: string}}
+      - {name: X-Library-Id, in: header, description: 显式续接必填目标知识库编号，普通构建省略时使用默认库, required: false, schema: {type: string}}
       - name: Idempotency-Key
         in: header
         description: 同一用户动作重试复用的唯一键
@@ -138,6 +165,35 @@ paths:
           multipart/form-data:
             schema:
               $ref: '#/components/schemas/Build'
+  /runs/{run_id}/resume-preview:
+    get:
+      summary: 核对本库失败任务的续接位置、提取汇合证据与后继状态
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        description: 当前查阅的构建任务编号，已执行的后继引导至原提取汇合任务
+        schema: {type: string, pattern: '^r-[0-9a-f]{32}$'}
+      - name: X-Library-Id
+        in: header
+        required: true
+        description: 目标知识库编号
+        schema: {type: string, minLength: 1}
+      responses:
+        '200':
+          description: 只读预览，含允许确认条件或阻断原因
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResumePreview'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '422':
+          $ref: '#/components/responses/E422'
+        '500':
+          $ref: '#/components/responses/E500'
   /runs/{run_id}:
     get:
       summary: 读取构建快照、原始资料清单及报告
@@ -784,6 +840,61 @@ paths:
           $ref: '#/components/responses/E422'
         '500':
           $ref: '#/components/responses/E500'
+  /runs/{run_id}/documents:
+    get:
+      summary: 查询同一已发布版本的完整资料清单，不读取构建事件或历史
+      parameters:
+      - {name: run_id, in: path, description: 已发布构建编号, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: 校验发布包与资料归属后按登记顺序返回全部资料摘要
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [run_id, documents]
+                properties:
+                  run_id: {type: string, description: 已发布构建编号}
+                  documents:
+                    type: array
+                    description: 全部输入资料摘要
+                    items: {$ref: '#/components/schemas/Doc'}
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '500':
+          $ref: '#/components/responses/E500'
+  /runs/{run_id}/overview:
+    get:
+      summary: 查询已发布版本的资料数量、页面数量与资料预览
+      parameters:
+      - {name: run_id, in: path, description: 已发布构建编号, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: 已通过同一版核验的概览数据
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [run_id, document_count, page_count, documents]
+                properties:
+                  run_id: {type: string, description: 已发布构建编号}
+                  document_count: {type: integer, minimum: 0, description: 确认的资料总数}
+                  page_count: {type: integer, minimum: 0, description: 知识目录的页面总数}
+                  documents:
+                    type: array
+                    maxItems: 4
+                    items: {$ref: '#/components/schemas/Doc'}
+                    description: 按登记顺序预览最多四份资料
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '500':
+          $ref: '#/components/responses/E500'
   /runs/{run_id}/pages:
     get:
       summary: 浏览目录或关键词搜索
@@ -878,6 +989,33 @@ paths:
           $ref: '#/components/responses/E422'
         '500':
           $ref: '#/components/responses/E500'
+  /runs/{run_id}/graph:
+    get:
+      summary: 查看已发布知识图谱
+      description: 从指定发布版投影实体、指标和页面关联。业务关系和指标归属取自有同版引用的明确事实行，页间链接单独呈现。
+      parameters:
+      - name: run_id
+        in: path
+        description: 构建或版本编号
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: 读取已发布图谱成功，可通过同版页面及引用接口回查
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KnowledgeGraph'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '422':
+          $ref: '#/components/responses/E422'
+        '500':
+          $ref: '#/components/responses/E500'
   /chats:
     get:
       summary: 按最近更新时间倒序列出会话
@@ -907,6 +1045,7 @@ paths:
     post:
       summary: 为成功版本新建会话
       parameters:
+      - $ref: '#/components/parameters/WikiInstance'
       - name: Idempotency-Key
         in: header
         description: 同一用户动作重试复用的唯一键
@@ -924,7 +1063,11 @@ paths:
         '404':
           $ref: '#/components/responses/E404'
         '409':
-          $ref: '#/components/responses/E409'
+          description: 缺少实例标识或实例过期时返回 STATE_CHANGED，请重新打开会话。同一动作键用于不同输入时返回 KEY_CONFLICT。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '422':
           $ref: '#/components/responses/E422'
         '500':
@@ -1068,6 +1211,7 @@ paths:
     post:
       summary: 提交知识库问题
       parameters:
+      - $ref: '#/components/parameters/WikiInstance'
       - name: chat_id
         in: path
         description: 会话编号
@@ -1094,7 +1238,11 @@ paths:
         '404':
           $ref: '#/components/responses/E404'
         '409':
-          $ref: '#/components/responses/E409'
+          description: 缺少实例标识或实例过期时返回 STATE_CHANGED，请重新打开会话。同一动作键用于不同输入时返回 KEY_CONFLICT。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '422':
           $ref: '#/components/responses/E422'
         '500':
@@ -1200,8 +1348,9 @@ paths:
   /chats/{chat_id}/turns/{turn_no}/compare:
     post:
       summary: 手动发起独立原文对照
-      description: 知识侧已完成、失败或停止且会话空闲时可手动发起。使用本轮补全问题，缺失时沿用用户原句。原文侧失败或停止后可在会话空闲时手动重试。原轮次、版本及知识侧结果不变。新动作换去重键和流编号，网络重发沿用原键。成功后仅查看已有结果。
+      description: 知识侧已完成、失败或停止且会话空闲时可手动发起。使用本轮补全问题，缺失时沿用用户原句。原文侧失败或停止后可在会话空闲时手动重试，并用 X-Wiki-Retry-Stream 绑定原文侧前驱流。原轮次、版本及知识侧结果不变。新动作换去重键和流编号，网络重发沿用原键。成功后仅查看已有结果。
       parameters:
+      - $ref: '#/components/parameters/WikiInstance'
       - name: chat_id
         in: path
         description: 会话编号
@@ -1216,6 +1365,13 @@ paths:
         schema:
           type: integer
           minimum: 1
+      - name: X-Wiki-Retry-Stream
+        in: header
+        description: 首次原文对照省略。手动重试时必填，值为本轮最近一次失败或停止的原文对照流编号。重复提交沿用首次重试的前驱流编号和动作去重键。
+        required: false
+        schema:
+          type: string
+          minLength: 1
       - name: Idempotency-Key
         in: header
         description: 同一用户动作重试复用的唯一键
@@ -1235,7 +1391,11 @@ paths:
         '404':
           $ref: '#/components/responses/E404'
         '409':
-          $ref: '#/components/responses/E409'
+          description: 缺少实例标识或实例过期时返回 STATE_CHANGED，请重新打开会话。同一动作键用于不同输入时返回 KEY_CONFLICT。原文对照重试前驱过期时同样返回 STATE_CHANGED。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '422':
           $ref: '#/components/responses/E422'
         '500':
@@ -1246,6 +1406,7 @@ paths:
     post:
       summary: 停止指定回答流
       parameters:
+      - $ref: '#/components/parameters/WikiInstance'
       - name: chat_id
         in: path
         description: 会话编号
@@ -1284,7 +1445,11 @@ paths:
         '404':
           $ref: '#/components/responses/E404'
         '409':
-          $ref: '#/components/responses/E409'
+          description: 缺少实例标识或实例过期时返回 STATE_CHANGED，请重新打开会话。同一动作键用于不同输入时返回 KEY_CONFLICT。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '422':
           $ref: '#/components/responses/E422'
         '500':
@@ -1305,6 +1470,15 @@ paths:
         '500':
           $ref: '#/components/responses/E500'
 components:
+  parameters:
+    WikiInstance:
+      name: X-Wiki-Instance
+      in: header
+      required: true
+      description: 新建会话时使用当前页面的服务实例标识。提问、原文对照和停止沿用会话原实例标识，旧提交不得替换实例标识后补发。
+      schema:
+        type: string
+        minLength: 1
   schemas:
     Library:
       description: 知识库摘要
@@ -1484,7 +1658,7 @@ components:
       description: 可用的内置案例
     Build:
       type: object
-      description: 确认资料并启动全量构建
+      description: 确认资料并启动构建或从提取、集中解疑位置续接
       additionalProperties: false
       properties:
         confirmed:
@@ -1495,6 +1669,26 @@ components:
           type: string
           minLength: 1
           description: 内置样例编号，与旧版本互斥
+        resume_run_id:
+          type: string
+          pattern: '^r-[0-9a-f]{32}$'
+          description: 专用网页同库原任务编号
+        resume_stage:
+          type: string
+          enum: [resolver, extractor]
+          description: 预览后明确目标库，resolver（解疑及后续）或 extractor（规划和提取），旧提取入口可省略
+        preview_digest:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 确认时回传的完整服务端预览摘要，绑定原汇合点、最近后继及待补轮次
+        extra_rounds:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          description: 只在显式续接确认额外发送时填写。完整回传预览给出的待补轮次摘要，每值一个同名多段表单字段。每轮授权新增一次发送，可能重复计费。
         base_run_id:
           type: string
           minLength: 1
@@ -1520,6 +1714,8 @@ components:
       required:
       - confirmed
       oneOf:
+      - required:
+        - resume_run_id
       - required:
         - sample_id
         not:
@@ -1547,6 +1743,24 @@ components:
           - required:
             - sample_id
       allOf:
+      - if:
+          anyOf:
+          - required: [resume_stage]
+          - required: [preview_digest]
+          - required: [extra_rounds]
+        then:
+          required: [resume_run_id, resume_stage, preview_digest]
+          not:
+            required: [version_name]
+      - if:
+          required: [resume_run_id]
+        then:
+          not:
+            anyOf:
+            - required: [files]
+            - required: [base_run_id]
+            - required: [sample_id]
+            - required: [keep_ids]
       - if:
           required:
           - keep_ids
@@ -2000,6 +2214,152 @@ components:
       - failures
       - issues
       - checks
+    ResumePreview:
+      type: object
+      description: 仅本地核对同库续接条件，预览不占用构建名额
+      additionalProperties: false
+      properties:
+        eligible:
+          type: boolean
+          description: 是否允许人工确认
+        mode:
+          type: string
+          enum: [extractor, resolver, resolver_restart, unavailable]
+          description: extractor（继续提取）、resolver（从集中解疑续接）、resolver_restart（从原提取汇合点重新开始）或 unavailable（不可确认）
+        reasons:
+          type: array
+          items: {type: string}
+          description: 阻断原因或历史档案提示
+        resume_run_id:
+          type: string
+          description: 续接来源编号；不允许从后继确认时指向同库原提取汇合任务
+        resume_stage:
+          type: string
+          enum: [resolver, extractor]
+          description: 解疑或提取入口
+        preview_digest:
+          type: [string, 'null']
+          pattern: '^[a-f0-9]{64}$'
+          description: 绑定本次阶段、任务和待补轮次的确认摘要，无法确认或旧提取预览时为空
+        extra_rounds:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            pattern: '^[a-f0-9]{64}$'
+          description: 已用尽自动发送名额且仍未获得结果的逻辑轮次摘要。只有预览允许确认时可提交额外授权。
+        metering_status:
+          type: string
+          enum: [confirmed, unknown]
+          description: 新版建库历史尝试的计量状态，confirmed（已核实）或 unknown（存在未知用量）。
+        planning_required:
+          type: boolean
+          description: 规划和提取续接时，是否尚未取得有效计划，需另发规划请求
+        successor_run_id:
+          type: [string, 'null']
+          description: 已受理后继任务编号，无后继时为空
+        executed_stages:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [resolver, analyzer, organizer]}
+          description: 最近后继已进入的阶段，resolver（集中解疑）、analyzer（核查）、organizer（全库整理）；旧模式为空列表
+        local_publish:
+          type: boolean
+          description: 仅已核实整理交付、旧请求终态及全部核查时返回真。本次只在本机复验并登记，不请求模型，待执行阶段为空。
+        restart_stages:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [resolver, analyzer, organizer]}
+          description: 本次还需发起的阶段，按 resolver（集中解疑）、analyzer（核查）、organizer（全库整理）的顺序给出连续尾段，已核实的阶段省略，核查仅补待查批次。旧模式为空列表
+        delivery_status:
+          type: [string, 'null']
+          enum: [confirmed, uncertain, null]
+          description: 旧请求送达终态 confirmed（已核实）或 uncertain（未明）；旧模式为空
+        source_documents:
+          type: [integer, 'null']
+          minimum: 0
+          description: 原件数，缺证时为空
+        reused_batches:
+          type: [integer, 'null']
+          minimum: 0
+          description: 复用提取批数，缺证时为空
+        frozen_issues:
+          type: [integer, 'null']
+          minimum: 0
+          description: 冻结疑问数，缺证时为空
+        isolated_changes:
+          type: [integer, 'null']
+          minimum: 0
+          description: 隔离改动数，缺证时为空
+        derived_views:
+          type: [integer, 'null']
+          minimum: 0
+          description: 重建派生视图数，缺证时为空
+        pending_checks:
+          type: [integer, 'null']
+          minimum: 0
+          description: 待核查批数，缺证时为空
+      required: [eligible, mode, reasons, resume_run_id, resume_stage, preview_digest, successor_run_id,
+                 executed_stages, restart_stages, delivery_status, source_documents, reused_batches, frozen_issues,
+                 isolated_changes, derived_views, pending_checks]
+    HistorySegment:
+      type: object
+      additionalProperties: false
+      description: 同库实际任务的一段，复用不重复计量
+      properties:
+        run_id:
+          type: string
+          description: 本段任务编号
+        status:
+          type: string
+          description: 本段实际状态
+        elapsed_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 本段时长毫秒，缺证时为空
+        requests:
+          type: [integer, 'null']
+          minimum: 0
+          description: 实发请求数，缺证时为空
+        input_tokens:
+          type: [integer, 'null']
+          minimum: 0
+          description: 输入词元，缺证时为空
+        output_tokens:
+          type: [integer, 'null']
+          minimum: 0
+          description: 输出词元，缺证时为空
+      required: [run_id, status, elapsed_ms, requests, input_tokens, output_tokens]
+    BuildHistory:
+      type: object
+      additionalProperties: false
+      description: 同库续接链计时与缺口
+      properties:
+        segments:
+          type: array
+          items: {$ref: '#/components/schemas/HistorySegment'}
+          description: 各段实际用量
+        gaps:
+          type: array
+          items: {type: string}
+          description: 历史记录缺口
+        elapsed_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 经过时间毫秒，缺证时为空
+        active_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 运行时间并集毫秒，缺证时为空
+        gap_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 间隔毫秒，缺证时为空
+        model_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: 模型请求区间并集毫秒，缺证时为空
+      required: [segments, gaps, elapsed_ms, active_ms, gap_ms, model_ms]
     RunDetail:
       type: object
       description: 进度快照及历史详情
@@ -2037,6 +2397,43 @@ components:
           type: integer
           minimum: 0
           description: 快照最后序号，尚无事件为零
+        resume_run_id:
+          type: string
+          description: 本段所用原任务编号
+        successor_run_id:
+          type: string
+          description: 最新后继编号
+        resume_stage:
+          type: string
+          enum: [resolver, extractor]
+          description: 本次从解疑或提取续接
+        history:
+          $ref: '#/components/schemas/BuildHistory'
+          description: 同库续接链时间与用量
+        source_documents:
+          type: [integer, 'null']
+          minimum: 0
+          description: 原件数，缺证时为空
+        reused_batches:
+          type: [integer, 'null']
+          minimum: 0
+          description: 复用提取批数，缺证时为空
+        frozen_issues:
+          type: [integer, 'null']
+          minimum: 0
+          description: 冻结疑问数，缺证时为空
+        isolated_changes:
+          type: [integer, 'null']
+          minimum: 0
+          description: 隔离改动数，缺证时为空
+        derived_views:
+          type: [integer, 'null']
+          minimum: 0
+          description: 重建派生视图数，缺证时为空
+        pending_checks:
+          type: [integer, 'null']
+          minimum: 0
+          description: 待核查批数，缺证时为空
       required:
       - run
       - documents
@@ -2093,6 +2490,142 @@ components:
       items:
         $ref: '#/components/schemas/PageLink'
       description: 目录或搜索结果
+    KnowledgeGraph:
+      type: object
+      description: 同一已发布版本的节点与有向边
+      additionalProperties: false
+      required: [nodes, edges]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphNode'
+        edges:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphEdge'
+    GraphNode:
+      type: object
+      additionalProperties: false
+      required: [id, title, kind, page_id]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: 同版图谱节点编号，指标编号独立于所在页
+        title:
+          type: string
+          minLength: 1
+          description: 知识页标题或事实行中的指标名称
+        kind:
+          type: string
+          enum: [entity, metric, document, page]
+          description: 实体、指标、文档或普通知识页
+        page_id:
+          type: string
+          minLength: 1
+          description: 跳转知识详情时使用的同版知识页编号
+        citation_ids:
+          type: array
+          uniqueItems: true
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+          description: 指标采用本指标行的引用，其他节点采用所在页面引用
+        metric:
+          $ref: '#/components/schemas/GraphMetric'
+    GraphMetric:
+      type: object
+      additionalProperties: false
+      required: [value]
+      properties:
+        value:
+          type: string
+          minLength: 1
+          description: 指标行实际记录的数值，保留原精度及同列单位
+        currency:
+          type: string
+          minLength: 1
+          description: 指标行单独列明的币种
+        unit:
+          type: string
+          minLength: 1
+          description: 单独列明的原单位
+        period:
+          type: string
+          minLength: 1
+          description: 指标行明示的期间
+        definition:
+          type: string
+          minLength: 1
+          description: 指标行明示的定义或口径
+        nature:
+          type: string
+          minLength: 1
+          description: 指标行明示的事实性质，例如披露或合同约定
+    GraphEdge:
+      type: object
+      additionalProperties: false
+      required: [id, source, target, kind]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: 同版图谱边编号
+        source:
+          type: string
+          minLength: 1
+          description: 起点节点编号
+        target:
+          type: string
+          minLength: 1
+          description: 终点节点编号
+        kind:
+          type: string
+          enum: [relation, metric, link]
+          description: 业务关系、指标归属或知识页链接
+        label:
+          type: string
+          minLength: 1
+          description: 业务关系表述或导航类别
+        page_id:
+          type: string
+          minLength: 1
+          description: 事实或页间链接所在的同版页面编号
+        citation_ids:
+          type: array
+          uniqueItems: true
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+          description: 业务边的同一事实行引用，可逐项回查。知识页链接没有此字段。
+        effective:
+          type: string
+          minLength: 1
+          description: 中文字段式关系行保留的原有效区间
+        valid_from:
+          type: string
+          minLength: 1
+          description: 分列关系行保留的有效起始日期原文
+        valid_to:
+          type: string
+          minLength: 1
+          description: 分列关系行保留的有效截止日期原文
+        qualifier:
+          type: string
+          minLength: 1
+          description: 中文字段式关系行声明的限制或争议口径
+      if:
+        properties:
+          kind:
+            enum: [relation, metric]
+      then:
+        required: [page_id, citation_ids]
+      else:
+        not:
+          required: [citation_ids]
     Page:
       type: object
       description: 只读知识详情

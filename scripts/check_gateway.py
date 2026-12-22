@@ -5,19 +5,19 @@ import json
 import secrets
 import subprocess
 import time
-from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
 from backend.wiki.domain.plan import PlanViolation, validate_plan
-from backend.wiki.model_route import MAGPIE_BASE_URL, MODEL as MODEL, OFFICIAL_MODEL as OFFICIAL_MODEL, ROUTE_LABEL, project_key
+from backend.wiki.model_route import (
+    BANK_EVAL, BASE_URL, COMPAT_MODE, MODEL, MODEL_CONFIG_PATH, OFFICIAL_MODEL, ROUTE_LABEL, project_key,
+)
+from backend.wiki.runtime.protocol import EFFORT, ModelRequest, Role as ModelRole, request_body as model_body
 
-ROOT = Path(__file__).resolve().parents[1]
-GATEWAY = "https://api.deepseek.com/" if MODEL == OFFICIAL_MODEL else MAGPIE_BASE_URL
-LABELS = {
+LABELS: dict[ModelRole, str] = {
     "builder": "构建规划", "extractor": "知识提取", "resolver": "冲突消解",
     "analyzer": "知识核查", "organizer": "知识整理", "analyst": "知识库问答",
     "baseline": "原文对照",
@@ -29,12 +29,12 @@ class StrictModel(BaseModel):
 
 
 class Role(StrictModel):
-    reasoning_effort: Literal["high"]  # 当前所有应用角色均只允许高档
+    reasoning_effort: Literal["high"]  # 独立银行评测的固定请求档位。
 
 
 class Settings(StrictModel):
     model: str  # 唯一获准的网关模型路由
-    roles: dict[str, Role]  # 应用角色与各自的请求档位
+    roles: dict[str, Role] | None = None  # 独立评测角色配置，亦可读取旧应用配置。
 
 
 def require(condition: bool, message: str) -> None:
@@ -43,60 +43,70 @@ def require(condition: bool, message: str) -> None:
 
 
 def settings() -> Settings:
-    path = ROOT / "config/应用模型配置.yaml"
-    config = Settings.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
-    require(config.model == MODEL and config.roles.keys() == LABELS.keys(), "模型或角色清单有误")
+    if COMPAT_MODE:
+        return Settings(model=MODEL)
+    config = Settings.model_validate(yaml.safe_load(MODEL_CONFIG_PATH.read_text(encoding="utf-8")))
+    require(config.model == MODEL, "模型路由有误")
+    if BANK_EVAL:
+        require(config.roles is not None and config.roles.keys() == LABELS.keys(), "银行评测角色清单有误")
     return config
 
 
-def check_available(config: Settings, names: list[str]) -> None:
-    """只读查询网关列出的可选档位。不能把自动映射计为已验证的低档。"""
-    if config.model == OFFICIAL_MODEL:
-        return  # 官方接口直接使用已批准高档，无需访问本机网关。
+def check_available(config: Settings) -> None:
+    """独立银行评测仍只读核对网关列出的高档。"""
+    if not BANK_EVAL:
+        return
     query = subprocess.run(
         ["magpie", "model", "efforts", config.model],
         capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=True,
     )
     offered = set(query.stdout.split("·", 1)[0].replace(",", " ").split())
-    for name in names:
-        if config.roles[name].reasoning_effort not in offered:
-            raise SystemExit(f"{LABELS[name]}请求档位未在本机网关列出，已在推理前停止")
+    if EFFORT not in offered:
+        raise SystemExit("银行评测的高档未在本机网关列出，已在推理前停止")
 
 
-def request_body(config: Settings, role: str, messages: list[dict[str, Any]],
+def request_body(config: Settings, role: ModelRole, messages: list[dict[str, Any]],
                  tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "model": config.model,  # 模型路由
-        "reasoning_effort": config.roles[role].reasoning_effort,  # 本轮请求强度
-        "messages": messages,  # 合成上下文，含本轮工具回填
-        "stream": False,  # 隔离探针按完整响应验收
-    }
-    if config.model == OFFICIAL_MODEL:
-        body["thinking"] = {"type": "enabled"}  # 官方思考模式
-    if tools:
-        body["tools"] = tools  # 仅提供本地定义的测试工具
-    return body
+    request = ModelRequest(role, tuple(messages), tuple(tools or ()))
+    require(request.model == config.model, "探针模型与应用路由不一致")
+    return model_body(request, stream=False, bank_eval=BANK_EVAL, compatible=COMPAT_MODE)
 
 
-def ask(client: httpx.Client, config: Settings, role: str, messages: list[dict[str, Any]],
+def gateway_url() -> str:
+    if not COMPAT_MODE and MODEL == OFFICIAL_MODEL:
+        return "https://api.deepseek.com/"
+    return BASE_URL
+
+
+
+def ask(client: httpx.Client, config: Settings, role: ModelRole, messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     body = request_body(config, role, messages, tools)
     before = time.monotonic()
     response = client.post("chat/completions", json=body)
     elapsed = round((time.monotonic() - before) * 1000)
-    print(f"{LABELS[role]} 请求强度={body['reasoning_effort']} HTTP {response.status_code}"
+    print(f"{LABELS[role]} 请求强度={body.get('reasoning_effort', '渠道默认')} HTTP {response.status_code}"
           f" 耗时={elapsed}毫秒", flush=True)
     response.raise_for_status()
     data = response.json()
-    require(data.get("model") == MODEL, "响应路由与批准值不一致")
+    reported_model = data.get("model")
+    if COMPAT_MODE:
+        require(reported_model is None or (isinstance(reported_model, str) and bool(reported_model.strip())),
+                "响应模型标识格式无效")
+        require(data.get("error") is None and data.get("code") in (None, "", 0, "0"), "服务返回错误")
+    else:
+        require(reported_model == config.model, "响应路由与批准值不一致")
     usage = data.get("usage") or {}
     details = usage.get("completion_tokens_details") or {}
     effort = data.get("reasoning_effort")
+    tokens = (usage.get("prompt_tokens"), usage.get("completion_tokens"), details.get("reasoning_tokens"))
+    input_tokens, output_tokens, reasoning_tokens = (
+        value if type(value) is int and value >= 0 else "未知" for value in tokens
+    )
     print("响应报告强度", effort if effort in ("low", "high") else "未知",
-          "输入词元", usage.get("prompt_tokens", "未知"),
-          "输出词元", usage.get("completion_tokens", "未知"),
-          "推理词元", details.get("reasoning_tokens", "未知"))
-    require(effort is None or effort == body["reasoning_effort"], "响应报告的思考强度不一致")
+          "输入词元", input_tokens, "输出词元", output_tokens, "推理词元", reasoning_tokens)
+    if BANK_EVAL:
+        require(effort is None or effort == EFFORT, "响应报告的思考强度不一致")
     message: dict[str, Any] = data["choices"][0]["message"]
     require(message.get("role") == "assistant", "响应角色错误")
     return message
@@ -149,24 +159,30 @@ def main() -> None:
     parser.add_argument("--live", choices=["tool", "plan", "all"], help="按选项发起真实合成请求")
     args = parser.parse_args()
     config = settings()
-    for name, role in config.roles.items():
+    official = not COMPAT_MODE and config.model == OFFICIAL_MODEL
+    for name in LABELS:
         body = request_body(config, name, [{"role": "user", "content": "离线校验"}])
-        require(body["model"] == MODEL and body["reasoning_effort"] == role.reasoning_effort,
-                "请求序列化错误")
-    print("离线检查通过，渠道", ROUTE_LABEL, "角色数", len(config.roles))
+        require(body["model"] == config.model, "请求模型序列化错误")
+        if official:
+            require(body.get("thinking") == {"type": "enabled"}, "固定官方直连思考开关有误")
+        else:
+            require("thinking" not in body, "当前渠道请求不应指定思考开关")
+        if BANK_EVAL:
+            require(body.get("reasoning_effort") == EFFORT, "评测请求档位有误")
+        else:
+            require("reasoning_effort" not in body, "应用请求不应指定档位")
+    print("离线检查通过，渠道", "兼容模型服务" if COMPAT_MODE else ROUTE_LABEL, "角色数", len(LABELS))
     if not args.live:
         return
-    names = {"all": ["extractor", "builder"], "tool": ["extractor"], "plan": ["builder"]}
-    check_available(config, names[args.live])
-    headers: dict[str, str] = {}
-    if config.model == OFFICIAL_MODEL:
-        key = project_key()
-        if not key:
-            raise SystemExit("未配置官方密钥，已在推理前停止。")
-        headers["Authorization"] = f"Bearer {key}"
-    with httpx.Client(base_url=GATEWAY, headers=headers, trust_env=False, follow_redirects=False, timeout=120) as client:
-        models = client.get("models").raise_for_status().json()["data"]
-        require(any(m.get("id") == MODEL for m in models), "网关未列出获准模型")
+    check_available(config)
+    key = project_key() if COMPAT_MODE or official else None
+    if official and not key:
+        raise SystemExit("未配置官方密钥，已在推理前停止。")
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    with httpx.Client(base_url=gateway_url(), headers=headers, trust_env=False, follow_redirects=False, timeout=120) as client:
+        if not COMPAT_MODE:
+            models = client.get("models").raise_for_status().json()["data"]
+            require(any(m.get("id") == config.model for m in models), "网关未列出获准模型")
         if args.live in ("tool", "all"):
             tool_probe(client, config)
         if args.live in ("plan", "all"):
@@ -176,6 +192,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValidationError, json.JSONDecodeError,
-            AttributeError, yaml.YAMLError, PlanViolation) as exc:
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError,
+            AttributeError, OSError, subprocess.SubprocessError, yaml.YAMLError, PlanViolation) as exc:
         raise SystemExit(f"配置或网关检查失败（{type(exc).__name__}），不输出原始报文") from None

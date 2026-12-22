@@ -8,16 +8,38 @@
 .lobbyMode .bankIdentity strong { font-size: 21px; }
 .lobbyMode .bankIdentity .brand-mark { width: 34px; height: 34px; }
 .lobbyMode .bankProduct { font-size: 17px; padding-left: 15px; margin-left: 15px; }
-.sidebar { padding-top: 13px; gap: 2px; }
-.sidebar .wkBack { display: flex; align-items: center; padding: 6px 9px; margin-bottom: 13px; }
-.sidebar .libswitch { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 7px;
-  border: 1px solid #dcd7cb; background: #faf9f5; padding: 8px 12px; font-weight: 600; font-size: 16px; }
+.sidebar { padding-top: 10px; gap: 0; }
+.sidebar > .sidebar-upper { display: flex; flex-direction: column; gap: 2px; flex: 0 1 auto; min-height: 180px; overflow-y: auto; scrollbar-width: thin; padding-bottom: 6px; }
+.sidebar > .sidebar-upper > * { flex-shrink: 0; }
+.sidebar > .sidebar-chats { display: flex; flex-direction: column; gap: 2px; flex: 1 0 144px; min-height: 144px; overflow: hidden; }
+.sidebar > .sidebar-chats > * { flex-shrink: 0; }
+.sidebar .wkBack { display: flex; align-items: center; padding: 5px 9px; margin-bottom: 6px; }
+.sidebar .libswitch { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px;
+  border: 1px solid #dcd7cb; background: #faf9f5; padding: 6px 10px; font-weight: 600; font-size: 15px; }
 .libswitch > span, .scopedChat > :is(span, small) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .libswitch small { display: block; font-size: 12px; font-weight: 400; }
-.sidebar .sidebar-title { margin-top: 11px; }
-.sidebar .upload-action { text-align: center; }
-.sidebar .localHistory { min-height: 0; overflow-y: auto; flex: 1 1 auto; scrollbar-width: thin; }
-.sidebar .scopedChat { display: block; width: 100%; padding-left: 13px; }
+.sidebar .sidebar-title { margin-top: 7px; margin-bottom: 2px; }
+.sidebar .upload-action { text-align: center; padding-top: 7px; padding-bottom: 7px; }
+.sidebar .sidebar-nav button { padding-top: 6px; padding-bottom: 6px; }
+.sidebar .new-chat { margin-top: 6px; padding-top: 7px; padding-bottom: 7px; }
+.sidebar .chat-note { margin-top: 2px; font-size: 12px; line-height: 1.35; }
+.sidebar .chat-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 7px; margin-bottom: 3px; border-top: 1px solid #e6e1d7; }
+.sidebar .chat-head .sidebar-title { margin: 0; flex: 1 1 auto; min-width: 0; }
+.sidebar .chat-head .all-chats-btn { width: auto; flex: none; display: inline-flex; align-items: center; justify-content: center; padding: 3px 8px; margin: 0; font-size: 12px; line-height: 1.3; font-weight: 500; white-space: nowrap; color: #403d38; background: #faf9f5; border: 1px solid #d6d1c8; border-radius: 6px; }
+.sidebar .chat-head .all-chats-btn:hover { background: #f0ede6; border-color: #c5bfb4; }
+.sidebar > .sidebar-chats > .localHistory { min-height: 72px; overflow-y: auto; flex: 1 1 auto; scrollbar-width: thin; }
+.sidebar .chat-empty { padding: 10px 13px; font-size: 12px; line-height: 1.5; }
+.sidebar .scopedChat { display: block; width: 100%; padding: 6px 10px 6px 13px; }
+.allChatsModal { display: flex; flex-direction: column; gap: 10px; min-width: min(440px, 78vw); max-width: 100%; }
+.allChatsSearch { width: 100%; box-sizing: border-box; padding: 8px 11px; border: 1px solid #d6d1c8; border-radius: 8px; background: #fff; color: #403d38; font-size: 14px; }
+.allChatsMeta { font-size: 12px; }
+.allChatsList { display: flex; flex-direction: column; gap: 6px; max-height: min(55vh, 420px); overflow-y: auto; scrollbar-width: thin; padding-right: 2px; }
+.allChatItem { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; text-align: left; padding: 9px 12px; border: 1px solid #e6e1d7; border-radius: 8px; background: #faf9f5; color: #403d38; cursor: pointer; }
+.allChatItem:hover { background: #f2efe8; border-color: #cfc9bc; }
+.allChatItem.on { border-color: #b7ae9c; background: #f0ece2; }
+.allChatTitle { display: block; width: 100%; font-size: 14px; font-weight: 500; line-height: 1.4; white-space: normal; word-break: break-word; overflow-wrap: anywhere; }
+.allChatItem small { display: block; font-size: 12px; line-height: 1.35; }
+.allChatsEmpty { padding: 24px 12px; text-align: center; font-size: 13px; border: 1px dashed #dcd7cb; border-radius: 8px; background: #faf9f5; }
 .scopedChat > :is(span, small) { display: block; }
 .scopedChat small { font-size: 12px; }
 .wkCrumb { display: flex; align-items: center; gap: 12px; min-width: 0; color: #716c64; font-size: 14px; }

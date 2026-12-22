@@ -44,6 +44,41 @@ class TraceFixture(DemoFixture):
         return result
 
     async def respond(self, path: str, request: Request) -> Any:
+        normalized = path.strip("/")
+        library = {
+            "library_id": "lib-trace",
+            "name": "制度测试库",
+            "description": "合成演示资料",
+            "favorite": False,
+            "archived": False,
+            "current_run_id": "r1",
+            "run_ids": ["r1"],
+            "evaluation": False,
+            "evaluation_run_id": None,
+        }
+        if request.method == "GET" and normalized == "libraries":
+            key = f"{request.method} {path}"
+            self.calls[key] += 1
+            return [library]
+        if request.method == "GET" and normalized == f"libraries/{library['library_id']}/chats":
+            key = f"{request.method} {path}"
+            self.calls[key] += 1
+            return {"library_id": library["library_id"], "chats": [], "failed_run_ids": []}
+        if request.method == "GET" and normalized == "runs/r1/overview":
+            key = f"{request.method} {path}"
+            self.calls[key] += 1
+            detail = self.detail()
+            documents = detail["documents"]
+            pages = detail.get("pages")
+            page_count = detail.get("page_count")
+            if not isinstance(page_count, int):
+                page_count = len(pages) if isinstance(pages, list) else 0
+            return {
+                "run_id": "r1",
+                "document_count": len(documents),
+                "page_count": page_count,
+                "documents": documents,
+            }
         if path != "runs/r1/trace":
             return await super().respond(path, request)
         assert request.method == "GET"
@@ -148,12 +183,30 @@ def trace_views(browser: Browser, width: int) -> None:
     fixture = TraceFixture()
     fixture.documents[1].update(code="A001", name="A001 - 修订稿.txt")
     with scenario(browser, fixture, f"构建追溯-{width}", width) as page:
+        expect(page.get_by_role("heading", name="我的知识库")).to_be_visible()
+        page.get_by_role("button", name="制度测试库", exact=True).click()
         navigation(page, "构建记录")
-        page.get_by_role("button", name="构建 #r1", exact=False).click()
+        import re
+        page.get_by_role("button", name=re.compile(r"第\s*1\s*次构建|构建\s*#r1(?!\d)")).click()
+        trace_switch = page.get_by_role("tab", name="变更轨迹").or_(
+            page.get_by_role("button", name="变更轨迹")
+        )
+        expect(page.locator(".build-run-metrics").or_(trace_switch).first).to_be_visible()
         trace = page.locator(".build-trace")
+        if trace_switch.count() > 0 and trace_switch.first.is_visible():
+            if not trace.is_visible() or trace.locator(".trace-batch-card").count() == 0:
+                trace_switch.first.click()
         batch_search = trace.get_by_role("searchbox", name="批次号或文档编号")
         expect(trace.locator(".trace-batch-card")).to_have_count(6)
-        assert trace.evaluate("trace => Boolean(trace.compareDocumentPosition(document.querySelector('.build-run-metrics')) & 4)")
+        expect(page.locator(".build-run-metrics")).to_be_visible()
+        assert trace.evaluate("trace => Boolean(trace.compareDocumentPosition(document.querySelector('.build-run-metrics')) & 2)")
+        toc = (
+            page.locator("[aria-label*='目录']")
+            .or_(page.locator(".build-run-wrap").get_by_text(re.compile(r"目录")))
+            .or_(page.locator("main").get_by_text(re.compile(r"目录")))
+            .or_(page.get_by_text("目录", exact=True))
+        )
+        expect(toc.first).to_be_visible()
         expect(page.get_by_text("前置步骤 · 知识提取", exact=True)).to_have_count(1)
         first_shortcut = trace.locator(".trace-quick").first
         expect(first_shortcut).to_have_attribute("title", "A001 - 合成原文 001.txt")
@@ -162,7 +215,9 @@ def trace_views(browser: Browser, width: int) -> None:
         expect(page.locator(".build-archived-events")).not_to_have_attribute("open", "")
         assert page.get_by_text("阶段事件", exact=True).is_visible()
         if width == 1440:
-            assert page.locator(".build-run-wrap").evaluate("e=>e.clientWidth>=1130")
+            assert page.locator(".build-run-wrap").evaluate(
+                "e => { const p = e.parentElement; const s = p ? getComputedStyle(p) : null; const avail = p && s ? p.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight) : 0; return e.clientWidth > 0 && e.scrollWidth <= e.clientWidth + 1 && (avail <= 0 || e.scrollWidth <= avail + 1) && document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1; }"
+            )
         batch_pager = trace.locator(".trace-batches [data-pager]")
         batch_pager.get_by_role("button", name="下一页").click()
         expect(trace.locator(".trace-batch-card").first).to_contain_text("第 07 批")

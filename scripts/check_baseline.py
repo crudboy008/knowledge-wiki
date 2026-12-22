@@ -11,7 +11,9 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from types import SimpleNamespace
 from typing import TypedDict
+from unittest.mock import patch
 
 import httpx
 import uvicorn
@@ -72,10 +74,14 @@ def check_home(screenshots: Path | None) -> None:
     from playwright.sync_api import sync_playwright
 
     from backend.wiki.main import create_app
+    from backend.wiki.private_web import PrivateWebRoot
 
-    with TemporaryDirectory() as folder, serve(create_app(
-        data_dir=Path(folder) / "data", sample_root=Path(folder) / "samples"
-    )) as base, httpx.Client(base_url=base, trust_env=False) as client:
+    with (
+        TemporaryDirectory() as folder,
+        patch("backend.wiki.main._product_model", return_value=(SimpleNamespace(ready=False), None)),
+        serve(create_app(private_web=PrivateWebRoot(Path(folder).resolve()))) as base,
+        httpx.Client(base_url=base, trust_env=False) as client,
+    ):
         assert client.get("/").status_code == client.head("/").status_code == 200
         assert client.get("/api/v1/runs").raise_for_status().json() == []
         assert client.get("/api/v1/samples").raise_for_status().json() == []

@@ -83,15 +83,25 @@ class WorkflowTests(TestCase):
             f"事项 {i} 的依据？" for i in range(12))))
         helper.read(writer, path)
         worker = helper.worker
+        questions = worker._issues.copy()
+        self.assertEqual(len(questions), 12)
         worker._extracted.update(worker._expected)
         with patch.object(type(worker), "_public_file_tools", True), patch.object(
-                worker._loop, "run_tools", side_effect=BuildLimitReached("时间")):
+                worker._loop, "run_tools", side_effect=BuildLimitReached("时间")) as run_tools:
             with self.assertRaises(BuildLimitReached):
                 run(KnowledgeWorker.execute(worker, StageTask("resolver", "查证", None, 1), Event()))
-        self.assertEqual(worker._selected, frozenset(worker._issues))
-        self.assertNotIn("未进入集中解疑", str(worker.audit().issues))
-        self.assertIn("12 项未处理", str(worker.audit().checks))
-        self.assertIn("时间", str(worker.audit().checks))
+        run_tools.assert_called_once()
+        self.assertEqual(worker._issues, questions)
+        self.assertEqual(worker._resolver_frozen, frozenset(questions))
+        self.assertEqual(worker._selected, frozenset())
+        self.assertEqual(worker._resolver_target, 10)
+        audit = worker.audit()
+        self.assertCountEqual(audit.issues, [
+            f"未处理 · {key} · {issue.question} · 保留待解决，当前无查证结论"
+            for key, issue in questions.items()
+        ])
+        self.assertIn("集中解疑未完成。整次构建的时间预算已耗尽。按实际有效处置核对，"
+                      "已解决 0 项，材料不足 0 项，未处理 12 项。", audit.checks)
 
     def test_all_issues_revision_evidence_and_organizer_chosen_parts(self) -> None:
         helper = author.KnowledgeAuthorTests()
@@ -119,21 +129,25 @@ class WorkflowTests(TestCase):
         call = str(receipt["lookup_id"])
         first = ResolveIssue(issue_id=ids[0], outcome="unresolvable", reason="附件缺失",
                              needed="请补登记附件", target=None, calls=[call], citations=[proof])
+        def resolve(args: ResolveIssue) -> None:
+            # 旧的独立查证工具已下线，直接覆盖同一业务校验。正式文件编辑见跨文件优先级用例。
+            resolver._resolve(args, lambda: None)
+
         with patch.object(shared, "commit", wraps=shared.commit) as archive:
-            helper.call(resolver, first)
+            resolve(first)
             with self.assertRaises(FinishFailure):
                 finish_build(resolver, {"resolved": 0, "unresolvable": 1, "still_open": 11}, lambda: None)
-            revised = first.model_copy(update={"outcome": "resolved", "target": entity, "rows": [2],
+            revised = first.model_copy(update={"outcome": "resolved", "target": "registry", "rows": [2],
                                                "needed": None, "reason": "查到登记记录"})
-            helper.call(resolver, revised)
+            resolve(revised)
             with self.assertRaises(ResolutionFailure):
-                helper.call(resolver, first.model_copy(update={"calls": ["unknown"]}))
+                resolve(first.model_copy(update={"calls": ["unknown"]}))
             with self.assertRaises(ResolutionFailure):
-                helper.call(resolver, first.model_copy(update={"outcome": "still_open", "calls": [],
+                resolve(first.model_copy(update={"outcome": "still_open", "calls": [],
                                                                "citations": [], "needed": None}))
             self.assertEqual([c.args[2][0].outcome for c in archive.call_args_list], ["unresolvable", "resolved"])
         for key in ids[1:]:
-            helper.call(resolver, first.model_copy(update={"issue_id": key}))
+            resolve(first.model_copy(update={"issue_id": key}))
         final = finish_build(resolver, {"resolved": 1, "unresolvable": 11, "still_open": 0}, lambda: None)
         self.assertEqual(final["resolved"], [ids[0]])
         self.assertEqual(final["unresolvable"], sorted(ids[1:]))

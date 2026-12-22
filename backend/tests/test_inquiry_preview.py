@@ -43,11 +43,13 @@ class InquiryPreviewTest(unittest.IsolatedAsyncioTestCase):
         self.citation_id = prepared.documents[0].citations[0].cid
         self.store.publish(self.run_id, prepare_release(self.store.path(self.run_id), prepared))
 
-    def _start(self, model: _Model, *, live_retrieval: bool = False) -> tuple[ChatService, Turn]:
+    def _start(
+        self, model: _Model, *, live_retrieval: bool = False, create_key: str = "create",
+    ) -> tuple[ChatService, Turn]:
         service = ChatService(self.store, InquiryEngine(ToolLoop(model), VersionReader(self.store)),
                               live_retrieval=live_retrieval)
         self.addAsyncCleanup(service.close)
-        chat = service.create(self.run_id, "create")
+        chat = service.create(self.run_id, create_key)
         return service, service.ask(chat["chat_id"], "资料报价多少？", "ask")
 
     def _subscribe(self, service: ChatService, turn: Turn, after: int = 0) -> AsyncGenerator[AnswerEvent | None, None]:
@@ -223,7 +225,7 @@ class InquiryPreviewTest(unittest.IsolatedAsyncioTestCase):
                     await finish.wait()
                     yield ModelReply("报价八十元。", usage=Usage(4, 2))
 
-                service, turn = self._start(_Model(frames()), live_retrieval=True)
+                service, turn = self._start(_Model(frames()), live_retrieval=True, create_key=f"create-{status}")
                 stream = self._subscribe(service, turn)
                 sent = await self._next(stream)
                 self.assertEqual(sent["retrieval"]["title"], "发送模型请求")

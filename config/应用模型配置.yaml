@@ -1,17 +1,2 @@
-# 2026-12-16 负责人要求演示切到 Magpie，沿用 Flash 和各角色的高推理档。
-model: opencode-go/deepseek-v4.1-flash  # 经 Magpie 使用 OpenCode Go 常规版。变更后重启单体。
-roles:                             # 运行期角色
-  builder:                         # 构建规划
-    reasoning_effort: high         # 思考强度（高）
-  extractor:                       # 知识提取
-    reasoning_effort: high         # 思考强度（高）
-  resolver:                        # 解疑与冲突消解
-    reasoning_effort: high         # 思考强度（高）
-  analyzer:                        # 知识核查
-    reasoning_effort: high         # 思考强度（高）
-  organizer:                       # 知识整理
-    reasoning_effort: high         # 思考强度（高）
-  analyst:                         # 知识库问答
-    reasoning_effort: high         # 思考强度（高）
-  baseline:                        # 原文对照问答
-    reasoning_effort: high         # 思考强度（高）
+# 内置应用模型。显式配置兼容路由时使用 .env 或进程环境中的模型配置。
+model: opencode-go/deepseek-v4.1-flash  # 经 Magpie 使用 OpenCode Go 常规版，推理档位由渠道决定。

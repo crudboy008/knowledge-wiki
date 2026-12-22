@@ -1,8 +1,26 @@
 import type {
   Answer, Archives, Ask, Build, Chat, Chats, Evidence, Gaps, Library, LibraryCreate, LibraryUpdate, Page, Pages, Problem, Run,
-  RetrievalEvent, RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
+  ResumePreview, RetrievalEvent, RunDetail, Runs, Samples, Sources, Text, Turn, Turns,
 } from './contracts'
 import type { TracePageResult, TraceQuery, TraceView } from './build-trace'
+
+export interface RunOverview {
+  run_id: string
+  document_count: number
+  page_count: number
+  documents: RunDetail['documents']
+}
+
+export interface RunDocuments {
+  run_id: string
+  documents: RunDetail['documents']
+}
+
+export interface LibraryChats {
+  library_id: string
+  chats: Chats
+  failed_run_ids: string[]
+}
 
 export class ApiError extends Error {
   constructor(
@@ -153,6 +171,26 @@ function isTurn(value: unknown): value is Turn {
     && isAnswer(value.raw, 'raw') && value.wiki.stream_id !== value.raw.stream_id)
 }
 
+/** 读取当前页面加载时固定的实例号，无 DOM 环境安全返回空串。 */
+function readPageInstance(): string {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return ''
+  const meta = document.querySelector('meta[name="wiki-instance"]') as HTMLMetaElement | null
+  if (!meta) return ''
+  const raw = typeof meta.getAttribute === 'function' ? meta.getAttribute('content') : meta.content
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+/** 固定到当前页面加载时的实例号，禁止旧提交自动刷新或换号重交。 */
+const pageInstance = readPageInstance()
+
+/** 构造桌面问答 POST 请求，保留动作号并附带当前页面固定实例号。 */
+function chatPost(body?: object, key?: string): RequestInit {
+  const init = json('POST', body, key)
+  const headers = new Headers(init.headers)
+  if (pageInstance) headers.set('X-Wiki-Instance', pageInstance)
+  return { ...init, headers }
+}
+
 function json(method: 'POST' | 'PATCH', body?: object, key?: string): RequestInit {
   const headers = new Headers()
   if (key) headers.set('Idempotency-Key', key)
@@ -170,6 +208,13 @@ export function buildForm(input: Build) {
   const form = new FormData()
   form.append('confirmed', 'true')
   if (input.sample_id !== undefined) form.append('sample_id', input.sample_id)
+  if (input.resume_run_id !== undefined) form.append('resume_run_id', input.resume_run_id)
+  if (input.resume_stage !== undefined) form.append('resume_stage', input.resume_stage)
+  if (input.preview_digest !== undefined) form.append('preview_digest', input.preview_digest)
+  // 仅续跑携带预览摘要时附带额外授权轮次多值字段。
+  if (input.preview_digest && input.resume_run_id && input.extra_rounds) {
+    for (const round of input.extra_rounds) form.append('extra_rounds', round)
+  }
   if (input.base_run_id !== undefined) {
     form.append('base_run_id', input.base_run_id)
     for (const id of input.keep_ids?.length ? input.keep_ids : ['']) form.append('keep_ids', id)
@@ -193,7 +238,12 @@ export const api = {
     { status: 200, validate: (v): v is Library => isLibrary(v) && v.library_id === id }),
   samples: () => request<Samples>(endpoint('/samples')),
   runs: () => request<Runs>(endpoint('/runs')),
-  run: (id: string) => request<RunDetail>(endpoint(run(id))),
+  run: (id: string, quick = false) => request<RunDetail>(endpoint(`${run(id)}${quick ? '?view=progress' : ''}`)),
+  runOverview: (id: string) => request<RunOverview>(endpoint(`/runs/${encodeURIComponent(id)}/overview`)),
+  runDocuments: (id: string) => request<RunDocuments>(endpoint(`/runs/${encodeURIComponent(id)}/documents`)),
+  resumePreview: (id: string, libraryId: string) => request<ResumePreview>(endpoint(`${run(id)}/resume-preview`), {
+    headers: { 'X-Library-Id': libraryId },
+  }),
   trace: <View extends TraceView>(id: string, view: View, query: TraceQuery, signal?: AbortSignal) =>
     request<TracePageResult<View>>(endpoint(`${run(id)}/trace`, { view, ...query }), signal ? { signal } : undefined),
   build: (input: Build, key: string, libraryId?: string) => request<Run>(endpoint('/runs'), {
@@ -211,8 +261,9 @@ export const api = {
   page: (id: string, page: string) => request<Page>(endpoint(`${run(id)}/pages/${encodeURIComponent(page)}`)),
   gaps: (id: string) => request<Gaps>(endpoint(`${run(id)}/gaps`)),
   chats: (id: string) => request<Chats>(endpoint('/chats', { run_id: id })),
+  libraryChats: (libraryId: string) => request<LibraryChats>(endpoint(`/libraries/${encodeURIComponent(libraryId)}/chats`)),
   chat: (id: string) => request<Chat>(endpoint(chat(id))),
-  newChat: (id: string, key: string) => request<Chat>(endpoint('/chats'), json('POST', { run_id: id }, key),
+  newChat: (id: string, key: string) => request<Chat>(endpoint('/chats'), chatPost({ run_id: id }, key),
     { status: 201, validate: (value): value is Chat => isChat(value) && value.run_id === id }),
   renameChat: (id: string, name: string) => request<Chat>(endpoint(chat(id)), json('PATCH', { name }),
     { status: 200, validate: (value): value is Chat => isChat(value) && value.chat_id === id }),
@@ -230,15 +281,23 @@ export const api = {
     if (!isTurn(value) || value.chat_id !== id || value.turn_no !== no) throw new Error('轮次详情无法核对。')
     return value
   },
-  ask: (id: string, input: Ask, key: string) => request<Turn>(endpoint(`${chat(id)}/turns`), json('POST', input, key),
+  ask: (id: string, input: Ask, key: string) => request<Turn>(endpoint(`${chat(id)}/turns`), chatPost(input, key),
     { status: 202, validate: (value): value is Turn => isTurn(value) && value.chat_id === id }),
-  compare: (id: string, no: number, key: string) =>
-    request<Turn>(endpoint(`${turn(id, no)}/compare`), json('POST', undefined, key), {
+  compare: (id: string, no: number, key: string, previousStream?: string) => {
+    const init = chatPost(undefined, key)
+    const retryStream = previousStream?.trim()
+    if (retryStream) {
+      const headers = new Headers(init.headers)
+      headers.set('X-Wiki-Retry-Stream', retryStream)
+      init.headers = headers
+    }
+    return request<Turn>(endpoint(`${turn(id, no)}/compare`), init, {
       status: 202,
       validate: (value): value is Turn => isTurn(value) && value.chat_id === id && value.turn_no === no && value.raw !== null,
-    }),
+    })
+  },
   stop: (id: string, no: number, stream: string, key: string) =>
-    request<Turn>(endpoint(`${turn(id, no)}/stop`, { stream_id: stream }), json('POST', undefined, key), {
+    request<Turn>(endpoint(`${turn(id, no)}/stop`, { stream_id: stream }), chatPost(undefined, key), {
       status: 202,
       validate: (value): value is Turn => isTurn(value) && value.chat_id === id && value.turn_no === no
         && (value.wiki.stream_id === stream || value.raw?.stream_id === stream),

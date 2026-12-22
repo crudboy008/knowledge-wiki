@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang='zh-CN'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>角色导览</title>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:#f6f2ea;color:#241f1c;font-family:'PingFang SC','Microsoft YaHei','Noto Sans SC',sans-serif;font-size:14px;line-height:1.65}
+.app{display:flex;height:100vh;max-width:1600px;margin:0 auto;overflow:hidden}
+.side{width:300px;flex:0 0 300px;background:#efe9de;border-right:1px solid #dfd5c5;display:flex;flex-direction:column;height:100%}
+.brand{padding:16px 18px 12px;border-bottom:1px solid #dfd5c5}
+.brand-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.brand-t{font-size:18px;font-weight:700;color:#b84a27}
+.pill{font-size:12px;padding:2px 8px;border-radius:99px;background:#f8e5dc;color:#9c3b1d;border:1px solid #e6bfb0}
+.brand-sub{margin-top:4px;font-size:12px;color:#6c6156}
+.cap{padding:9px 18px 5px;font-size:12px;font-weight:600;color:#7a6d60}
+.nav{flex:1;overflow-y:auto;padding:4px 10px 10px}
+.item{width:100%;text-align:left;border:1px solid transparent;border-left:3px solid transparent;background:transparent;border-radius:8px;padding:8px 10px;margin-bottom:5px;cursor:pointer;font:inherit;color:#2d2621}
+.item:hover{background:#e7ded0}
+.item.on{background:#fffdf9;border-color:#e4d8c7;border-left-color:#b84a27;box-shadow:0 2px 6px rgba(90,52,32,.08)}
+.item-top{display:flex;align-items:center;gap:8px}
+.num{font-size:11px;font-weight:700;color:#b84a27;background:#f6e4db;border-radius:4px;padding:1px 5px;flex:0 0 auto}
+.item.on .num{background:#b84a27;color:#fffdf9}
+.name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item.on .name{color:#9c3b1d}
+.brief{margin-top:2px;font-size:12px;color:#6e6358;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.foot{padding:9px 18px;border-top:1px solid #dfd5c5;font-size:11px;color:#7c7063}
+.main{flex:1;height:100%;overflow-y:auto;padding:22px 30px 36px}
+.head{background:#fffdf9;border:1px solid #e4d9c9;border-top:4px solid #b84a27;border-radius:10px;padding:18px 22px;margin-bottom:16px}
+.head-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.title{margin:0;font-size:24px;line-height:1.3;color:#221c18}
+.meta{display:flex;flex-wrap:wrap;gap:8px}
+.tag{font-size:12px;padding:3px 9px;border-radius:6px}
+.ver{background:#b84a27;color:#fff;font-weight:600}
+.path{background:#f3ede2;color:#5c5146;border:1px solid #dfd5c5;font-family:Consolas,monospace}
+.summary{margin:10px 0 0;font-size:15px;color:#463d35}
+.notice{margin-top:12px;padding:8px 12px;background:#fbf3ee;border:1px solid #eed6c9;border-radius:6px;font-size:12px;color:#8c3d22}
+.card{background:#fffdf9;border:1px solid #e4d9c9;border-radius:10px;margin-bottom:14px;overflow:hidden}
+.card-h{display:flex;align-items:center;gap:10px;padding:11px 18px;background:#f8f3ea;border-bottom:1px solid #e9e0d2}
+.dot{width:22px;height:22px;border-radius:50%;background:#b84a27;color:#fff;font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto}
+.sec-title{margin:0;font-size:15px;color:#2b241f}
+.prompt{padding:16px 20px;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;font-size:14px;line-height:1.75;color:#241f1c}
+.empty{padding:36px;text-align:center;color:#7a6d60;background:#fffdf9;border:1px solid #e4d9c9;border-radius:10px}
+</style>
+</head>
+<body>
+<div class='app'>
+<aside class='side'>
+<div class='brand'>
+<div class='brand-row'><div class='brand-t'>角色导览</div><span id='verTop' class='pill'></span></div>
+<div class='brand-sub'>正式提示词离线中文阅读页</div>
+</div>
+<div id='cap' class='cap'></div>
+<nav id='nav' class='nav'></nav>
+<div class='foot'>仅展示固定指令，不含现场资料</div>
+</aside>
+<main id='main' class='main'></main>
+</div>
+<script id='data' type='application/json'>__PROMPT_DATA__</script>
+<script>
+(function(){
+var raw=document.getElementById('data').textContent;
+var data={version:'',roles:[]};
+var roles=[];
+var ver='';
+try{
+var parsed=JSON.parse(raw);
+if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)&&Array.isArray(parsed.roles)&&parsed.roles.length>0&&parsed.roles.every(function(r){return r&&typeof r==='object'&&!Array.isArray(r)})){
+data=parsed;
+roles=data.roles;
+ver=data.version||'';
+}
+}catch(e){}
+var nav=document.getElementById('nav');
+var main=document.getElementById('main');
+document.getElementById('verTop').textContent=ver||'离线版';
+document.getElementById('cap').textContent='角色列表（'+roles.length+'）';
+var cur=roles.findIndex(function(r){return r&&typeof r.title==='string'&&r.title.indexOf('知识提取')!==-1});
+if(cur<0)cur=0;
+function el(t,c,x){var n=document.createElement(t);if(c)n.className=c;if(x!==undefined&&x!==null)n.textContent=String(x);return n}
+function clr(n){while(n.firstChild)n.removeChild(n.firstChild)}
+function drawNav(focusCur){
+clr(nav);
+roles.forEach(function(r,i){
+var b=el('button','item'+(i===cur?' on':''));
+b.type='button';
+var top=el('div','item-top');
+top.appendChild(el('span','num',(i<9?'0':'')+(i+1)));
+top.appendChild(el('span','name',r&&r.title?r.title:'未命名角色'));
+b.appendChild(top);
+if(r&&r.summary)b.appendChild(el('div','brief',r.summary));
+b.addEventListener('click',function(){cur=i;drawNav(true);drawMain();main.scrollTop=0});
+nav.appendChild(b);
+if(focusCur&&i===cur)b.focus();
+});
+}
+function drawMain(){
+clr(main);
+if(!roles.length){main.appendChild(el('div','empty','数据无效，请重新导出'));return}
+var r=roles[cur]||roles[0];
+var h=el('section','head');
+var t=el('div','head-top');
+t.appendChild(el('h1','title',r.title||'未命名角色'));
+var m=el('div','meta');
+if(ver)m.appendChild(el('span','tag ver',ver));
+if(r.file)m.appendChild(el('span','tag path',r.file));
+t.appendChild(m);
+h.appendChild(t);
+if(r.summary)h.appendChild(el('p','summary',r.summary));
+h.appendChild(el('div','notice','说明：本页仅展示系统固定提示词指令原文，不含现场业务资料。'));
+main.appendChild(h);
+var secs=Array.isArray(r.sections)?r.sections:[];
+if(!secs.length){main.appendChild(el('div','empty','该角色暂无区块原文'));return}
+secs.forEach(function(s,idx){
+var c=el('section','card');
+var ch=el('div','card-h');
+ch.appendChild(el('span','dot',String(idx+1)));
+ch.appendChild(el('h2','sec-title',s&&s.title?s.title:'指令正文'));
+c.appendChild(ch);
+c.appendChild(el('div','prompt',s&&s.text!==undefined?s.text:''));
+main.appendChild(c);
+});
+}
+drawNav();
+drawMain();
+})();
+</script>
+</body>
+</html>

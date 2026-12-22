@@ -1,4 +1,4 @@
-export const modelUnavailable = 'DeepSeek V4.1 Flash 官方密钥未配置，填写本机 .env 后重启服务。已有知识可阅读。'
+export const modelUnavailable = '模型服务未配置，请在服务端配置模型与密钥后重启服务。已有知识可阅读。'
 
 export function readModelRoute() {
   // 页面仅公开外发目的地和密钥配置状态。未注入的隔离页面使用中性目的地。

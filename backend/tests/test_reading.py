@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
+from backend.tests.test_one_entry import create_fixture_app
 from backend.tests.release_fixture import prepare_release
 from backend.wiki.api.reading_routes import reading_router
 from backend.wiki.application.material_intake import MaterialIntake
@@ -20,7 +21,6 @@ from backend.wiki.domain.materials import BilingualMap, BuildSelection, BuiltinS
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
 from backend.wiki.infrastructure.material_files import json_bytes
 from backend.wiki.infrastructure.version_reader import VersionReader
-from backend.wiki.main import create_app
 
 
 class ReadingTest(unittest.TestCase):
@@ -235,7 +235,7 @@ class ReadingTest(unittest.TestCase):
         contract = Path(__file__).resolve().parents[2] / "contracts" / "接口定义.yaml"
         components = yaml.safe_load(contract.read_text(encoding="utf-8"))["components"]
         data = Path(self.data.name)
-        app = create_app(data_dir=data, sample_root=data / "未登记样例")
+        app = create_fixture_app(data_dir=data, sample_root=data / "未登记样例")
         with patch("backend.wiki.main.project_key", return_value=None), patch("backend.wiki.runtime.gateway.ApplicationModel.receive", side_effect=AssertionError("读取调用了模型")) as model:
             with TestClient(app) as client:
                 for endpoint, schema, status in (

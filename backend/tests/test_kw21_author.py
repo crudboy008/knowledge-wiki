@@ -252,5 +252,5 @@ class KnowledgeAuthorTests(TestCase):
             matches.extend(page["hits"])
         self.assertEqual(len(matches), 41)
         self.assertTrue(any(isinstance(item, dict) and item["file_path"] == "wiki/entities/second.md" for item in matches))
-        with self.assertRaises(LookupDenied):
-            self.call(writer, BuildGrep(pattern="甲", path="batches/b0001", literal=True))
+        other = self.call(writer, BuildGrep(pattern="甲", path="batches/b0001", literal=True))
+        self.assertIn("batches/b0001/d1.txt", str(other["hits"]))

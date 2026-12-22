@@ -6,11 +6,13 @@ import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.tests.test_one_entry import create_fixture_app
 from backend.tests.release_fixture import prepare_release
 from backend.tests.test_inquiry_runtime import _call, _frames, _Script
 from backend.tests.test_knowledge import FIXTURE_SOURCES, KnowledgeFixtureModel, Script, LegacyKnowledgeWorker
@@ -18,7 +20,6 @@ from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import BuildError, BuildSelection, SourceInput, UncheckedRange, digest
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
 from backend.wiki.infrastructure.material_files import json_bytes
-from backend.wiki.main import create_app
 from backend.wiki.runtime.protocol import ModelReply, RuntimeFailure
 
 
@@ -51,8 +52,12 @@ class _ReviewModel(KnowledgeFixtureModel):
     def _analyzer(self, parts: list[dict[str, Any]]) -> Script:
         yield from super()._analyzer(parts)
         if parts[0]["doc_id"] == "d0002" and "d0002" not in self.failed_attempts:
-            # 第二批在第一批的指标页补充已读的修订依据，已提交后断线。
-            change, = yield (self._edit("metrics-d0001", self._fact(
+            # 第二批只补共享实体，不跨批改第一批的专属指标页。
+            pages = yield from self._pages()
+            shared = next(page for page in pages if page["page_id"] == self._entities["d0001"])
+            prior, = yield (self._read_page(shared),)
+            self._require_fixture(prior["ok"])
+            change, = yield (self._edit(shared["page_id"], self._fact(
                 "补充修订披露：2024 年 9 月改为每股九美元。", parts[0]["citations"],
             )),)
             self._require_fixture(change["ok"])
@@ -60,6 +65,11 @@ class _ReviewModel(KnowledgeFixtureModel):
             self._require_fixture(check["ok"])
         if self.fail_all or parts[0]["doc_id"] == "d0002":
             self.failed_attempts.append(parts[0]["doc_id"])
+            from backend.wiki.runtime.archive import current_request, record_transport
+            physical = current_request.get()
+            assert physical is not None
+            record_transport("渠道确认回执", state="上游终态已核实", channel_request=physical.request_key,
+                             receipt={"route_id": len(self.requests), "status": 503, "in": 0, "out": 0})
             raise RuntimeFailure("UPSTREAM_ERROR")
 
 
@@ -71,7 +81,7 @@ class PartialReviewTests(unittest.TestCase):
     def _build(self, root: Path, model: _ReviewModel) -> dict[str, Any]:
         with patch.dict(os.environ, {"WIKI_BATCH_CHARS": "70"}), patch(
             "backend.wiki.main.ApplicationModel", return_value=model,
-        ), TestClient(create_app(data_dir=root, sample_root=root / "absent")) as client:
+        ), TestClient(create_fixture_app(data_dir=root, sample_root=root / "absent")) as client:
             attachments = [("files", (src.display_name, src.zh_bytes)) for src in FIXTURE_SOURCES]
             receipt = client.post("/api/v1/runs", headers={"Idempotency-Key": "scope"},
                                   files=attachments, data={"confirmed": "true"})
@@ -84,28 +94,32 @@ class PartialReviewTests(unittest.TestCase):
                 renamed = client.patch(url, json={"name": "部分核查演练"})
                 self.assertEqual(renamed.json()["unchecked"], detail["report"]["unchecked"])
             else:
-                chat = client.post("/api/v1/chats", headers={"Idempotency-Key": "closed"},
+                chat = client.post("/api/v1/chats", headers={"Idempotency-Key": "closed", "X-Wiki-Instance": cast(FastAPI, client.app).state.wiki_instance},
                                    json={"run_id": detail["run"]["run_id"]})
                 self.assertEqual(chat.status_code, 409, chat.text)
             return detail
 
+    def test_interrupted_resolution_never_starts_analysis(self) -> None:
+        with TemporaryDirectory() as folder:
+            model = _ReviewModel(fail_resolver=True)
+            detail = self._build(Path(folder), model)
+            self.assertEqual(detail["run"]["status"], "failed")
+            self.assertIn("resolver", [request.role for request in model.requests])
+            self.assertFalse(any(request.role in ("analyzer", "organizer") for request in model.requests))
+
     def test_partial_release_survives_restart_and_both_question_paths(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            model = _ReviewModel(fail_resolver=True)
+            model = _ReviewModel()
             detail = self._build(root, model)
             run, report = detail["run"], detail["report"]
             self.assertEqual(run["status"], "ready", report)
             self.assertEqual(model.failed_attempts, ["d0002", "d0002"])
             self.assertEqual(model.organizer_input["已成功核查的批次"], ["b0001"])
             self.assertEqual(model.organizer_input["未完成核查的批次"], ["b0002"])
-            self.assertEqual(len(model.organizer_input["仍未恢复的执行错误"]), 2)
+            self.assertEqual(len(model.organizer_input["仍未恢复的执行错误"]), 1)
             self.assertEqual((report["covered"], report["expected"]), (1, 2))
-            self.assertTrue(any("解疑执行失败" in s for s in report["checks"]))
-            self.assertTrue(any("集中解疑未完成" in s for s in report["checks"]))
-            self.assertIn("融资明细何在", str(report["issues"]))
-            self.assertIn("等待合成交割凭证", str(report["issues"]))
-            self.assertFalse(any("集中解疑完成时" in s for s in report["checks"]))
+            self.assertTrue(any("集中解疑完成时" in s for s in report["checks"]))
             self.assertEqual(run["unchecked"], report["unchecked"])
             missing, = run["unchecked"]
             self.assertEqual((missing["doc_id"], missing["name"], missing["batch_id"], missing["start"], missing["end"]),
@@ -120,12 +134,12 @@ class PartialReviewTests(unittest.TestCase):
                 answer,
             )
             with patch("backend.wiki.main.ApplicationModel", return_value=script), TestClient(
-                create_app(data_dir=root, sample_root=root / "absent"),
+                create_fixture_app(data_dir=root, sample_root=root / "absent"),
             ) as client:
                 self.assertEqual(client.get("/api/v1/runs").json()[0]["unchecked"], run["unchecked"])
                 self.assertEqual(client.get(url).json()["run"]["unchecked"], run["unchecked"])
                 self.assertIn("融资明细仍需核对", client.get(url + "/pages/escalations").text)
-                retained = client.get(url + "/pages/metrics-d0001")
+                retained = client.get(url + "/pages/" + model._entities["d0001"])
                 self.assertEqual(retained.status_code, 200, retained.text)
                 self.assertEqual(retained.text.count("补充修订披露"), 1)
                 self.assertIn("d0001-c0001", retained.json()["citations"])
@@ -133,15 +147,15 @@ class PartialReviewTests(unittest.TestCase):
                 excerpt = client.get(url + "/citations/" + cid).json()["zh"]["excerpt"]
                 self.assertIn("改为每股九美元", excerpt)
                 chat = client.post("/api/v1/chats", json={"run_id": run["run_id"]},
-                                   headers={"Idempotency-Key": "chat"})
+                                   headers={"Idempotency-Key": "chat", "X-Wiki-Instance": cast(FastAPI, client.app).state.wiki_instance})
                 self.assertEqual(chat.status_code, 201, chat.text)
                 turns = "/api/v1/chats/" + chat.json()["chat_id"] + "/turns"
                 question = client.post(turns, json={"question": "修订后的价格？"},
-                                       headers={"Idempotency-Key": "wiki"})
+                                       headers={"Idempotency-Key": "wiki", "X-Wiki-Instance": cast(FastAPI, client.app).state.wiki_instance})
                 self.assertEqual(question.status_code, 202, question.text)
                 for side in ("wiki", "raw"):
                     if side == "raw":
-                        question = client.post(turns + "/1/compare", headers={"Idempotency-Key": "raw"})
+                        question = client.post(turns + "/1/compare", headers={"Idempotency-Key": "raw", "X-Wiki-Instance": cast(FastAPI, client.app).state.wiki_instance})
                         self.assertEqual(question.status_code, 202, question.text)
                     stream = question.json()[side]["stream_id"]
                     events = client.get(turns + "/1/events", params={"stream_id": stream, "after": 0})

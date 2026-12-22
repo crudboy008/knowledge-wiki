@@ -61,10 +61,14 @@ function conversation(turn = running) {
 }
 
 test('密钥未配置时拦截提问、新对照及重试，保留已有对照的查看入口', async context => {
+  const deepSeek = 'DeepSeek 官方 API · DeepSeek V4.1 Flash'
+  const unavailable = '模型服务未配置，请在服务端配置模型与密钥后重启服务。已有知识可阅读。'
+  let route = deepSeek
   const original = Object.getOwnPropertyDescriptor(globalThis, 'document')
   Object.defineProperty(globalThis, 'document', { configurable: true, value: {
     querySelector(selector) {
-      return { content: selector.includes('wiki-model-ready') ? 'false' : 'DeepSeek 官方 API · DeepSeek V4.1 Flash' }
+      const content = selector.includes('wiki-model-ready') ? 'false' : route
+      return content ? { content } : null
     },
   } })
   context.after(() => {
@@ -73,6 +77,57 @@ test('密钥未配置时拦截提问、新对照及重试，保留已有对照�
   })
   const ask = context.mock.method(api, 'ask', async () => assert.fail('不能外发问题'))
   const compare = context.mock.method(api, 'compare', async () => assert.fail('不能发起对照'))
+  const missingDocument = globalThis.document
+  for (const extraRoute of ['千问 · qwen-plus', '自定义模型服务 · custom-model', undefined]) {
+    route = extraRoute
+    const blocked = conversation({ ...done, raw: null })
+    blocked.input = { value: '收购金额是多少？' }
+    blocked.send = {}
+    blocked.updateComposer()
+    assert.equal(blocked.send.disabled, true)
+    await blocked.ask(blocked.input.value)
+    await blocked.compare(blocked.turns[0])
+    assert.equal(blocked.drawer, null)
+  }
+  if (original) Object.defineProperty(globalThis, 'document', original)
+  else delete globalThis.document
+  let mounted = conversation()
+  mounted.turns = []
+  mountComposer(context, mounted)
+  const baseQuery = document.querySelector?.bind(document)
+  let ready = 'false'
+  document.querySelector = selector => {
+    if (selector.includes('wiki-model-')) {
+      const content = selector.includes('wiki-model-ready') ? ready : route
+      return content ? { content } : null
+    }
+    return baseQuery ? baseQuery(selector) : null
+  }
+  for (const [nextRoute, nextReady, wording] of [
+    [deepSeek, 'true', `问题将发送至${deepSeek}`],
+    [deepSeek, 'false', unavailable],
+    ['千问 · qwen-plus', 'true', '问题将发送至千问 · qwen-plus'],
+    ['千问 · qwen-plus', 'false', unavailable],
+    ['自定义模型服务 · custom-model', 'true', '问题将发送至自定义模型服务 · custom-model'],
+    ['自定义模型服务 · custom-model', 'false', unavailable],
+    [undefined, undefined, '问题将发送至当前配置的模型服务'],
+    [undefined, 'false', unavailable],
+  ]) {
+    route = nextRoute
+    ready = nextReady
+    mounted = conversation()
+    mounted.turns = []
+    mounted.target = document.createElement('main')
+    mounted.target.attached = true
+    mounted.mountChat()
+    assert.ok(mounted.target.textContent.includes(wording))
+    if (nextRoute !== deepSeek) assert.ok(!mounted.target.textContent.includes('DeepSeek'))
+    mounted.input.value = '收购金额是多少？'
+    mounted.updateComposer()
+    assert.equal(Boolean(mounted.send.disabled), nextReady === 'false')
+  }
+  route = deepSeek
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: missingDocument })
   const view = conversation({ ...done, raw: null })
   view.input = { value: '收购金额是多少？' }
   view.send = {}
@@ -663,11 +718,16 @@ test('首段后去重，跳号从连续位置重接，断线终态快照刷新�
   first.deliver({ ...samples.answer_next_delta.payload, seq: 3 })
   await settle()
   assert.equal(first.readyState, 2)
-  for (const [id, reconnect] of timers) {
-    timers.delete(id)
+  const due = [...timers]
+  assert.ok(due.length > 0)
+  for (const [id, reconnect] of due) {
+    if (!timers.delete(id)) continue
     reconnect()
   }
   const second = connections[1]
+  assert.equal(connections.length, 2)
+  assert.notEqual(second.readyState, 2)
+  assert.ok(timers.size > 0)
   assert.equal(new URL(second.url, 'http://localhost').searchParams.get('after'), '1')
   first.deliver({ ...samples.answer_next_delta.payload, delta: '旧连接迟到的内容' })
   second.deliver(samples.answer_next_delta.payload)
@@ -758,6 +818,7 @@ test('补全问题暂未读取时可对照原问题，补读轮次详情保持�
   assert.equal(details.mock.callCount(), 2)
   await view.compare(view.turns[0])
   assert.equal(compare.mock.callCount(), 1)
+  assert.equal(compare.mock.calls[0].arguments[3], undefined)
   retry.resolve(done)
   await read
   assert.deepEqual(view.turns, [done])
@@ -840,6 +901,7 @@ for (const state of ['stopped', 'failed']) {
     assert.deepEqual(view.turns[0].wiki, done.wiki)
     await view.compare(view.turns[0])
     assert.equal(view.activity.stream, completion.stream_id)
+    assert.equal(compare.mock.calls[0].arguments[3], terminal.result.stream_id)
     const delayed = { ...completion, stream_id: terminal.stream_id, result: { ...completion.result, stream_id: terminal.stream_id } }
     connections[0].deliver(delayed)
     connections[1].deliver(delayed)
@@ -1050,7 +1112,8 @@ test('页内曾看见的首段保持原读数，后台收到的终态耗时显�
   document.hidden = false
   view.render()
   const row = view.talk.descendants.find(child => child.className.includes('answer-clock'))
-  assert.match(row.textContent, /首段响应 0.50 秒.*总耗时 未采集/)
+  assert.match(row.textContent, /首段响应 0.50 秒/)
+  assert.doesNotMatch(row.textContent, /总耗时|未采集/)
 })
 
 for (const mode of ['wiki', 'raw']) {
@@ -1153,11 +1216,84 @@ test('生成中刷新保留已观察的首段，重放正文和终态不补算�
   assert.equal(connections.length, 2)
   assert.equal(connections[0].readyState, 2)
   assert.match(connections[1].url, /after=0$/)
-  assert.match(metrics(), /首段响应 0.80 秒.*总耗时 未采集.*词元待返回/)
+  assert.match(metrics(), /首段响应 0.80 秒.*总耗时 计时中.*词元待返回/)
   now = 2500
   connections[1].deliver(preview)
   connections[1].deliver({ ...finalEvent, seq: 2 })
   await settle()
-  assert.match(metrics(), /首段响应 0.80 秒.*总耗时 未采集/)
+  assert.match(metrics(), /首段响应 0.80 秒/)
+  assert.doesNotMatch(metrics(), /总耗时|未采集/)
   assert.equal(ask.mock.callCount(), 1)
+})
+
+const withElapsed = (v, elapsed_ms) => !v || typeof v !== 'object' ? v : Array.isArray(v) ? v.map(x => withElapsed(x, elapsed_ms)) : Object.assign(Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withElapsed(x, elapsed_ms)])), 'tokens' in v ? { elapsed_ms } : {})
+
+const runTurn = async (context, q, hidden) => {
+  const { connections } = localStream(context)
+  const view = conversation()
+  view.turns = []
+  const composer = mountComposer(context, view)
+  let now = 1000
+  context.mock.method(performance, 'now', () => now)
+  context.mock.method(api, 'ask', async () => ({ ...running, question: q }))
+  context.mock.method(api, 'turn', async () => withElapsed({ ...done, question: q }, 3450))
+  if (hidden) document.hidden = true
+  composer.type(q)
+  composer.submit()
+  await settle()
+  now = 1400
+  connections[0].deliver(previewEvent(1, '首段'))
+  now = 2200
+  connections[0].deliver({ ...finalEvent, seq: 2 })
+  await settle()
+  if (hidden) { document.hidden = false; view.render() }
+  return view.talk.descendants.find(c => c.className.includes('answer-clock')).textContent
+}
+
+test('历史回答隐藏缺首段并标注后端耗时含0与均缺失', context => { localTalk(context, conversation());
+  for (const [ms, re] of [[1500, /后端耗时 1.50 秒/], [0, /后端耗时 0.00 秒/], [null, null]]) {
+    const view = conversation()
+    const target = document.createElement('main'); target.attached = true; view.mount(target, chat, chat.run_id, undefined, [withElapsed(done, ms)])
+    const row = view.talk.descendants.find(c => c.className.includes('answer-clock'))
+    assert.doesNotMatch(row.textContent, /首段响应|总耗时|未采集/)
+    if (re) assert.match(row.textContent, re)
+    else assert.doesNotMatch(row.textContent, /后端耗时/)
+    assert.match(row.textContent, /词元/)
+  }
+})
+
+test('页内浏览器耗时优先于后端耗时', async context => {
+  const text = await runTurn(context, '耗时口径', false)
+  assert.match(text, /首段响应 0.40 秒.*总耗时 1.20 秒/)
+  assert.doesNotMatch(text, /后端耗时|未采集/)
+})
+
+test('后台缺首段终态隐藏首段并标注后端耗时', async context => {
+  const text = await runTurn(context, '后台缺首段', true)
+  assert.match(text, /后端耗时 3.45 秒/)
+  assert.doesNotMatch(text, /首段响应|总耗时|未采集/)
+})
+
+test('历史缓存no-text隐藏首段且浏览器总耗时优先', context => {
+  localTalk(context, conversation())
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  try {
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: {
+        getItem: key => String(key).startsWith('wiki.answer.timing.') ? JSON.stringify({ first: 'no-text', total: 1200 }) : null,
+        setItem() {},
+      },
+    })
+    const view = conversation()
+    const target = document.createElement('main'); target.attached = true
+    view.mount(target, chat, chat.run_id, undefined, [withElapsed(done, 3450)])
+    const row = view.talk.descendants.find(c => c.className.includes('answer-clock'))
+    assert.match(row.textContent, /总耗时 1.20 秒/)
+    assert.doesNotMatch(row.textContent, /首段响应|无正文|后端耗时|未采集/)
+    assert.match(row.textContent, /词元/)
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original)
+    else delete globalThis.sessionStorage
+  }
 })

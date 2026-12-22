@@ -13,10 +13,11 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from backend.tests.test_one_entry import create_fixture_app
 from backend.wiki.application.build_ports import Progress, StageTask
+from backend.wiki.application.build_records import recording
 from backend.wiki.domain.materials import SourceInput
 from backend.wiki.domain.preparation import prepare_batches, prepare_document
-from backend.wiki.main import create_app
 from backend.wiki.runtime.knowledge import KnowledgeWorker
 from backend.wiki.runtime.loop import ToolLoop
 from backend.wiki.runtime.protocol import ModelReply, ModelRequest, ToolCall, Usage
@@ -91,24 +92,22 @@ class _Model:
             ]
             if index >= 4:
                 raw = outputs[0]["data"]["lines"][0]
-                issue = raw.split("〔疑问 ")[1].split("〕")[0]
                 if (outputs[2]["data"]["search_path"] != "wiki" or not outputs[2]["data"]["hits"]
                         or any(not hit["file_path"].startswith("wiki/") for hit in outputs[2]["data"]["hits"])
                         or outputs[3]["data"]["search_path"] != "batches" or outputs[3]["data"]["hits"]):
                     raise AssertionError("解疑搜索范围与真实回执不同")
-                calls = [outputs[1]["data"]["lookup_id"], outputs[3]["data"]["lookup_id"]]
-                resolve = {
-                    "issue_id": issue, "outcome": "resolved", "target": "wiki/entities/star.md",
-                    "rows": [7], "reason": "已核实登记", "calls": calls, "citations": ["d0001-c0001"],
-                    "needed": None,
-                }
+                lookup = outputs[1]["data"]["lookup_id"]
+                resolved = raw.replace("状态：待解决", "状态：已解决", 1) + (
+                    f" | 说明：已核实登记 | 回链：[[star]] | 依据行：7 | 处置依据：[d0001-c0001] | 查读：{lookup}"
+                )
+                edit = {"file_path": question, "old_string": raw, "new_string": resolved}
                 commands += [
-                    ("resolve_issue", {**resolve, "calls": ["fabricated-receipt"]}),
-                    ("resolve_issue", resolve),
+                    ("edit", {**edit, "new_string": resolved.replace(lookup, "fabricated-receipt")}),
+                    ("edit", edit),
                     ("finish", {"result": {"resolved": 0, "unresolvable": 1, "still_open": 0}}),
                     ("finish", {"result": {"resolved": 1, "unresolvable": 0, "still_open": 0}}),
                 ]
-                self.call_ids = calls
+                self.call_ids = [lookup]
         else:
             name = "d0001.txt"
             file_path = batch + name
@@ -168,10 +167,17 @@ class _Model:
                         ("read", {"file_path": "wiki/entities/star.md"}),
                         ("finish", {"result": {}}),
                     ]
-                if self.mode == "conflict":
+                if self.mode in ("conflict", "partial"):
                     commands.extend([("edit", {"file_path": "wiki/entities/star.md", "old_string": self.fact,
                                                "new_string": "- 登记期限为三年 [d0001-c0001]"}),
                                      ("read", {"file_path": "wiki/entities/star.md"})])
+                if self.mode == "partial":
+                    page = "wiki/entities/star.md"
+                    commands[-1] = ("read", {"file_path": page, "view_range": [7, 7]})
+                    if index >= 6:
+                        positions = outputs[4]["data"]["核查依据已变化，请重新读完原区间"]
+                        assert positions == [{"file_path": page, "view_range": [1, 7]}]
+                        commands.append(("read", positions[0]))
                 review_result = {"notes": "已核对登记期限"} if self.mode == "conflict" else {}
                 commands.append(("finish", {"result": review_result}))
         expected_failure = ((request.role == "resolver" and index in (5, 7))
@@ -195,7 +201,8 @@ class _Model:
         offered = {item["function"]["name"] for item in request.tools if isinstance(item["function"], dict)}
         expected = {"glob", "grep", "read", "write", "edit", "finish"}
         if request.role == "resolver":
-            expected.add("resolve_issue")
+            assert all("resolve_issue" not in str(message.get("content")) for message in request.messages
+                       if message.get("role") == "system")
         if request.role == "analyzer":
             assert "invalid_existing" not in json.dumps(request.tools)
         if offered != expected:
@@ -214,6 +221,9 @@ class PublicBuildTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_analyzer_can_correct_existing_fact_and_finish(self) -> None:
         await self._check_build(_Model("conflict"))
+
+    async def test_partial_readback_rechecks_changed_span_before_batch_restart(self) -> None:
+        await self._check_build(_Model("partial"))
 
     async def test_fully_read_fragment_without_evidenced_facts_completes_and_is_observed(self) -> None:
         await self._check_build(_Model("no_fact"))
@@ -295,9 +305,10 @@ class PublicBuildTests(unittest.IsolatedAsyncioTestCase):
             async def receive(self, request: ModelRequest) -> AsyncIterator[ModelReply]:
                 outputs = [json.loads(str(row["content"])) for row in request.messages if row["role"] == "tool"]
                 if outputs:
-                    assert outputs[0]["data"]["file_paths"] == [path]
+                    assert set(outputs[0]["data"]["file_paths"]) == {outside, path}
                 if len(outputs) > 1:
-                    assert outputs[1]["code"] == "FORBIDDEN" and "lines" not in outputs[1]
+                    assert outputs[1]["ok"] and outputs[1]["data"]["fragment_id"] == earlier.fragments[0].fragment_id
+                    assert "question_file_path" not in outputs[1]["data"]
                 if len(outputs) > 2:
                     assert outputs[2]["missing"]["待补读文件"] == [
                         {"file_path": path, "view_range": [1, fragment.end - fragment.start + 1]},
@@ -323,6 +334,90 @@ class PublicBuildTests(unittest.IsolatedAsyncioTestCase):
             worker = KnowledgeWorker(ToolLoop(SplitModel()), run, text, root / "wiki", emit)
             await worker.execute(StageTask("extractor", "处理 {批次目录}。", current.batch_id, 1), Event())
             self.assertEqual(worker.audit().extracted, {fragment.fragment_id})
+
+    async def test_safe_miss_keeps_identifiers_and_paths_but_escape_is_redacted(self) -> None:
+        bad_path = "../other-library/secret.md"
+        correctable: list[dict[str, Any]] = [
+            {"file_path": "wiki/entities/typo-a.md"}, {"file_path": "wiki/entities/typo-b.md"},
+            {"file_path": "batches/b0001/missing.txt"},
+            {"file_path": "wiki/_schema.md", "view_range": [99999, 99999]},
+            {"file_path": "wiki/_schema.md", "view_range": [1]},
+        ]
+        cmds: list[tuple[str, dict[str, Any]]] = [("read", a) for a in correctable]
+        cmds += [("read", {"file_path": bad_path, "view_range": [1]}),
+                 ("read", {"file_path": bad_path}), ("read", {"file_path": "wiki/_schema.md"}),
+                 ("read", {"file_path": "batches/b0001/d0001.txt"}),
+                 ("finish", {"result": {"documents_filed": ["d0001.txt"]}})]
+
+        class MissModel:
+            ready = True
+
+            async def receive(self, request: ModelRequest) -> AsyncIterator[ModelReply]:
+                outputs = [json.loads(str(m["content"])) for m in request.messages if m["role"] == "tool"]
+                i = len(outputs)
+                if 1 <= i <= len(correctable):
+                    assert not outputs[-1]["ok"] and outputs[-1]["code"] != "FORBIDDEN"
+                    calls = request.messages[-2]["tool_calls"]
+                    assert isinstance(calls, list) and isinstance(calls[0], dict)
+                    assert calls[0]["id"] == f"read-{i - 1}"
+                    function = calls[0]["function"]
+                    assert isinstance(function, dict) and isinstance(function["arguments"], str)
+                    assert json.loads(function["arguments"]) == correctable[i - 1]
+                if i in (len(correctable) + 1, len(correctable) + 2):
+                    assert outputs[-1]["code"] == "FORBIDDEN"
+                    assert bad_path not in str(request.messages)
+                if i == len(correctable) + 3:
+                    assert outputs[-1]["ok"]
+                name, args = cmds[i]
+                yield ModelReply(calls=(ToolCall(f"read-{i}", name, json.dumps(args)),))
+
+        source = SourceInput("合成材料.txt", "甲方交付。".encode(), simulated=True)
+        run = prepare_batches("test-paths", (prepare_document("d0001", source),))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            text = root / "text"
+            text.mkdir()
+            (text / "d0001.txt").write_bytes(run.documents[0].text.encode())
+
+            async def emit(_: Progress) -> None:
+                pass
+
+            worker = KnowledgeWorker(ToolLoop(MissModel()), run, text, root / "wiki", emit)
+            records: list[tuple[str, dict[str, Any]]] = []
+            with recording(lambda kind, data: records.append((kind, data))):
+                await worker.execute(StageTask("extractor", "处理 {批次目录}。", "b0001", 1), Event())
+            self.assertEqual(len(worker.audit().extracted), 1)
+            rejected = [data for kind, data in records if kind == "工具拒绝"]
+            self.assertNotIn(bad_path, str(records))
+            for i, original in enumerate(correctable):
+                self.assertEqual(rejected[i]["call_id"], f"read-{i}")
+                self.assertEqual(json.loads(rejected[i]["arguments"]), original)
+                self.assertTrue(rejected[i]["reason"])
+
+    async def test_correct_text_and_retry_only_the_unanswered_turn(self) -> None:
+        from backend.wiki.runtime.protocol import RuntimeFailure
+        attempts: list[ModelRequest] = []
+
+        class Interrupted(_Model):
+            async def receive(inner, request: ModelRequest) -> AsyncIterator[ModelReply]:
+                attempts.append(request)
+                if len(attempts) == 1:
+                    yield ModelReply(content="已完成。")
+                    return
+                if len(attempts) == 2:
+                    self.assertIn("工具", str(request.messages[-1]["content"]))
+                if len(attempts) == 3:
+                    yield ModelReply()
+                    return
+                if len(attempts) == 4:
+                    raise RuntimeFailure("UPSTREAM_ERROR")
+                async for item in super().receive(request):
+                    yield item
+
+        await self._check_build(Interrupted("no_fact"))
+        self.assertEqual(attempts[2], attempts[3])
+        self.assertEqual(attempts[2], attempts[4])
+        self.assertEqual(sum(m["role"] == "tool" for m in attempts[4].messages), 1)
 
     async def _check_build(self, model: _Model) -> None:
         raw = ("星桥又称星桥科技，已实施登记，登记期限为三年。"
@@ -384,7 +479,7 @@ class PublishedBuildTests(unittest.TestCase):
             patch("backend.wiki.main.ApplicationModel", return_value=model),
         ):
             root = Path(directory)
-            with TestClient(create_app(data_dir=root, sample_root=root / "unused")) as client:
+            with TestClient(create_fixture_app(data_dir=root, sample_root=root / "unused")) as client:
                 accepted = client.post("/api/v1/runs", headers={"Idempotency-Key": "public-review"},
                                        files={"files": ("合成材料.txt", "星桥已实施登记，登记期限为三年。".encode())},
                                        data={"confirmed": "true"})

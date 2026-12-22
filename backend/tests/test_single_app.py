@@ -15,7 +15,7 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
-from backend.wiki.main import create_app
+from backend.tests.test_one_entry import create_fixture_app
 from backend.wiki.model_route import MAGPIE_FLASH_MODEL, OFFICIAL_MODEL
 from backend.wiki.runtime.gateway import ApplicationModel
 from backend.wiki.runtime.protocol import MODEL
@@ -50,7 +50,12 @@ class DemoTransport:
                     assert request.headers["User-Agent"] == "KnowledgeWiki/1.0"
                     assert len(request.headers["x-opencode-session"]) == 32
             body = json.loads(request.content)
-            assert body["model"] == MODEL and body["reasoning_effort"] == "high"
+            assert body["model"] == MODEL
+            assert "reasoning_effort" not in body
+            if MODEL == OFFICIAL_MODEL:
+                assert body["thinking"] == {"type": "enabled"}
+            else:
+                assert "thinking" not in body
             assert "max_tokens" not in body
             usage = {"prompt_tokens": 101, "completion_tokens": 19, "completion_tokens_details": {"reasoning_tokens": 7}}
             self.requests += 1
@@ -153,7 +158,7 @@ class SingleAppTest(unittest.TestCase):
             with self.subTest(damage=damage), TemporaryDirectory() as directory:
                 root = Path(directory)
                 ledger = root / "build-funds.sqlite"
-                with TestClient(create_app(data_dir=root, sample_root=root / "absent")):
+                with TestClient(create_fixture_app(data_dir=root, sample_root=root / "absent")):
                     self.assertTrue(ledger.is_file())
                 if damage == "丢失":
                     ledger.unlink()
@@ -161,7 +166,7 @@ class SingleAppTest(unittest.TestCase):
                     ledger.write_bytes(b"broken")
                 model = KnowledgeFixtureModel()
                 with patch("backend.wiki.main.ApplicationModel", return_value=model), TestClient(
-                    create_app(data_dir=root, sample_root=root / "absent")
+                    create_fixture_app(data_dir=root, sample_root=root / "absent")
                 ) as client:
                     path = "/api/v1/runs"
                     self.assertEqual(client.get(path).status_code, 200)
@@ -194,7 +199,7 @@ class SingleAppTest(unittest.TestCase):
             root = Path(directory)
             model = KnowledgeFixtureModel()
             with patch("backend.wiki.main.ApplicationModel", return_value=model), TestClient(
-                create_app(data_dir=root, sample_root=root / "absent")
+                create_fixture_app(data_dir=root, sample_root=root / "absent")
             ) as client:
                 attachments = [("files", (src.display_name, src.zh_bytes)) for src in FIXTURE_SOURCES]
                 receipt = client.post("/api/v1/runs", headers={"Idempotency-Key": "multi"},
@@ -205,7 +210,7 @@ class SingleAppTest(unittest.TestCase):
                 detail = client.get(url).json()
                 self.assertEqual(detail["run"]["status"], "ready", detail["report"])
                 self.assertTrue(detail["report"]["issues"])
-            with TestClient(create_app(data_dir=root, sample_root=root / "absent")) as client:
+            with TestClient(create_fixture_app(data_dir=root, sample_root=root / "absent")) as client:
                 pages = client.get(url + "/pages").json()
                 self.assertTrue(any("星桥" in page["title"] for page in pages))
                 self.assertTrue(client.get(url + "/gaps").json())
@@ -220,7 +225,7 @@ class SingleAppTest(unittest.TestCase):
             transport = DemoTransport()
             model = ApplicationModel(api_key="synthetic-offline", transport=httpx.MockTransport(transport), efforts=_efforts)
             with patch("backend.wiki.main.ApplicationModel", return_value=model), TestClient(
-                create_app(data_dir=root, sample_root=root / "absent")
+                create_fixture_app(data_dir=root, sample_root=root / "absent")
             ) as client:
                 path = "/api/v1/runs"
                 form: dict[str, tuple[str | None, str | bytes]] = {
@@ -302,7 +307,7 @@ class SingleAppTest(unittest.TestCase):
                 self.assertEqual(failed_detail["events"][-1]["usage"], failed_detail["usage"])
                 self.assertEqual(transport.requests, count + 1)
                 self.assertFalse(transport.errors, transport.errors)
-            with TestClient(create_app(data_dir=root, sample_root=root / "absent")) as reopened:
+            with TestClient(create_fixture_app(data_dir=root, sample_root=root / "absent")) as reopened:
                 reopened_detail = reopened.get(run).json()
                 self.assertEqual(reopened_detail["usage"], usage)
                 self.assertEqual(reopened_detail["events"], detail["events"])
@@ -335,7 +340,7 @@ class SingleAppTest(unittest.TestCase):
             root = Path(directory)
             model = ApplicationModel(api_key="synthetic-offline", transport=httpx.MockTransport(handle), efforts=_efforts)
             with patch("backend.wiki.main.ApplicationModel", return_value=model), TestClient(
-                create_app(data_dir=root, sample_root=root / "absent")
+                create_fixture_app(data_dir=root, sample_root=root / "absent")
             ) as client:
                 receipt = client.post("/api/v1/runs", headers={"Idempotency-Key": "stop"},
                                       files={"files": ("公告.txt", "青柠交易每股八美元。".encode())},
@@ -379,7 +384,7 @@ class SingleAppTest(unittest.TestCase):
                 sse = [json.loads(line.removeprefix("data: ")) for line in suffix.splitlines() if line.startswith("data: ")]
                 self.assertEqual(sse, final["events"][active["last_seq"]:])
                 self.assertEqual(sse[-1]["usage"], final["usage"])
-            with TestClient(create_app(data_dir=root, sample_root=root / "absent")) as reopened:
+            with TestClient(create_fixture_app(data_dir=root, sample_root=root / "absent")) as reopened:
                 recovered = reopened.get(url).json()
                 self.assertEqual(recovered["usage"], final["usage"])
                 self.assertEqual(recovered["report"], final["report"])

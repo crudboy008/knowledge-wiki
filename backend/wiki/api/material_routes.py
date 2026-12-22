@@ -14,7 +14,8 @@ from starlette.exceptions import HTTPException
 from ..application.material_intake import AcceptedBuild, MaterialIntake
 from ..domain.materials import BuildError, BuildSelection, RunRecord, SourceInput
 
-_FIELDS = frozenset({"confirmed", "sample_id", "base_run_id", "keep_ids", "files", "version_name"})
+_FIELDS = frozenset({"confirmed", "sample_id", "base_run_id", "keep_ids", "files", "version_name", "resume_run_id",
+                     "resume_stage", "preview_digest", "extra_rounds"})
 
 
 def _error_response(error: BuildError) -> JSONResponse:
@@ -26,7 +27,7 @@ def _error_response(error: BuildError) -> JSONResponse:
 
 def catalog_router(
     samples: Callable[[], list[dict[str, object]]], runs: Callable[[], tuple[RunRecord, ...]],
-    archives: tuple[dict[str, str], ...] = (),  # 只登记单独审核的历史材料，不读取临时会话。
+    archives: Callable[[], tuple[dict[str, str], ...]] | None = None,  # 单独审核的历史说明。
 ) -> APIRouter:
     """目录接口独立于构建调度，仅读取已登记的业务条目。"""
     router = APIRouter(prefix="/api/v1")
@@ -41,7 +42,7 @@ def catalog_router(
 
     @router.get("/archives")
     def list_archives() -> list[dict[str, str]]:
-        return [dict(item) for item in archives]
+        return [dict(item) for item in archives()] if archives is not None else []
 
     return router
 
@@ -69,6 +70,11 @@ async def _selection(form: FormData) -> BuildSelection:
             raise BuildError(422, "INVALID_INPUT", "保留资料编号必须为文本。")
         retained.append(item)
     keep_ids = None if "keep_ids" not in form else () if retained == [""] else tuple(retained)
+    extra_rounds: list[str] = []
+    for item in form.getlist("extra_rounds"):
+        if not isinstance(item, str):
+            raise BuildError(422, "INVALID_INPUT", "待补轮次摘要必须为文本。", ("extra_rounds",))
+        extra_rounds.append(item)
     files: list[SourceInput] = []
     for upload in form.getlist("files"):
         if not isinstance(upload, UploadFile):
@@ -77,7 +83,9 @@ async def _selection(form: FormData) -> BuildSelection:
             files.append(SourceInput(upload.filename or "", await upload.read()))
         except OSError:
             raise BuildError(422, "INVALID_INPUT", "无法读取上传的文件。") from None
-    return BuildSelection(True, sample_id, base_run_id, keep_ids, tuple(files), version_name)
+    return BuildSelection(True, sample_id, base_run_id, keep_ids, tuple(files), version_name,
+                          resume_run_id=_text(form, "resume_run_id"), resume_stage=_text(form, "resume_stage"),
+                          preview_digest=_text(form, "preview_digest"), extra_rounds=tuple(extra_rounds))
 
 
 async def _read_selection(request: Request) -> tuple[BuildSelection, str]:
@@ -89,6 +97,8 @@ async def _read_selection(request: Request) -> tuple[BuildSelection, str]:
     except HTTPException:
         raise BuildError(422, "INVALID_INPUT", "无法解析多段表单。") from None
     library_ids = request.headers.getlist("X-Library-Id")
+    if selection.resume_stage is not None and not library_ids:
+        raise BuildError(422, "INVALID_INPUT", "解疑续接必须明确目标库。")
     if library_ids:
         if len(library_ids) != 1 or not library_ids[0].strip():
             raise BuildError(422, "INVALID_INPUT", "请提供一个有效的目标知识库编号。", ("X-Library-Id",))

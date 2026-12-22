@@ -3,11 +3,10 @@
 import asyncio
 import logging
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field, replace
-from hashlib import sha256
 from time import monotonic
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from ..domain.materials import BuildError
@@ -23,9 +22,13 @@ from .inquiry_port import (
 )
 from .reader import Evidence
 
+if TYPE_CHECKING:
+    from ..runtime.loop import InquiryCheckpoint
+
 _LOG = logging.getLogger(__name__)
 _HEARTBEAT_SECONDS = 15  # 空闲 SSE 的注释心跳，不增加事件序号。
 _REFERENCE_MARK = re.compile(r"\[([1-9][0-9]*)\]")
+_ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
 
 
 AnswerProgressKind = Literal["preview", "retrieval", "retrieval_done", "delta"]
@@ -57,6 +60,7 @@ class _Flow:
     started: float | None = None  # 单调时钟的启动点，尚在排队时为空。
     progress: InquiryProgress = field(default_factory=InquiryProgress)  # 仅本流的追踪号和首读补全问题。
     capture: InquiryCapture = field(default_factory=InquiryCapture)  # 全部已脱敏查读事件随本流提交。
+    attempt_usage: dict[str, int | None] = field(default_factory=dict)  # 各次独立发送的可核实用量。
     archive_observer: InquiryObserver | None = None  # 独立评测可选归档出口。
     live_retrieval: bool = False  # 仅普通应用在活动流中发布已脱敏查读记录。
     interrupted: bool = False  # 当前无法确认提交状态时关闭订阅，客户端读取快照。
@@ -87,6 +91,13 @@ class _Flow:
     def elapsed(self) -> int | None:
         return None if self.started is None else int((monotonic() - self.started) * 1000)
 
+    def tokens(self, fallback: int | None) -> int | None:
+        if not self.attempt_usage:
+            return fallback
+        if any(usage is None for usage in self.attempt_usage.values()):
+            return None
+        return sum(usage for usage in self.attempt_usage.values() if usage is not None)
+
     def observe(self, kind: str, data: dict[str, object]) -> None:
         if self.stop.is_set() or self.final is not None:
             return
@@ -95,16 +106,17 @@ class _Flow:
         if not observe_inquiry(self.capture.record, kind, data):
             self.capture.incomplete = True
         elif self.live_retrieval and len(self.capture.events) > previous_count:
-            self.append("retrieval", retrieval=self.capture.events[-1])
+            retrieval = self.capture.events[-1]
+            attempt_id = data.get("尝试编号")
+            if isinstance(attempt_id, str) and _ATTEMPT_ID.fullmatch(attempt_id):
+                arriving, leaving = data.get("输入词元"), data.get("输出词元")
+                self.attempt_usage[attempt_id] = (
+                    arriving + leaving if isinstance(arriving, int) and isinstance(leaving, int) else None
+                )
+                retrieval["detail"] = f"尝试 {attempt_id}。\n{retrieval['detail']}"
+            self.append("retrieval", retrieval=retrieval)
         if self.archive_observer is not None:
             observe_inquiry(self.archive_observer, kind, data)
-
-
-@dataclass(frozen=True)
-class _Receipt:
-    fingerprint: str  # 请求规范化内容的摘要，用于识别动作键冲突。
-    chat_id: str  # 受理结果所属会话，用于删除时清理。
-    snapshot: Chat | Turn | None  # 首次受理快照，删除会话后只保留去重记录。
 
 
 def _invalid_result() -> BuildError:
@@ -200,49 +212,28 @@ class ChatService:
         self._engine = engine  # 仅接收当前侧授权输入的问答执行端口。
         self._observer_factory = observer_factory  # 普通聊天不绑定持久化诊断。
         self._live_retrieval = live_retrieval  # 独立评测的回答流沿用原有事件序列。
-        self._receipts: dict[tuple[str, str, int, str], _Receipt] = {}  # 进程内按动作、资源和去重键保存受理回执。
         self._active: dict[str, _Flow] = {}  # 执行流编号到未结束的事件缓存。
-        self._terminal_sequences: dict[tuple[str, str], int] = {}  # 已提交终态的序号，正文读权威快照。
+        self._raw_checkpoints: dict[str, tuple[str, InquiryCheckpoint]] = {}  # 未完成原文流的实例内只读续接位置。
         self._workers: set[asyncio.Task[None]] = set()  # 供应用退出时等待上游收尾。
         self._closed = False  # 进入应用关闭后停止受理执行。
-
-    def _receipt(
-        self, action: str, chat_id: str, turn_no: int, key: str, body: str,
-    ) -> tuple[tuple[str, str, int, str], str, Chat | Turn | None]:
-        if not key.strip():
-            raise BuildError(422, "INVALID_INPUT", "请提供动作去重键。", ("Idempotency-Key",))
-        scope = (action, chat_id, turn_no, key)
-        fingerprint = sha256(body.encode("utf-8")).hexdigest()
-        receipt = self._receipts.get(scope)
-        if receipt is None:
-            return scope, fingerprint, None
-        if receipt.fingerprint != fingerprint:
-            raise BuildError(409, "KEY_CONFLICT", "同一动作去重键已用于不同内容。")
-        if receipt.snapshot is None:
-            raise BuildError(404, "CHAT_NOT_FOUND", "会话已失效，请新建会话。")
-        return scope, fingerprint, receipt.snapshot
 
     def chats(self, run_id: str) -> list[Chat]:
         with self._database.transaction() as database:
             return database.chats(run_id)
 
     def create(self, run_id: str, key: str) -> Chat:
-        scope, fingerprint, previous = self._receipt("create", "", 0, key, run_id)
-        if previous is not None and "run_id" in previous:
-            self._require_access(previous["chat_id"])
-            return cast(Chat, previous)
+        scope = ("create", "", 0, key)
         with self._database.transaction() as database:
+            previous = database.action(scope, run_id)
+            if previous is not None:
+                return cast(Chat, previous)
             chat = database.create(uuid4().hex, run_id)
-        self._receipts[scope] = _Receipt(fingerprint, chat["chat_id"], chat)
-        return chat
+            database.record_action(scope, run_id, chat)
+            return chat
 
     def chat(self, chat_id: str) -> Chat:
         with self._database.transaction() as database:
             return database.chat(chat_id)
-
-    def _require_access(self, chat_id: str) -> None:
-        with self._database.transaction() as database:
-            database.require_access(chat_id)
 
     def rename(self, chat_id: str, title: str) -> Chat:
         with self._database.transaction() as database:
@@ -251,12 +242,9 @@ class ChatService:
     def delete(self, chat_id: str) -> None:
         with self._database.transaction() as database:
             database.delete(chat_id)
-        for scope, receipt in self._receipts.items():
-            if receipt.chat_id == chat_id:
-                self._receipts[scope] = replace(receipt, snapshot=None)
-        for key in list(self._terminal_sequences):
-            if key[0] == chat_id:
-                del self._terminal_sequences[key]
+        self._raw_checkpoints = {
+            stream_id: entry for stream_id, entry in self._raw_checkpoints.items() if entry[0] != chat_id
+        }
 
     def turn(self, chat_id: str, turn_no: int) -> Turn:
         with self._database.transaction() as database:
@@ -270,13 +258,17 @@ class ChatService:
         with self._database.transaction() as database:
             return database.sources(chat_id)
 
-    def ask(self, chat_id: str, question: str, key: str) -> Turn:
-        scope, fingerprint, previous = self._receipt("ask", chat_id, 0, key, question)
-        if previous is not None and "turn_no" in previous:
-            self._require_access(chat_id)
-            return cast(Turn, previous)
-        self._require_open()
+    def ask(
+        self, chat_id: str, question: str, key: str, *, check_model: Callable[[], None] | None = None,
+    ) -> Turn:
+        scope = ("ask", chat_id, 0, key)
         with self._database.transaction() as database:
+            previous = database.action(scope, question)
+            if previous is not None:
+                return cast(Turn, previous)
+            self._require_open()
+            if check_model is not None:
+                check_model()
             chat = database.chat(chat_id)
             database.require_idle(chat_id)
             history = database.history(chat_id)
@@ -284,57 +276,75 @@ class ChatService:
             flow = _Flow(chat_id, turn_no, "wiki", uuid4().hex)
             database.queue(chat_id, turn_no, flow.mode, flow.stream_id)
             snapshot = database.turn(chat_id, turn_no)
-        self._receipts[scope] = _Receipt(fingerprint, chat_id, snapshot)
+            database.record_action(scope, question, snapshot)
         self._launch(flow, InquiryRequest(chat["run_id"], "wiki", question, history))
         return snapshot
 
-    def compare(self, chat_id: str, turn_no: int, key: str) -> Turn:
-        scope, fingerprint, previous = self._receipt("compare", chat_id, turn_no, key, "")
-        if previous is not None and "turn_no" in previous:
-            self._require_access(chat_id)
-            return cast(Turn, previous)
-        self._require_open()
+    def compare(
+        self, chat_id: str, turn_no: int, key: str, retry_stream: str | None = None, *,
+        check_model: Callable[[], None] | None = None,
+    ) -> Turn:
+        scope = ("compare", chat_id, turn_no, key)
+        body = retry_stream or ""
         with self._database.transaction() as database:
+            previous = database.action(scope, body)
+            if previous is not None:
+                return cast(Turn, previous)
+            self._require_open()
             chat = database.chat(chat_id)
             current = database.turn(chat_id, turn_no)
             raw = current["raw"]
-            if current["wiki"]["status"] not in ("done", "failed", "stopped") or (
-                raw is not None and raw["status"] == "done"
-            ):
+            if current["wiki"]["status"] not in ("done", "failed", "stopped"):
                 raise BuildError(409, "STATE_CHANGED", "当前轮次不满足发起原文对照的条件。")
+            if ((raw is None and retry_stream is not None) or
+                    (raw is not None and (raw["status"] not in ("failed", "stopped") or raw["stream_id"] != retry_stream))):
+                raise BuildError(409, "STATE_CHANGED", "原文流已变更，请读取当前状态后确认重试。")
             database.require_idle(chat_id)
+            if check_model is not None:
+                check_model()
+            checkpoint = self._raw_checkpoints.get(retry_stream) if retry_stream is not None else None
+            if checkpoint is not None and not checkpoint[1].can_retry:
+                raise BuildError(409, "STATE_CHANGED", "原文流没有可追加一次发送的待补模型轮。")
             question = (current["resolved_question"] or "").strip() or current["question"]
             flow = _Flow(chat_id, turn_no, "raw", uuid4().hex)
             database.queue(chat_id, turn_no, flow.mode, flow.stream_id)
+            if retry_stream is not None:
+                database.record_retry(retry_stream, flow.stream_id)
             snapshot = database.turn(chat_id, turn_no)
-        if raw is not None:
-            self._terminal_sequences.pop((chat_id, raw["stream_id"]), None)
-        self._receipts[scope] = _Receipt(fingerprint, chat_id, snapshot)
-        self._launch(flow, InquiryRequest(chat["run_id"], "raw", question))
+            database.record_action(scope, body, snapshot)
+        progress = InquiryProgress()
+        if checkpoint is not None:
+            progress.checkpoint = checkpoint[1].authorize_retry()
+        if retry_stream is not None:
+            self._raw_checkpoints.pop(retry_stream, None)
+        self._launch(flow, InquiryRequest(chat["run_id"], "raw", question, progress=progress))
         return snapshot
 
     def stop(self, chat_id: str, turn_no: int, stream_id: str, key: str) -> Turn:
-        scope, fingerprint, previous = self._receipt("stop", chat_id, turn_no, key, stream_id)
-        if previous is not None and "turn_no" in previous:
-            self._require_access(chat_id)
-            return cast(Turn, previous)
+        scope = ("stop", chat_id, turn_no, key)
         flow = self._active.get(stream_id)
         with self._database.transaction() as database:
+            previous = database.action(scope, stream_id)
+            if previous is not None:
+                return cast(Turn, previous)
             database.require_access(chat_id)
             row = database.stream(chat_id, turn_no, stream_id)
             if not database.terminate(
                 chat_id, stream_id, "stopped", flow.elapsed() if flow else None,
                 resolved=flow.progress.resolved_question if flow else None,
                 retrieval_events=flow.capture.terminal("stopped", None) if flow else None,
-                tokens=flow.capture.tokens if flow else None,
+                tokens=flow.tokens(flow.capture.tokens) if flow else None,
             ):
                 raise BuildError(409, "STATE_CHANGED", "目标流已结束，请读取当前轮次。")
             snapshot = database.turn(chat_id, turn_no, verify=False)
-        self._receipts[scope] = _Receipt(fingerprint, chat_id, snapshot)
-        answer = snapshot["wiki"] if row["mode"] == "wiki" else snapshot["raw"]
-        if flow is not None and answer is not None:
+            answer = snapshot["wiki"] if row["mode"] == "wiki" else snapshot["raw"]
+            assert answer is not None
+            sequence = len(flow.events) + 1 if flow is not None else 1
+            database.record_terminal(chat_id, turn_no, sequence, answer)
+            database.record_action(scope, stream_id, snapshot)
+        if flow is not None:
             flow.stop.set()
-            self._publish_terminal(flow, answer)
+            self._settled(flow, sequence, answer)
         return snapshot
 
     def _require_open(self) -> None:
@@ -361,7 +371,7 @@ class ChatService:
         verified_chunks: list[str] = []  # 实时查读模式等终态提交后按原分段顺序发布。
 
         async def emit(text: str) -> None:
-            if not text:
+            if not text or flow.stop.is_set() or flow.final is not None:
                 return
             if flow.live_retrieval:
                 verified_chunks.append(text)
@@ -384,19 +394,22 @@ class ChatService:
             checked_text = "".join(verified_chunks) if flow.live_retrieval else "".join(
                 event["delta"] or "" for event in flow.events if event["kind"] == "delta"
             )
+            sequence = len(flow.events) + len(verified_chunks) + (2 if flow.live_retrieval else 1)
             with self._database.transaction() as database:
                 validated, citations = _validate_result(database, request, result, checked_text)
+                validated = replace(validated, tokens=flow.tokens(validated.tokens))
                 if not database.complete(flow.chat_id, flow.turn_no, flow.mode, flow.stream_id, request.run_id,
                                          validated, citations, flow.elapsed() or 0,
                                          retrieval_events=flow.capture.terminal("done", None, len(citations))):
                     return
                 answer = database.answer(database.stream(flow.chat_id, flow.turn_no, flow.stream_id), request.run_id)
+                database.record_terminal(flow.chat_id, flow.turn_no, sequence, answer)
             if flow.live_retrieval:
                 # 整轮已经停止调用工具且提交成功。成功信号与原分段一起交付，避免校验或落库失败后误闪。
                 flow.append("retrieval_done")
                 for chunk in verified_chunks:
                     flow.append("delta", chunk)
-            self._publish_terminal(flow, answer)
+            self._settled(flow, sequence, answer)
         except asyncio.CancelledError:
             if not flow.stop.is_set():
                 self._fail(flow, request.run_id, RuntimeError("执行已中断。"))
@@ -411,23 +424,39 @@ class ChatService:
     def _fail(self, flow: _Flow, run_id: str, error: Exception) -> None:
         problem = _problem(error, flow.progress.request_id)
         _record_failure(flow, error, problem)
+        sequence = len(flow.events) + 1
         try:
             with self._database.transaction() as database:
                 if not database.terminate(
                     flow.chat_id, flow.stream_id, "failed", flow.elapsed(), problem,
                     resolved=flow.progress.resolved_question,
                     retrieval_events=flow.capture.terminal("failed", problem["message"]),
-                    tokens=flow.capture.tokens,
+                    tokens=flow.tokens(flow.capture.tokens),
                 ):
                     return
                 answer = database.answer(database.stream(flow.chat_id, flow.turn_no, flow.stream_id), run_id)
+                database.record_terminal(flow.chat_id, flow.turn_no, sequence, answer)
         except BuildError:
             flow.interrupted = True
             flow.changed.set()
             return
-        self._publish_terminal(flow, answer)
+        self._settled(flow, sequence, answer)
 
-    def _publish_terminal(self, flow: _Flow, answer: Answer) -> None:
+    def _settled(self, flow: _Flow, sequence: int, answer: Answer) -> None:
+        checkpoint = flow.progress.checkpoint
+        if (flow.mode == "raw" and answer["status"] in ("failed", "stopped")
+                and checkpoint is not None and checkpoint.has_rounds):
+            self._raw_checkpoints[flow.stream_id] = (flow.chat_id, checkpoint)
+        try:
+            self._publish_terminal(flow, sequence, answer)
+        except Exception:
+            _LOG.warning("已提交问答终态，事件通知失败 追踪号=%s", flow.progress.request_id)
+        finally:
+            self._active.pop(flow.stream_id, None)
+            flow.events = []  # 已订阅连接仍持有原列表。
+            flow.changed.set()
+
+    def _publish_terminal(self, flow: _Flow, sequence: int, answer: Answer) -> None:
         # 只写已提交的实际终态。终止、引用校验失败时不能把模型草稿当成已交付引文。
         if flow.archive_observer is not None:
             observe_inquiry(flow.archive_observer, "终态", {
@@ -438,27 +467,21 @@ class ChatService:
                 "回答": answer["answer"], "引文": answer["citations"],
                 "耗时毫秒": answer["elapsed_ms"], "词元": answer["tokens"],
             })
-        sequence = len(flow.events) + 1
         flow.final = flow.event(sequence, result=answer)
-        self._terminal_sequences[flow.chat_id, flow.stream_id] = sequence
-        self._active.pop(flow.stream_id, None)
-        flow.events = []  # 释放服务缓存，已有订阅者可先送完自己持有的原列表。
-        flow.changed.set()
 
     def events(self, chat_id: str, turn_no: int, stream_id: str, after: int) -> AsyncGenerator[AnswerEvent | None, None]:
         with self._database.transaction() as database:
             database.require_access(chat_id)
-            row = database.stream(chat_id, turn_no, stream_id)
-            flow = self._active.get(stream_id)
-            if row["status"] in ("done", "failed", "stopped"):
-                chat = database.chat(chat_id, verify=False)
-                answer = database.answer(row, chat["run_id"])
-                terminal = self._terminal_sequences.get((chat_id, stream_id), 1)
-                if after > terminal:
+            terminal = database.terminal(chat_id, turn_no, stream_id)
+            if terminal is not None:
+                sequence, answer = terminal
+                if after > sequence:
                     raise BuildError(409, "STATE_CHANGED", "事件游标超出目标流，请读取当前轮次。")
                 completed = _Flow(chat_id, turn_no, answer["mode"], stream_id)
-                completed.final = completed.event(terminal, result=answer)
-                return self._follow(completed, completed.events, after)
+                completed.final = completed.event(sequence, result=answer)
+                return self._follow(completed, [], after)
+            database.stream(chat_id, turn_no, stream_id)
+            flow = self._active.get(stream_id)
             if flow is None or flow.interrupted or after > len(flow.events):
                 raise BuildError(409, "STATE_CHANGED", "目标流或事件游标不可用，请读取当前轮次。")
             return self._follow(flow, flow.events, after)
@@ -466,9 +489,18 @@ class ChatService:
     async def _follow(self, flow: _Flow, events: list[AnswerEvent], after: int) -> AsyncGenerator[AnswerEvent | None, None]:
         while True:
             try:
-                self._require_access(flow.chat_id)
+                with self._database.transaction() as database:
+                    database.require_access(flow.chat_id)
+                    stored = None if flow.final is not None else database.terminal(
+                        flow.chat_id, flow.turn_no, flow.stream_id,
+                    )
             except BuildError:
                 return  # 下架后停止向已订阅的连接交付，保留服务内的会话记录。
+            if stored is not None:
+                sequence, answer = stored
+                if sequence > after:
+                    yield flow.event(sequence, result=answer)
+                return
             final = flow.final
             # 停止或失败后，较慢的订阅也直接收到终态，跳过剩余的未完成正文。
             if final is not None and (final["kind"] in ("failed", "stopped") or after >= len(events)):
@@ -499,3 +531,4 @@ class ChatService:
             task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         self._active.clear()
+        self._raw_checkpoints.clear()

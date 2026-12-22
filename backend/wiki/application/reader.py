@@ -1,10 +1,13 @@
 """知识浏览服务，只依赖版本读取协议。"""
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Literal, NotRequired, Protocol, TypedDict
+from itertools import chain
+from typing import Literal, NotRequired, Protocol, TypedDict, runtime_checkable
 
 from ..domain.materials import BuildError
+from .knowledge_graph import KnowledgeGraph, build_graph
 
 Language = Literal["zh", "en"]  # 中文标准文本或经过校译的英文定位文本。
 
@@ -79,6 +82,11 @@ class PublishedReading(Protocol):
     def read_gaps(self, run_id: str) -> list[Gap]: ...
 
 
+@runtime_checkable
+class PublishedCatalogReading(Protocol):
+    def read_page_catalog(self, run_id: str, page_id: str | None = None) -> tuple[PublishedPage, ...]: ...
+
+
 def _link(page: PublishedPage, snippet: str | None = None) -> PageLink:
     item: PageLink = {"page_id": page.page_id, "title": page.title, "category": page.category, "snippet": snippet}
     if page.description:
@@ -86,8 +94,12 @@ def _link(page: PublishedPage, snippet: str | None = None) -> PageLink:
     return item
 
 
+def _search_body(page: PublishedPage) -> Iterator[str]:
+    yield " ".join(page.markdown.split())
+
+
 def _snippet(page: PublishedPage, keyword: re.Pattern[str]) -> str | None:
-    for text in (page.title, *page.aliases, page.category, " ".join(page.markdown.split())):
+    for text in chain((page.title, *page.aliases, page.category), _search_body(page)):
         match = keyword.search(text)
         if match:
             start = max(0, match.start() - 24)
@@ -100,9 +112,14 @@ class ReadingService:
     def __init__(self, reader: PublishedReading) -> None:
         self._reader = reader  # 已发布版本读取边界，返回校验后的内容。
 
+    def _catalog(self, run_id: str, page_id: str | None = None) -> tuple[PublishedPage, ...]:
+        if isinstance(self._reader, PublishedCatalogReading):
+            return self._reader.read_page_catalog(run_id, page_id)
+        return self._reader.read_pages(run_id)
+
     def pages(self, run_id: str, query: str | None) -> list[PageLink]:
         if query is None:
-            return [_link(page) for page in self._reader.read_pages(run_id)]
+            return [_link(page) for page in self._catalog(run_id)]
         query = " ".join(query.split())
         if not query:
             raise BuildError(422, "INVALID_INPUT", "请输入要查找的关键词。", ("q",))
@@ -115,7 +132,7 @@ class ReadingService:
         return found
 
     def page(self, run_id: str, page_id: str) -> Page:
-        by_id = {page.page_id: page for page in self._reader.read_pages(run_id)}
+        by_id = {page.page_id: page for page in self._catalog(run_id, page_id)}
         page = by_id.get(page_id)
         if page is None:
             raise BuildError(404, "NOT_FOUND", "此版本没有该知识页面。")
@@ -136,3 +153,6 @@ class ReadingService:
 
     def gaps(self, run_id: str) -> list[Gap]:
         return self._reader.read_gaps(run_id)
+
+    def graph(self, run_id: str) -> KnowledgeGraph:
+        return build_graph(self._reader.read_pages(run_id))

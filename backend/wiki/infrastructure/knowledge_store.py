@@ -2,11 +2,14 @@
 
 import json
 import sqlite3
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
+from typing import BinaryIO
 
 from ..application.build_ports import ReleaseEvidence
 from ..model_route import ROUTE_LABEL
@@ -14,9 +17,13 @@ from ..domain.materials import (
     DEFAULT_LIBRARY_ID, BuildError, PreparedRun, RunRecord, SourceInput, UncheckedRange, digest, doc_summary,
 )
 from .library_repository import require_active_library, require_active_run, run_library
+from . import retry_ledger
+from .candidate_journal import verify_candidate
+from .request_journal import active_source, denied, require_clear, verify_dispatches
+from .resume_history import resume_catalog, resume_paths
 from .page_manifest import verify_release
 from .material_files import (
-    SourceManifest, json_bytes, published_digest, read_source, read_verified, run_directory,
+    SourceManifest, json_bytes, read_source, read_verified, run_directory,
     write_preparation, write_snapshots,
 )
 
@@ -38,9 +45,19 @@ def unavailable() -> BuildError:
     return BuildError(500, "STORAGE_ERROR", "当前版本的资料或知识文件无法通过本地校验。")
 
 
-def _run_record(row: sqlite3.Row, unchecked: tuple[UncheckedRange, ...] = ()) -> RunRecord:
-    return RunRecord(row["run_id"], row["status"], row["version_name"], row["phase"],
-                     row["created_at"], row["finished_at"], bool(row["cancel_requested"]), unchecked)
+@dataclass(frozen=True, kw_only=True)
+class _ContinuedRun(RunRecord):
+    latest_run_id: str  # 列表中已有明确同库后继的构建对应的最新任务编号。
+
+
+def _run_record(
+    row: sqlite3.Row, unchecked: tuple[UncheckedRange, ...] = (), *, latest_run_id: str | None = None,
+) -> RunRecord:
+    fields = (row["run_id"], row["status"], row["version_name"], row["phase"],
+              row["created_at"], row["finished_at"], bool(row["cancel_requested"]), unchecked)
+    if latest_run_id is not None:
+        return _ContinuedRun(*fields, latest_run_id=latest_run_id)
+    return RunRecord(*fields)
 
 
 def _new_event(run: RunRecord, sequence: int, message: str) -> bytes:
@@ -52,10 +69,41 @@ def _new_event(run: RunRecord, sequence: int, message: str) -> bytes:
     return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def mark_preflight_failure(db: sqlite3.Connection, run_id: str) -> None:
+    """仅正常收尾且未跨过同步发送标记时可重新确认。崩溃恢复不调用。"""
+    db.execute("UPDATE resolver_resumes SET send_state='preflight_failed' "
+               "WHERE run_id=? AND send_state='pending'", (run_id,))
+
+
+def _take_runtime_lease(directory: Path) -> BinaryIO:
+    """同库通用执行者退出前，另一进程不能回收其轮次或传输名额。"""
+    path = directory / "knowledge.runtime.lock"
+    if path.is_symlink():
+        raise unavailable()
+    lease = path.open("a+b")
+    try:
+        lease.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lease
+    except OSError:
+        lease.close()
+        raise BuildError(409, "BUSY", "当前数据目录仍由另一构建服务占用。") from None
+
+
 class KnowledgeStore:
     """单进程复用一条业务连接，写事务在同一把锁下串行执行。"""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, *, audit: Path | None = None,
+                 recovery_destination: str | None = None) -> None:
+        self.recovery_destination = recovery_destination
+        self.audit = audit  # 专用网页注入的本机回执目录，普通入口为空。
         self.data_dir = data_dir.resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         database = self.data_dir / "knowledge.sqlite"
@@ -64,7 +112,13 @@ class KnowledgeStore:
             raise unavailable()
         self._lock = RLock()
         self._unchecked: dict[str, tuple[UncheckedRange, ...]] = {}  # 从已校验的发布报告恢复，版本不可变。
-        self._connection = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
+        self._runtime_lease = _take_runtime_lease(self.data_dir) if recovery_destination is not None else None
+        try:
+            self._connection = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
+        except BaseException:
+            if self._runtime_lease is not None:
+                self._runtime_lease.close()
+            raise
         try:
             connection = self._connection
             connection.row_factory = sqlite3.Row
@@ -76,12 +130,14 @@ class KnowledgeStore:
             connection.executescript((_SCHEMAS / "conversation_schema.sql").read_text(encoding="utf-8"))
             self._recover()
         except BaseException:
-            self._connection.close()
+            self.close()
             raise
 
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+            if self._runtime_lease is not None:
+                self._runtime_lease.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -103,8 +159,15 @@ class KnowledgeStore:
                     "SELECT * FROM runs WHERE status IN ('queued','running')"
                 )
             )  # 本次启动收尾前记录的遗留活动任务，用于排查进程中断。
+            from .interrupted_build import note_interruption
+            if self._runtime_lease is None and any(
+                retry_ledger.protocol(connection, run.run_id) is not None for run in self.recovered_runs
+            ):
+                raise unavailable()
             for run in self.recovered_runs:
                 status = "cancelled" if run.cancel_requested else "failed"
+                note_interruption(connection, self.path(run.run_id), status)
+                retry_ledger.recover(connection, run.run_id, cancelled=run.cancel_requested)
                 failures = [] if run.cancel_requested else [
                     {"phase": run.phase or "准备资料", "batch": None, "reason": "上次服务中断，构建未完成。"},
                 ]
@@ -112,6 +175,10 @@ class KnowledgeStore:
                     "UPDATE runs SET status=?, phase=NULL, finished_at=?, failures_json=? WHERE run_id=?",
                     (status, now(), json.dumps(failures, ensure_ascii=False), run.run_id),
                 )
+            if self._runtime_lease is not None:
+                retry_ledger.recover_closed_tasks(connection)
+            # 进入发送的标记先于传输提交。仅登记而未进入发送的旧笔才可撤销预留。
+            connection.execute("UPDATE build_dispatches SET state='unsent' WHERE state='prepared'")
             for row in connection.execute("SELECT run_id FROM wiki_versions"):
                 run_id: str = row[0]
                 try:
@@ -219,8 +286,16 @@ class KnowledgeStore:
     def list_runs(self) -> tuple[RunRecord, ...]:
         with self._lock:
             query = "SELECT * FROM runs ORDER BY created_at DESC, run_id DESC"
-            return tuple(_run_record(row, self._unchecked.get(row["run_id"], ()))
-                         for row in self._connection.execute(query))
+            rows = [(row, self._unchecked.get(row["run_id"], ())) for row in self._connection.execute(query)]
+            catalog = resume_catalog(self._connection)
+        paths, _, _, latest_unverified = resume_paths(catalog, self)
+        result: list[RunRecord] = []
+        for row, unchecked in rows:
+            task = row["run_id"]
+            path = paths.get(task) if task not in latest_unverified else None
+            latest = path[-1] if path is not None and path[-1] != task else None
+            result.append(_run_record(row, unchecked, latest_run_id=latest))
+        return tuple(result)
 
     def require_active_library(self, library_id: str) -> None:
         with self._lock:
@@ -229,7 +304,7 @@ class KnowledgeStore:
     def reserve(
         self, run_id: str, version_name: str | None,
         prepare: Callable[[Callable[[str], dict[str, SourceInput]]], PreparedRun],
-        *, library_id: str = DEFAULT_LIBRARY_ID,
+        *, library_id: str = DEFAULT_LIBRARY_ID, resume_run_id: str | None = None,
     ) -> tuple[RunRecord, PreparedRun]:
         """在串行写事务中复用已发布资料并登记排队任务和输入快照。"""
         try:
@@ -241,32 +316,59 @@ class KnowledgeStore:
                 def lookup(base_run_id: str) -> dict[str, SourceInput]:
                     if run_library(connection, base_run_id) != library_id:
                         raise BuildError(409, "STATE_CHANGED", "构建只能复用本知识库的版本。")
-                    manifest, sources = self.published_sources(connection, base_run_id)
+                    if resume_run_id is not None:
+                        if (base_run_id != resume_run_id
+                                or self.find_run(connection, base_run_id).status not in ("failed", "cancelled")):
+                            raise BuildError(409, "STATE_CHANGED", "只能继续本库提取失败或已取消的任务。")
+                        if connection.execute("SELECT 1 FROM extraction_resumes WHERE source_id=?",
+                                              (base_run_id,)).fetchone():
+                            raise denied()
+                        active_source(connection, base_run_id)
+                        if verify_dispatches(connection, base_run_id, self.path(base_run_id), self.audit, apply=True) is None:
+                            raise denied()
+                        require_clear(connection, base_run_id)
+                        manifest, sources = self._sources(connection, base_run_id)
+                    else:
+                        manifest, sources = self.published_sources(connection, base_run_id)
                     return {entry.doc_id: source for entry, source in zip(manifest.documents, sources, strict=True)}
 
                 prepared = prepare(lookup)
-                created_at = now()
-                connection.execute(
-                    "INSERT INTO runs (run_id,status,version_name,created_at) VALUES (?,'queued',?,?)",
-                    (run_id, version_name, created_at),
-                )
-                connection.execute("INSERT INTO library_run_membership VALUES (?,?)", (run_id, library_id))
-                run = self.find_run(connection, run_id)
-                connection.execute(
-                    "INSERT INTO run_packages (run_id,confirmed_at,destination) VALUES (?,?,?)",
-                    (run_id, created_at, ROUTE_LABEL),
-                )
-                directory = self.path(run_id)
-                directory.mkdir(parents=True)
-                write_snapshots(directory, prepared)
-                (directory / "selection.json").write_bytes(json_bytes([
-                    doc_summary(doc.doc_id, doc.source) for doc in prepared.documents
-                ]))
-                (directory / "events.jsonl").write_bytes(_new_event(run, 1, "已确认资料并受理构建。"))
+                run = self._register_prepared(connection, prepared, library_id, version_name)
+                if resume_run_id is not None:
+                    connection.execute("INSERT INTO extraction_resumes VALUES(?,?,?,?)",
+                                       (resume_run_id, library_id, "", run_id))
         except (ValueError, OSError, sqlite3.Error) as error:
             # 提交结果可能不明时保留隔离目录和数据库状态，供当前版本核实。
             raise BuildError(500, "STORAGE_ERROR", "受理写入失败，请重新读取构建列表核实状态。") from error
         return run, prepared
+
+    def _register_prepared(
+        self, connection: sqlite3.Connection, prepared: PreparedRun, library_id: str, version_name: str | None,
+        *, recovery_predecessor: str | None = None, legacy_baseline: tuple[int, int, float] | None = None,
+    ) -> RunRecord:
+        """用调用方持有的串行事务写入排队记录与输入快照。"""
+        run_id = prepared.run_id
+        created_at = now()
+        connection.execute(
+            "INSERT INTO runs (run_id,status,version_name,created_at) VALUES (?,'queued',?,?)",
+            (run_id, version_name, created_at),
+        )
+        connection.execute("INSERT INTO library_run_membership VALUES (?,?)", (run_id, library_id))
+        run = self.find_run(connection, run_id)
+        connection.execute(
+            "INSERT INTO run_packages (run_id,confirmed_at,destination) VALUES (?,?,?)",
+            (run_id, created_at, ROUTE_LABEL),
+        )
+        retry_ledger.register(connection, run_id, recovery_predecessor or prepared.resume_run_id,
+                              self.recovery_destination, legacy_baseline=legacy_baseline)
+        directory = self.path(run_id)
+        directory.mkdir(parents=True)
+        write_snapshots(directory, prepared)
+        (directory / "selection.json").write_bytes(json_bytes([
+            doc_summary(doc.doc_id, doc.source) for doc in prepared.documents
+        ]))
+        (directory / "events.jsonl").write_bytes(_new_event(run, 1, "已确认资料并受理构建。"))
+        return run
 
     def terminate_dispatch(self, run_id: str) -> None:
         """调度入口抛错时释放排队名额，不能覆盖已经开始或取消的任务。"""
@@ -283,6 +385,8 @@ class KnowledgeStore:
                     ("cancelled" if state.cancel_requested else "failed", now(),
                      json.dumps(failures, ensure_ascii=False), run_id),
                 )
+                if not state.cancel_requested:
+                    mark_preflight_failure(connection, run_id)
                 terminal = self.find_run(connection, run_id)
             self._reconcile_terminal_event(terminal)
 
@@ -344,7 +448,9 @@ class KnowledgeStore:
         return manifest, documents
 
     def _verify_published(
-        self, connection: sqlite3.Connection, run_id: str,
+        self, connection: sqlite3.Connection, run_id: str, *,
+        retained: dict[str, bytes] | None = None,
+        retain_file: Callable[[str], bool] | None = None,
     ) -> tuple[SourceManifest, tuple[SourceInput, ...]]:
         manifest, sources = self._sources(connection, run_id)
         try:
@@ -354,22 +460,30 @@ class KnowledgeStore:
             if not _REQUIRED_ARTIFACTS.issubset(registered):
                 raise ValueError("版本缺少必要的知识文件登记。")
             for relative, expected in registered.items():
+                if relative not in {"plan.json", "report.json", "pages.json"} and (
+                    not relative.startswith("wiki/") or not relative.endswith(".md")
+                ):
+                    raise ValueError("发布清单包含不可登记的文件类型。")
+                # 从存储根一次解析完整路径，每个文件仍独立检查版本目录和文件路径及摘要。
+                content = read_verified(self.data_dir, f"runs/{run_id}/{relative}", expected)
                 if relative == "report.json" and run_id not in self._unchecked:
-                    report = json.loads(read_verified(self.path(run_id), relative, expected))
+                    report = json.loads(content)
                     self._unchecked[run_id] = tuple(UncheckedRange(**part) for part in report.get("unchecked", []))
-                elif published_digest(self.path(run_id), relative) != expected:
-                    raise ValueError("知识文件与发布登记不一致。")
+                if retained is not None and retain_file is not None and retain_file(relative):
+                    retained[relative] = content
         except (OSError, ValueError):
             raise unavailable() from None
         return manifest, sources
 
     def published_sources(
-        self, connection: sqlite3.Connection, run_id: str,
+        self, connection: sqlite3.Connection, run_id: str, *,
+        retained: dict[str, bytes] | None = None,
+        retain_file: Callable[[str], bool] | None = None,
     ) -> tuple[SourceManifest, tuple[SourceInput, ...]]:
-        """在调用方事务中读取已发布版，验证所有该版文件后才返回资料。"""
+        """核验整版，可将本次读取所需的已核验字节交给同事务的调用方。"""
         if self.find_run(connection, run_id).status != "ready":
             raise BuildError(409, "RUN_NOT_READY", "此构建尚未发布。")
-        return self._verify_published(connection, run_id)
+        return self._verify_published(connection, run_id, retained=retained, retain_file=retain_file)
 
     @staticmethod
     def record_preparation(
@@ -398,10 +512,14 @@ class KnowledgeStore:
             run = self.find_run(connection, run_id)
             if run.status != "running" or run.cancel_requested:
                 raise BuildError(409, "STATE_CHANGED", "构建状态已经改变，无法提交发布。")
+            active_source(connection, run_id)
+            require_clear(connection, run_id)
+            retry_ledger.require_complete(connection, run_id)
             manifest, _ = self._sources(connection, run_id)
             row = connection.execute("SELECT batches_sha256 FROM run_packages WHERE run_id=?", (run_id,)).fetchone()
             try:
                 root = self.path(run_id)
+                verify_candidate(connection, run_id, proof.digests)
                 unchecked = verify_release(root, manifest, read_verified(root, "batches.json", row[0]), proof)
                 records = [(run_id, path, expected) for path, expected in proof.digests.items()]
             except OSError:

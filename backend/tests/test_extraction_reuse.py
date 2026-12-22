@@ -5,6 +5,8 @@ import json
 import os
 import unittest
 from collections import Counter
+from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -13,15 +15,17 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.tests.test_knowledge import KnowledgeFixtureModel, Script, knowledge_fixture_run, LegacyKnowledgeWorker
-from backend.wiki.application.build_ports import Progress, StageTask
-from backend.wiki.application.build_records import recording
 from backend.tests.test_public_build import _Model as PublicFixtureModel
+from backend.wiki.application.build_ports import Progress, StageTask
+from backend.wiki.application.build_records import record, recording
 from backend.wiki.domain.materials import SourceInput, digest
-from backend.wiki.infrastructure.material_files import write_preparation
-from backend.wiki.main import create_app
+from backend.wiki.infrastructure.material_files import json_bytes, write_preparation, write_snapshots
+from backend.tests.test_one_entry import create_fixture_app
 from backend.wiki.runtime.build_graph import BuildGraph
+from backend.wiki.runtime.extraction_reuse import load_extraction
 from backend.wiki.runtime.knowledge import KnowledgeWorker
 from backend.wiki.runtime.loop import ToolLoop
+from backend.wiki.runtime.protocol import DeliveryStopped, ModelReply, ModelRequest, RuntimeFailure, tool_content
 
 
 class _Script(KnowledgeFixtureModel):
@@ -35,6 +39,14 @@ class _Script(KnowledgeFixtureModel):
         self.issues: list[str] = []
         self.restored: list[str] = []
 
+    def _confirmed_disconnect(self) -> None:
+        # 本组测提取复用，明确模拟已终止的上游。未明送达由专门的停发用例覆盖。
+        from backend.wiki.runtime.archive import current_request, record_transport
+        request = current_request.get()
+        if request is not None:
+            record_transport("渠道确认回执", state="上游终态已核实", channel_request=request.request_key,
+                             receipt={"route_id": len(self.requests) + 1, "status": 503, "in": 0, "out": 0})
+
     def _stage(self, role: str, task: dict[str, Any]) -> Script:
         if role != "extractor":
             if role == "analyzer":
@@ -44,6 +56,7 @@ class _Script(KnowledgeFixtureModel):
         batch = task["当前批次"]
         self.started[batch] += 1
         if task["本次尝试"] > 1:
+            self._confirmed_disconnect()
             raise ConnectionError("模拟补跑也发生断线")
         yield from self._read_spec(task["规范读取入口"])
         part, = task["本批入口"]
@@ -74,6 +87,7 @@ class _Script(KnowledgeFixtureModel):
                                       "question": "公告还有附件吗？", "citations": citations, "needed": "附件"}),)
                 self.issues.append(registered["data"]["issue_id"])
         if batch in self.fail:
+            self._confirmed_disconnect()
             raise ConnectionError("模拟写入成功后断线")
         yield (("finish", {"result": {"fragments": [part["fragment_id"]]}}),)
 
@@ -115,7 +129,7 @@ class ExtractionReuseTests(unittest.TestCase):
         root = self.root / str(len(list(self.root.iterdir())))
         with patch.dict(os.environ, {"WIKI_BATCH_CHARS": str(threshold)}), patch(
             "backend.wiki.main.ApplicationModel", return_value=model,
-        ), TestClient(create_app(data_dir=root, sample_root=root / "empty", retry_from=prior)) as client:
+        ), TestClient(create_fixture_app(data_dir=root, sample_root=root / "empty", retry_from=prior)) as client:
             files = [("files", (f"资料{index}.txt",
                       (f"第{index}份公告已提交。公布日期及其附件请查阅本批次公开记录。每份公告应有独立回执和资料编号。" +
                        (change if index == 2 else "")).encode())) for index in range(1, 5)]
@@ -203,6 +217,127 @@ class InterruptedCoverageTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_after_legacy_fixture_return(self) -> None:
         await self._stop_after_return(public=False)
 
+    async def test_failed_archive_excludes_unconfirmed_drafts_and_checks_receipt(self) -> None:
+        class FailOnReturn(KnowledgeWorker):
+            async def execute(self, stage: StageTask, stop: asyncio.Event) -> None:
+                await super().execute(stage, stop)
+                raise RuntimeFailure("FORBIDDEN")  # 模拟工具交接后、图确认前的失败。
+
+        run = knowledge_fixture_run((SourceInput(
+            "合成材料.txt", "星桥又称星桥科技，已实施登记，登记期限为三年。".encode(), simulated=True,
+        ),))
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / run.run_id
+        write_snapshots(source, run)
+        write_preparation(source, run)
+        traces: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
+
+        def capture(kind: str, row: dict[str, object]) -> None:
+            traces.append({"kind": kind, "data": row})
+
+        async def emit(event: Progress) -> None:
+            if event.plan is not None:
+                (source / "plan.json").write_bytes(json_bytes(event.plan))
+            events.append({"agent": event.agent, "batch": event.batch, "attempt": event.attempt,
+                           "batch_state": event.batch_state})
+
+        def archive(path: Path, rows: list[dict[str, Any]]) -> None:
+            path.write_bytes("".join(tool_content({"run_id": run.run_id, "seq": seq, **row}) + "\n"
+                                     for seq, row in enumerate(rows, 1)).encode())
+
+        loop = ToolLoop(PublicFixtureModel("review"))
+        worker = FailOnReturn(loop, run, source / "text", source / "wiki", emit)
+        with recording(capture):
+            result = await BuildGraph(loop).run(run, worker, emit, asyncio.Event())
+            self.assertEqual(result.status, "failed")
+            audit = worker.audit()
+            record("程序核对", extracted=sorted(audit.extracted), checked=sorted(audit.checked),
+                   report={"issues": list(audit.issues)}, snapshot=audit.digests)
+            record("构建终态", status=result.status)
+        (source / "records").mkdir()
+        trace = source / "records/trace.jsonl"
+        archive(trace, traces)
+        archive(source / "events.jsonl", events)
+        following = replace(run, run_id="fixture-following")
+        target = root / following.run_id
+        write_preparation(target, following)
+        before = _hashes(source)
+        saved, _, issues = load_extraction(source, target, following)
+        self.assertEqual((saved.completed, issues), ({}, {}))
+        self.assertEqual(_hashes(source), before)
+        excluded, = [row for row in traces if row["kind"] == "排除未确认批次的新增疑问"]
+        self.assertTrue(excluded["data"]["issue_ids"])
+        excluded["data"]["issue_ids"] = ["forged"]
+        for variant in (traces, [row for row in traces if row is not excluded]):
+            archive(trace, variant)
+            with self.assertRaises(ValueError):
+                load_extraction(source, target, following)
+
+    async def test_zero_success_needs_verified_local_tools_and_candidate(self) -> None:
+        class FailBeforeTools(PublicFixtureModel):
+            async def receive(self, request: ModelRequest) -> AsyncIterator[ModelReply]:
+                if request.role == "extractor":
+                    raise DeliveryStopped("合成断流耗尽", uncertain=False)
+                async for reply in super().receive(request):
+                    yield reply
+
+        run = knowledge_fixture_run((SourceInput(
+            "合成材料.txt", "星桥登记期限为三年。".encode(), simulated=True,
+        ),))
+        source = Path(self.enterContext(TemporaryDirectory())) / run.run_id
+        write_snapshots(source, run)
+        write_preparation(source, run)
+        traces: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
+        candidate: dict[str, str] = {}
+
+        def capture(kind: str, row: dict[str, Any]) -> None:
+            traces.append({"kind": kind, "data": row})
+            if kind == "暂存候选操作":
+                for key in row["before"]:
+                    candidate.pop(key, None)
+                candidate.update(row["after"])
+
+        async def emit(event: Progress) -> None:
+            if event.plan is not None:
+                (source / "plan.json").write_bytes(json_bytes(event.plan))
+            events.append({"agent": event.agent, "batch": event.batch, "attempt": event.attempt,
+                           "message": event.message, "batch_state": event.batch_state})
+
+        def archive(path: Path, rows: list[dict[str, Any]]) -> None:
+            path.write_bytes("".join(tool_content({"run_id": run.run_id, "seq": seq, **row}) + "\n"
+                                     for seq, row in enumerate(rows, 1)).encode())
+
+        loop = ToolLoop(FailBeforeTools("review"), general_materials=True)
+        worker = KnowledgeWorker(loop, run, source / "text", source / "wiki", emit)
+        with recording(capture):
+            record("构建请求", confirmed=True)
+            result = await BuildGraph(loop).run(run, worker, emit, asyncio.Event())
+            self.assertEqual(result.status, "failed")
+            audit = worker.audit()
+            record("程序核对", extracted=sorted(audit.extracted), checked=sorted(audit.checked),
+                   report={"issues": list(audit.issues)}, snapshot=audit.digests)
+            record("构建终态", status=result.status)
+        (source / "records").mkdir()
+        archive(source / "records/trace.jsonl", traces)
+        events.append({"agent": None, "message": "失败", "status": result.status})
+        archive(source / "events.jsonl", events)
+        preview = replace(run, run_id="fixture-preview", resume_run_id=run.run_id, resume_stage="extractor")
+        self.assertTrue(candidate)
+        saved, _, _ = load_extraction(source, None, preview, general_materials=True,
+                                      local_tools={}, local_candidate=candidate)
+        self.assertEqual(saved.completed, {})
+        for tools, snapshot in ((None, None), ({}, None), (None, candidate), ({}, {})):
+            with self.subTest(tools=tools is not None, candidate=bool(snapshot)), self.assertRaises(ValueError):
+                load_extraction(source, None, preview, general_materials=True,
+                                local_tools=tools, local_candidate=snapshot)
+        events[-1]["status"] = "cancelled"
+        archive(source / "events.jsonl", events)
+        with self.assertRaises(ValueError):
+            load_extraction(source, None, preview, general_materials=True,
+                            local_tools={}, local_candidate=candidate)
+
     async def _stop_after_return(self, *, public: bool) -> None:
         run = knowledge_fixture_run((SourceInput(
             "合成材料.txt", "星桥又称星桥科技，已实施登记，登记期限为三年。".encode(), simulated=True,
@@ -211,6 +346,7 @@ class InterruptedCoverageTests(unittest.IsolatedAsyncioTestCase):
         write_preparation(root, run)
         stop = asyncio.Event()
         interrupted: set[str] = set()
+        excluded: list[object] = []
 
         class StopOnReturn(KnowledgeWorker):
             async def execute(self, stage: StageTask, stop: asyncio.Event) -> None:
@@ -225,11 +361,13 @@ class InterruptedCoverageTests(unittest.IsolatedAsyncioTestCase):
         def capture(kind: str, row: dict[str, object]) -> None:
             if kind == "尝试中断":
                 interrupted.add(str(row["batch"]))
+            if kind == "排除未确认批次的新增疑问":
+                excluded.append(row["issue_ids"])
 
         async def emit(event: Progress) -> None:
             pass
 
-        loop = ToolLoop(PublicFixtureModel() if public else _Script())
+        loop = ToolLoop(PublicFixtureModel("review") if public else _Script())
         worker_type = StopOnReturn if public else LegacyStopOnReturn
         worker = worker_type(loop, run, root / "text", root / "wiki", emit)
         with recording(capture):
@@ -238,3 +376,7 @@ class InterruptedCoverageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(interrupted)
         self.assertTrue(list((root / "wiki" / "entities").glob("*.md")))
         self.assertFalse(worker.audit().extracted)
+        if public:
+            self.assertTrue((root / "question_drafts/open_questions/questions-d0001.md").exists())
+            self.assertEqual(len(excluded), 1)
+            self.assertFalse(worker.audit().issues)

@@ -1,9 +1,10 @@
 import { actionKey, api, ApiError } from './api/client'
-import type { Build, Library, Run, RunDetail } from './api/contracts'
+import type { Build, Library, ResumePreview, Run, RunDetail } from './api/contracts'
 import { connectStream } from './api/stream'
-import { BuildMaterials } from './build-materials'
+import { BuildMaterials, checkListItem, issuePanel } from './build-materials'
 import { BuildProgress, isBuildEvent, roleName } from './build-progress'
 import './build-progress.css'
+import { restartHeading, restartStagesKnown, restartSummary, resumeCounts, resumeHistory, runOverview } from './build-resume'
 import { BuildTrace } from './build-trace'
 import { BuildUpload } from './build-upload'
 import { isBuildUsage, modelUsagePanel } from './build-usage'
@@ -19,6 +20,62 @@ export const runLabels: Record<Run['status'], string> = {
 }
 
 export const activeRun = (run: Run) => run.status === 'queued' || run.status === 'running'
+const latestStatusShort: Record<Run['status'], string> = {
+  queued: '已排队', running: '构建中', ready: '已发布', failed: '失败',
+  incomplete: '不完整', cancelled: '已取消',
+}
+const segmentStatusShort: Record<Run['status'], string> = {
+  queued: '本段排队', running: '本段运行', ready: '本段已发布', failed: '本段失败',
+  incomplete: '本段不完整', cancelled: '本段已取消',
+}
+export const runBadgeTone = (run: Run) => (
+  run.status === 'ready' ? 'ok' : ['failed', 'incomplete'].includes(run.status) ? 'bad' : ''
+)
+export const sameLibraryLatestRun = (run: Run, sameLibRuns: ReadonlyMap<string, Run>): Run | null => {
+  if (!sameLibRuns.has(run.run_id)) return null
+  const visited = new Set<string>([run.run_id])
+  let current: Run | undefined = run
+  let target: Run | null = null
+  while (current?.latest_run_id) {
+    const nextId = current.latest_run_id
+    if (visited.has(nextId)) return null
+    const next = sameLibRuns.get(nextId)
+    if (!next) return null
+    visited.add(nextId)
+    target = next
+    current = next
+  }
+  return target
+}
+export const resumedLatestLabel = (latest: Run) => {
+  const base = activeRun(latest) && latest.cancel_requested ? '取消处理中' : latestStatusShort[latest.status]
+  const phase = activeRun(latest) && latest.phase ? ` · ${latest.phase}` : ''
+  return `已续接 · 最新${base}${phase}`
+}
+export const oldSegmentLabel = (run: Run) => (
+  activeRun(run) && run.cancel_requested ? '本段取消中' : segmentStatusShort[run.status]
+)
+export const matchesRunFilter = (
+  run: Run,
+  number: number,
+  query: string,
+  statusFilter: string,
+  sameLibRuns: ReadonlyMap<string, Run>,
+  formattedCreatedAt: string,
+) => {
+  const latest = sameLibraryLatestRun(run, sameLibRuns)
+  const effective = latest ?? run
+  const statusOk = !statusFilter || (statusFilter === 'active'
+    ? activeRun(effective)
+    : statusFilter === effective.status || (statusFilter === 'failed' && effective.status === 'incomplete'))
+  if (!statusOk) return false
+  if (!query) return true
+  const extra = latest
+    ? `${resumedLatestLabel(latest)} ${runLabels[latest.status]} ${latest.phase ?? ''} ${latest.version_name ?? ''} ${oldSegmentLabel(run)}`
+    : `${runLabels[run.status]} ${run.phase ?? ''}`
+  const text = `第 ${number} 次构建 ${run.run_id} ${run.version_name ?? ''} ${run.created_at} ${formattedCreatedAt} ${extra}`
+  return text.toLocaleLowerCase().includes(query)
+}
 export const runName = (run: Run) => run.version_name ?? `版本 ${run.run_id}`
 export const runBadge = (run: Run) => node('span',
   `tag ${run.status === 'ready' ? 'ok' : ['failed', 'incomplete'].includes(run.status) ? 'bad' : ''}`,
@@ -59,6 +116,10 @@ type RunView = {
   report: HTMLElement
   /** 本次构建的输入清单。 */
   materials: BuildMaterials
+  /** 当前任务的同库预览，只随当前详情保留。 */
+  resume?: { libraryId: string; preview?: ResumePreview; error?: unknown }
+  /** 已经打开的续接弹窗，用于合并连续点击。 */
+  resumeDialog?: HTMLElement
 }
 
 type RunListFilter = {
@@ -111,6 +172,8 @@ export class Builds {
   private submitting = false
   /** 各库已发出且未收到回执的动作，查阅目标库的构建历史后才可再次尝试。 */
   private readonly uncertain = new Set<string>()
+  /** 回执未确认时，按库和原任务保留确认前的后继编号。 */
+  private readonly pendingResumes = new Map<string, string | null>()
 
   constructor(private readonly host: BuildHost, private readonly dialog: Dialog) {}
 
@@ -204,8 +267,24 @@ export class Builds {
     this.host.showRun('')
   }
 
-  private async readDetail(id: string) {
-    const detail = await api.run(id)
+  private listRuns = new Map<string, Run>()
+  private knownLibRuns = new Map<string, Set<string>>()
+  private historyToken = 0
+  private historySlot: HTMLElement | null = null
+  private fullHistoryCache = new Map<string, { key: string, history: NonNullable<RunDetail['history']> }>()
+  private fullHistoryInflight = new Map<string, { key: string, promise: Promise<RunDetail> }>()
+  private chainMonitorInflight = new Set<string>()
+
+  private resolveCachedLatestRun(cached: Run, allRuns: Run[]): Run | null {
+    if (this.listRuns.has(cached.run_id)) return sameLibraryLatestRun(cached, this.listRuns)
+    const knownLib = this.knownLibRuns.get(cached.run_id)
+    const scoped = new Map((knownLib ? allRuns.filter(item => knownLib.has(item.run_id)) : allRuns)
+      .map(item => [item.run_id, item]))
+    return sameLibraryLatestRun(cached, scoped)
+  }
+
+  private async readDetail(id: string, quick = true) {
+    const detail = await api.run(id, quick)
     if (detail.run.run_id !== id) throw new Error('收到的构建编号与当前任务不一致。')
     if (!Array.isArray(detail.events) || detail.events.length !== detail.last_seq
       || !detail.events.every((event, index) => isBuildEvent(event) && event.run_id === id && event.seq === index + 1)) {
@@ -342,6 +421,222 @@ export class Builds {
     }
   }
 
+  private inResumeView(view: RunView, libraryId: string) {
+    const library = this.host.library()
+    return this.runView === view && library?.library_id === libraryId && !library.archived &&
+      library.run_ids.includes(view.progress.runId)
+  }
+
+  private async readResumePreview(source: string, libraryId: string) {
+    const preview = await api.resumePreview(source, libraryId)
+    const redirect = preview?.mode === 'unavailable' && preview.eligible === false && preview.preview_digest === null
+    if (!preview || typeof preview.resume_run_id !== 'string' || !preview.resume_run_id ||
+      (preview.resume_run_id !== source && !redirect) ||
+      !['extractor', 'resolver', 'resolver_restart', 'unavailable'].includes(preview.mode) ||
+      !Array.isArray(preview.reasons) ||
+      (preview.mode === 'extractor' && (preview.preview_digest !== null || preview.planning_required !== undefined) &&
+        (preview.resume_stage !== 'extractor' || typeof preview.planning_required !== 'boolean' ||
+         !preview.preview_digest || preview.delivery_status !== 'confirmed')) ||
+      (preview.mode === 'resolver_restart' && !restartStagesKnown(preview))) {
+      throw new Error('无法核实当前任务的续接预览。')
+    }
+    return preview
+  }
+
+  private resumeAction(view: RunView, library: Library) {
+    const source = view.progress.runId
+    const libraryId = library.library_id
+    if (view.resume?.libraryId !== libraryId) {
+      const state = { libraryId }
+      view.resume = state
+      void this.readResumePreview(source, libraryId).then(
+        preview => Object.assign(state, { preview }),
+        error => Object.assign(state, { error }),
+      ).then(() => {
+        if (this.inResumeView(view, libraryId)) this.renderIf(source)
+      })
+    }
+    const { preview, error } = view.resume
+    const pending = this.pendingResumes.has(JSON.stringify([libraryId, source]))
+    const label = pending ? '查回受理结果'
+      : error ? '重新核对续接条件'
+      : !preview ? '正在核对续接条件…'
+      : !preview.eligible ? '查看续接条件'
+      : preview.mode === 'extractor' ? (preview.planning_required ? '从规划续接' : '继续提取')
+      : preview.mode === 'resolver_restart' ? restartHeading(preview)
+      : preview.successor_run_id ? '重新预览' : '从集中解疑续接'
+    const action = button(label, () => this.resume(view, libraryId), 'primary')
+    action.disabled = !pending && !preview && !error
+    return action
+  }
+
+  private relatedRun(view: RunView, libraryId: string, id: string, label: string, beforeOpen?: () => void) {
+    return button(label, async () => {
+      if (!this.inResumeView(view, libraryId)) return
+      if (!this.host.library()?.run_ids.includes(id)) await this.host.refresh()
+      if (this.inResumeView(view, libraryId) && this.host.library()?.run_ids.includes(id)) {
+        beforeOpen?.()
+        this.host.showRun(id)
+      }
+    }, 'link')
+  }
+
+  private resume(view: RunView, libraryId: string) {
+    if (!this.inResumeView(view, libraryId)) return
+    const source = view.progress.runId
+    const scope = JSON.stringify([libraryId, source])
+    const isOpen = (panel: HTMLElement) => panel.isConnected &&
+      (this.dialog.element?.open ?? true) && (this.dialog.body?.contains(panel) ?? true)
+    if (view.resumeDialog && isOpen(view.resumeDialog)) return
+    const panel = node('div')
+    view.resumeDialog = panel
+    const current = () => this.inResumeView(view, libraryId) && isOpen(panel)
+    const close = button('取消', () => this.dialog.close())
+    const actions = (...controls: HTMLElement[]) => node('div', 'row end', close, ...controls)
+    let reading = false
+    const read = async () => {
+      if (reading || !current()) return
+      reading = true
+      panel.replaceChildren(loading('正在读取同库续接记录…'), actions())
+      try {
+        const preview = await this.readResumePreview(source, libraryId)
+        if (!current()) return
+        view.resume = { libraryId, preview }
+        this.renderIf(source)
+        if (this.pendingResumes.has(scope)) {
+          const successor = preview.successor_run_id
+          if (successor && successor !== this.pendingResumes.get(scope)) {
+            await this.host.refresh()
+            if (this.host.library()?.run_ids.includes(successor) && current()) {
+              this.pendingResumes.delete(scope)
+              this.renderIf(source)
+              panel.replaceChildren(node('p', 'notice', `原任务已有登记的最新后继 #${successor}。`),
+                actions(this.relatedRun(view, libraryId, successor, `查看最新后继任务 #${successor}`,
+                  () => { if (current()) this.dialog.close() })))
+              return
+            }
+          }
+          if (current()) panel.replaceChildren(node('p', 'notice', '受理结果仍待核实。可再次查回同库受理记录。'),
+            actions(button('查回受理结果', read, 'primary')))
+          return
+        }
+        const restart = preview.mode === 'resolver_restart'
+        const resolver = preview.mode === 'resolver' || restart
+        const heading = restart ? restartHeading(preview)
+          : resolver ? '从集中解疑续接' : preview.mode === 'extractor' ? (preview.planning_required ? '从规划续接' : '继续提取') : '续接条件'
+        const origin = preview.resume_run_id
+        const sourceDescription = restart || origin !== source ? `原提取汇合任务 #${origin}` : `原任务 #${source}`
+        const reasons = preview.reasons.length ? node('ul', '', ...preview.reasons.map(reason => node('li', '', reason))) : null
+        const successor = preview.successor_run_id
+        const closeOnNavigate = () => { if (current()) this.dialog.close() }
+        const links: HTMLElement[] = []
+        if (successor && successor !== source) links.push(this.relatedRun(view, libraryId, successor,
+          `查看已受理的后继任务 #${successor}`, closeOnNavigate))
+        if (origin !== source) links.push(this.relatedRun(view, libraryId, origin,
+          `查看原提取汇合任务 #${origin}`, closeOnNavigate))
+        const local = restart && preview.local_publish === true
+        const rawExtra: unknown = preview.extra_rounds
+        const extraArray = Array.isArray(rawExtra) ? rawExtra : null
+        const extraValidItems = extraArray !== null &&
+          extraArray.every(item => typeof item === 'string' && item.trim().length > 0) &&
+          new Set(extraArray).size === extraArray.length
+        const extraRounds: string[] = extraArray && extraValidItems ? [...extraArray] : []
+        const extraInvalid = rawExtra !== undefined && (
+          extraArray === null ||
+          !extraValidItems ||
+          (extraRounds.length > 0 && (
+            typeof preview.preview_digest !== 'string' || !preview.preview_digest.trim() ||
+            !(resolver || preview.mode === 'extractor') ||
+            local || preview.local_publish === true
+          ))
+        )
+        if (!preview.eligible || preview.mode === 'unavailable' ||
+          (resolver && (preview.resume_stage !== 'resolver' || !preview.preview_digest)) ||
+          (restart && preview.delivery_status !== 'confirmed') ||
+          extraInvalid) {
+          panel.replaceChildren(node('h3', '', heading), node('p', '', sourceDescription),
+            node('p', 'notice', '当前无法确认续接。'), ...(restart ? [restartSummary(preview)] : []),
+            ...(reasons ? [reasons] : []), actions(...links, button('重新预览', read, 'chip')))
+          return
+        }
+        const confirmedMode = preview.mode
+        const confirmedStage = preview.resume_stage
+        const confirmedDigest = preview.preview_digest
+        const consentCheck = extraRounds.length ? node('input') : null
+        const confirm = button(local ? '确认本机复核并登记' : `确认外发并${heading}`, async () => {
+          if (!current() || this.submitting || confirm.disabled) return
+          if (extraRounds.length && !consentCheck?.checked) {
+            confirm.disabled = true
+            return
+          }
+          if (!this.model.ready || this.uncertain.has(libraryId) || this.host.allRuns().some(activeRun)) {
+            feedback.textContent = '请先核对模型连接与当前构建状态。'
+            return
+          }
+          this.submitting = true
+          confirm.disabled = true
+          if (consentCheck) consentCheck.disabled = true
+          feedback.replaceChildren(loading('正在等待读取受理回执…'))
+          const input: Build = { confirmed: true, resume_run_id: source }
+          if ((resolver || confirmedMode === 'extractor') && confirmedDigest) {
+            input.resume_stage = confirmedStage
+            input.preview_digest = confirmedDigest
+          }
+          if (extraRounds.length) input.extra_rounds = [...extraRounds]
+          try {
+            const run = await api.build(input, actionKey(), libraryId)
+            this.host.update(run, libraryId)
+            if (current()) {
+              this.dialog.close()
+              this.host.showRun(run.run_id)
+            } else void this.load(run.run_id)
+          } catch (error) {
+            if (error instanceof ApiError && error.receiptUncertain) {
+              this.pendingResumes.set(scope, successor)
+              if (current()) void read()
+            } else if (current()) {
+              const changed = error instanceof ApiError && error.status === 409
+              feedback.replaceChildren(problem(error),
+                ...(changed ? [node('p', '', '续接状态已变化，请重新预览并核对后继任务。')] : []),
+                button('重新预览', read, 'chip'))
+            }
+          } finally {
+            this.submitting = false
+            if (this.inResumeView(view, libraryId)) this.renderIf(source)
+          }
+        }, 'primary')
+        const syncConfirm = () => {
+          confirm.disabled = this.submitting || !this.model.ready || Boolean(consentCheck && !consentCheck.checked)
+        }
+        const consent = consentCheck ? node('label', 'extra-rounds-box', consentCheck,
+          `我同意为这 ${extraRounds.length} 个未完成请求各额外发送一次，可能重复计费`) : null
+        if (consentCheck) {
+          consentCheck.className = 'extra-rounds-consent'
+          consentCheck.type = 'checkbox'
+          consentCheck.checked = false
+          consentCheck.onchange = syncConfirm
+          consentCheck.addEventListener?.('change', syncConfirm)
+        }
+        const feedback = node('div')
+        syncConfirm()
+        if (!this.model.ready) feedback.textContent = modelUnavailable
+        panel.replaceChildren(node('h3', '', heading), node('p', '', `${this.host.library()?.name} · ${sourceDescription}`),
+          ...(restart ? [restartSummary(preview)] : resolver ? [resumeCounts(preview),
+            node('p', '', '沿用已完成的提取批次。本次继续未完成的解疑，查完后按原计划核查。旧任务保留，未交付的改动已隔离。')]
+            : [node('p', '', preview.planning_required
+              ? '原任务保留。先请求生成计划，再按已核实的分批提取、解疑、核查和整理。'
+              : '原任务保留。在本库新建任务，沿用原资料，只补提未完成批次，再统一解疑、核查全部批次和整理。')]),
+          node('p', '', local ? '仅在本机处理。核对失败时停止，不自动改为外发。'
+            : `确认后将向${this.model.destination}发送建库所需内容并产生新的用量。核对失败时停止。`),
+          ...(reasons ? [reasons] : []), ...links, ...(consent ? [consent] : []), feedback, actions(confirm))
+      } catch (error) {
+        if (current()) panel.replaceChildren(problem(error), actions(button('重新读取', read, 'chip')))
+      } finally { reading = false }
+    }
+    this.dialog.show('核对构建续接', panel)
+    void read()
+  }
+
   private cancel(detail: RunDetail) {
     const id = detail.run.run_id
     if (this.stopping.has(id) || detail.run.cancel_requested) return
@@ -382,7 +677,724 @@ export class Builds {
     return back
   }
 
+  private runViewToken = 0
+  private navDispose: (() => void) | null = null
+  private tocNav: HTMLElement | null = null
+  private tocProgress: HTMLElement | null = null
+  private tocButtons = new Map<string, HTMLButtonElement>()
+  private sectionNodes = new Map<string, HTMLElement>()
+  private latestBanner: HTMLElement | null = null
+  private overviewSlot: HTMLElement | null = null
+  private activeActions: HTMLElement | null = null
+  private headRow: HTMLElement | null = null
+  private headTitle: HTMLElement | null = null
+  private headUnchecked: HTMLElement | null = null
+  private headFailureBox: HTMLElement | null = null
+  private headFailureTitle: HTMLElement | null = null
+  private headSyncKey = ''
+  private fullHistoryInflightKeys = new WeakMap<object, string>()
+  private chainTimerStop: (() => void) | null = null
+  private chainTimerKey = ''
+  private chainDetails = new Map<string, RunDetail>()
+  private chainLastKnown = new Map<string, RunDetail>()
+  private chainPolledSelf = new Map<string, RunDetail>()
+  private chainInflight = new Set<string>()
+  private chainLastFetch = new Map<string, number>()
+
+  private isRunActive(status: string) {
+    return !['ready', 'failed', 'cancelled', 'incomplete'].includes(status)
+  }
+
+  private statusLabel(status: string | null | undefined) {
+    if (!status) return '未知状态'
+    return Object.hasOwn(runLabels, status) ? runLabels[status as Run['status']] : '未知状态'
+  }
+
+  private collectUnseenSuccessors(currentId: string, detail: RunDetail, knownIds: Set<string>): string[] {
+    const unseen: string[] = []
+    const segments = detail.history?.segments ?? []
+    const currentIdx = segments.findIndex(seg => seg.run_id === currentId)
+    const tail = currentIdx >= 0 ? segments.slice(currentIdx + 1) : segments
+    for (const seg of tail) {
+      if (seg.run_id && seg.run_id !== currentId && !knownIds.has(seg.run_id)) unseen.push(seg.run_id)
+    }
+    const direct = detail.successor_run_id ?? null
+    if (direct && direct !== currentId && !knownIds.has(direct)) unseen.push(direct)
+    return unseen
+  }
+
+  private async refreshLibraryIfUnseen(
+    id: string,
+    currentId: string,
+    detail: RunDetail,
+    library: Library,
+    token: number,
+  ): Promise<Library | null> {
+    const live = this.host.library()
+    if (live && live.library_id !== library.library_id) return null
+    const baseLibrary = live ?? library
+    const knownIds = this.sameLibraryIds(baseLibrary)
+    if (this.collectUnseenSuccessors(currentId, detail, knownIds).length === 0) return baseLibrary
+    await this.host.refresh()
+    if (token !== this.runViewToken || this.selected !== id || !this.target) return null
+    const refreshed = this.host.library()
+    if (!refreshed || refreshed.library_id !== library.library_id) return null
+    return refreshed
+  }
+
+  private sameLibraryIds(library: Library | null | undefined) {
+    const ids = new Set<string>()
+    for (const runId of library?.run_ids ?? []) ids.add(runId)
+    for (const item of this.host.runs?.() ?? []) ids.add(item.run_id)
+    return ids
+  }
+
+  private resolveLatestChainRunId(
+    id: string,
+    detail: RunDetail,
+    library: Library | null | undefined,
+    previewSuccessor?: string | null,
+  ): string | null {
+    return this.resolveLatestChainRunIdWithLib(id, detail, library ?? undefined, previewSuccessor ?? null)
+  }
+
+  private resolveLatestChainRunIdWithLib(
+    id: string,
+    detail: RunDetail,
+    library: Library | undefined,
+    previewSuccessor?: string | null,
+  ): string | null {
+    const sameLib = this.sameLibraryIds(library)
+    if (!library || !sameLib.has(id)) return null
+    for (const runId of sameLib) this.knownLibRuns.set(runId, sameLib)
+    const polledRaw: unknown = (this as unknown as { chainPolledSelf?: unknown }).chainPolledSelf
+    const polledEntry = polledRaw instanceof Map
+      ? polledRaw.get(id)
+      : polledRaw && typeof polledRaw === 'object' && (polledRaw as { run?: { run_id?: string } }).run?.run_id === id
+        ? polledRaw
+        : undefined
+    const polledSelf = (
+      polledEntry && typeof polledEntry === 'object' && 'detail' in polledEntry && !('run' in polledEntry)
+        ? (polledEntry as { detail?: RunDetail }).detail
+        : polledEntry
+    ) as RunDetail | undefined
+    const selfDetail = polledSelf
+      && (typeof polledSelf.last_seq !== 'number' || typeof detail.last_seq !== 'number' || polledSelf.last_seq >= detail.last_seq)
+      ? polledSelf
+      : detail
+    const selfRec = selfDetail as unknown as { successor_run_id?: string | null }
+    const selfRunRec = selfDetail.run as unknown as { successor_run_id?: string | null } | undefined
+    const selfHistoryRec = selfDetail.history as unknown as { successor_run_id?: string | null, latest_run_id?: string | null, gaps?: string[] | null } | null | undefined
+    const selfExplicitSuccessor = [
+      selfDetail.latest_run_id,
+      selfDetail.run?.latest_run_id,
+      selfRec.successor_run_id,
+      selfRunRec?.successor_run_id,
+      selfHistoryRec?.successor_run_id,
+      selfHistoryRec?.latest_run_id,
+    ].find((c): c is string => Boolean(c && c !== id && sameLib.has(c)))
+    const selfGaps = selfHistoryRec?.gaps
+    if (
+      selfDetail.history_pending
+      && !selfExplicitSuccessor
+      && Array.isArray(selfGaps)
+      && selfGaps.includes('最新续接段待核实')
+    ) {
+      return null
+    }
+    const listRuns = this.host.runs?.() ?? []
+    const listRun = listRuns.find(item => item.run_id === id)
+    const detailLatest = [detail.latest_run_id, detail.run.latest_run_id]
+      .find((c): c is string => Boolean(c && c !== id && sameLib.has(c)))
+    const listLatest = listRun?.latest_run_id && listRun.latest_run_id !== id && sameLib.has(listRun.latest_run_id)
+      ? listRun.latest_run_id : undefined
+    const authoritative = detailLatest ?? (detail.history_pending ? listLatest : undefined)
+    if (!previewSuccessor && authoritative) {
+      let tip = authoritative
+      const visited = new Set<string>([id, tip])
+      const byId = new Map(listRuns.filter(item => sameLib.has(item.run_id)).map(item => [item.run_id, item]))
+      while (true) {
+        const d = this.chainDetails.get(tip)
+        const r = byId.get(tip)
+        const next = [d?.latest_run_id, d?.run.latest_run_id, d?.successor_run_id, r?.latest_run_id]
+          .find((c): c is string => Boolean(c && sameLib.has(c) && !visited.has(c)))
+        if (!next) break
+        visited.add(next)
+        tip = next
+      }
+      return tip
+    }
+    const fallbackLatest = detailLatest ?? listLatest
+    if (!previewSuccessor && fallbackLatest) previewSuccessor = fallbackLatest
+    const pickFromDetail = (currentId: string, d: RunDetail, extraSuccessor?: string | null): string | null => {
+      const directLatest = [d.latest_run_id, d.run.latest_run_id]
+        .find((c): c is string => Boolean(c && c !== currentId && sameLib.has(c)))
+      if (!extraSuccessor && directLatest) extraSuccessor = directLatest
+      let picked: string | null = null
+      const segments = d.history?.segments ?? []
+      const currentIdx = segments.findIndex(seg => seg.run_id === currentId)
+      const tail = currentIdx >= 0 ? segments.slice(currentIdx + 1) : segments
+      for (const seg of tail) {
+        if (seg.run_id && seg.run_id !== currentId && sameLib.has(seg.run_id)) picked = seg.run_id
+      }
+      const direct = extraSuccessor ?? d.successor_run_id ?? null
+      if (direct && direct !== currentId && sameLib.has(direct)) {
+        if (!picked || !segments.some(seg => seg.run_id === direct)) picked = direct
+      }
+      return picked
+    }
+    const polled = this.chainPolledSelf.get(id)
+    let latest = (polled ? pickFromDetail(id, polled, previewSuccessor) : null) ?? pickFromDetail(id, detail, previewSuccessor)
+    if (!latest) return null
+    const visited = new Set<string>([id, latest])
+    while (true) {
+      const nextDetail = this.chainDetails.get(latest)
+      if (!nextDetail) break
+      const further = pickFromDetail(latest, nextDetail, null)
+      if (!further || visited.has(further)) break
+      visited.add(further)
+      latest = further
+    }
+    return latest
+  }
+
+  private disableOldSegmentResume(actions?: HTMLElement | null) {
+    const targets = new Set<HTMLElement>()
+    if (this.activeActions) targets.add(this.activeActions)
+    if (actions) targets.add(actions)
+    for (const target of targets) {
+      const raw = target.children ?? target.childNodes ?? []
+      for (const child of Array.from(raw as ArrayLike<Node>)) {
+        const el = child as HTMLElement
+        if (typeof el.tagName !== 'string' || el.tagName.toUpperCase() !== 'BUTTON') continue
+        const text = el.textContent ?? ''
+        if (!/续接|续跑|继续/.test(text)) continue
+        const btn = el as HTMLButtonElement
+        btn.disabled = true
+        btn.setAttribute?.('aria-disabled', 'true')
+        btn.title = '已有后继任务，禁止旧段重复续接'
+      }
+    }
+  }
+
+  private buildHeadBadge(id: string, detail: RunDetail, latestId: string | null): { badge: HTMLElement; key: string } {
+    if (!latestId) {
+      return { badge: runBadge(detail.run), key: `self:${detail.run.status}` }
+    }
+    const latestRun = this.latestKnownRun(id, latestId)
+    if (latestRun) {
+      const tone = runBadgeTone(latestRun)
+      const label = resumedLatestLabel(latestRun)
+      return {
+        badge: node('span', `tag build-resumed-latest ${tone}`.trim(), label),
+        key: `latest:${latestId}:${latestRun.status}:${tone}:${label}`,
+      }
+    }
+    const latestStatus = this.latestKnownStatus(id, detail, latestId)
+    const tone = latestStatus === 'ready' ? 'ok' : latestStatus === 'failed' || latestStatus === 'incomplete' ? 'bad' : ''
+    const label = `已续接 · 最新${this.statusLabel(latestStatus)}`
+    return {
+      badge: node('span', `tag build-resumed-latest ${tone}`.trim(), label),
+      key: `status:${latestId}:${latestStatus}:${tone}:${label}`,
+    }
+  }
+
+  private syncRunHeader(id: string, detail: RunDetail, latestId: string | null) {
+    if (this.selected !== id) return
+    const run = detail.run
+    const { badge, key: badgeKey } = this.buildHeadBadge(id, detail, latestId)
+    const phase = ['failed', 'incomplete'].includes(run.status) && detail.events.length
+      ? ([...detail.events].reverse().find(event => event.phase)?.phase ?? '')
+      : ''
+    const nextKey = `${id}|${run.status}|${latestId ?? ''}|${badgeKey}|${phase}`
+    if (this.headSyncKey === nextKey) return
+    this.headSyncKey = nextKey
+    if (this.headRow && this.headTitle) {
+      const items: HTMLElement[] = [this.headTitle, badge]
+      if (latestId) items.push(node('small', 'muted build-old-status', oldSegmentLabel(run)))
+      if (this.headUnchecked) items.push(this.headUnchecked)
+      if (typeof this.headRow.replaceChildren === 'function') {
+        this.headRow.replaceChildren(...items)
+      } else {
+        ;(this.headRow as unknown as { children: HTMLElement[] }).children = items
+      }
+    }
+    if (this.headFailureBox && this.headFailureTitle && ['failed', 'incomplete'].includes(run.status)) {
+      this.headFailureBox.className = latestId ? 'notice muted build-old-failure' : 'notice error'
+      this.headFailureTitle.textContent = latestId
+        ? (phase ? `历史分段记录 · ${oldSegmentLabel(run)} · ${phase}` : `历史分段记录 · ${oldSegmentLabel(run)}`)
+        : (phase ? `最后记录阶段 · ${phase}` : '构建未发布')
+    }
+  }
+
+  private scrollContainer(el: HTMLElement | null): HTMLElement | null {
+    if (!el) return null
+    if (typeof el.closest === 'function') {
+      const found = el.closest('.content') as HTMLElement | null
+      if (found) return found
+    }
+    let cur = el.parentElement ?? null
+    while (cur) {
+      const cls = cur.className
+      if (typeof cls === 'string' && cls.split(/\s+/).includes('content')) return cur
+      cur = cur.parentElement ?? null
+    }
+    return null
+  }
+
+  private createRunToc(target: HTMLElement) {
+    this.tocButtons.clear()
+    const items = [
+      ['overview', '概览'],
+      ['usage', '模型用量'],
+      ['plan', '构建计划'],
+      ['progress', '文档加工'],
+      ['report', '报告'],
+      ['trace', '全程追溯'],
+      ['materials', '资料'],
+    ] as const
+    const links = node('div', 'build-toc-links')
+    for (const [key, label] of items) {
+      const btn = button(label, () => this.scrollToSection(target, key), 'build-toc-btn')
+      this.tocButtons.set(key, btn)
+      links.append(btn)
+    }
+    const progress = node('span', 'build-toc-progress', '当前进度：读取中')
+    this.tocProgress = progress
+    const topBtn = button('回顶部', () => this.scrollToTop(target), 'chip build-toc-top')
+    const toc = node('nav', 'build-run-toc', links, node('div', 'build-toc-meta', progress, topBtn))
+    toc.setAttribute?.('aria-label', '构建详情目录')
+    this.tocNav = toc
+    this.setActiveSection('overview')
+    return toc
+  }
+
+  private setActiveSection(activeKey: string) {
+    for (const [key, btn] of this.tocButtons) {
+      const active = key === activeKey
+      btn.className = active ? 'build-toc-btn is-active' : 'build-toc-btn'
+      if (active) btn.setAttribute?.('aria-current', 'true')
+      else btn.removeAttribute?.('aria-current')
+    }
+  }
+
+  private scrollToSection(target: HTMLElement, key: string) {
+    const sec = this.sectionNodes.get(key)
+    if (!sec) return
+    this.setActiveSection(key)
+    const scroller = this.scrollContainer(target)
+    const offset = (this.tocNav?.offsetHeight || 56) + 12
+    if (scroller && typeof scroller.getBoundingClientRect === 'function' && typeof sec.getBoundingClientRect === 'function') {
+      const top = Math.max(0, scroller.scrollTop + sec.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset)
+      if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top, behavior: 'smooth' })
+      else scroller.scrollTop = top
+      return
+    }
+    if (typeof sec.scrollIntoView === 'function') sec.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  private scrollToTop(target: HTMLElement) {
+    this.setActiveSection('overview')
+    const scroller = this.scrollContainer(target)
+    if (scroller) {
+      if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top: 0, behavior: 'smooth' })
+      else scroller.scrollTop = 0
+      return
+    }
+    const win = globalThis.window
+    if (win && typeof win.scrollTo === 'function') win.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  private bindRunScroll(target: HTMLElement, toc: HTMLElement) {
+    const scroller = this.scrollContainer(target)
+    if (!scroller || typeof scroller.addEventListener !== 'function') return
+    const order = ['overview', 'usage', 'plan', 'progress', 'report', 'trace', 'materials'] as const
+    const updateActive = () => {
+      if (typeof scroller.getBoundingClientRect !== 'function') return
+      const baseTop = scroller.getBoundingClientRect().top
+      const offset = (toc.offsetHeight || 56) + 20
+      let current: string = 'overview'
+      for (const key of order) {
+        const el = this.sectionNodes.get(key)
+        if (!el || el.hidden || typeof el.getBoundingClientRect !== 'function') continue
+        if (el.getBoundingClientRect().top - baseTop <= offset) current = key
+      }
+      this.setActiveSection(current)
+    }
+    let rafStop: (() => void) | null = null
+    const win = globalThis.window
+    const onScroll = () => {
+      if (rafStop) return
+      if (win && typeof win.requestAnimationFrame === 'function') {
+        const handle = win.requestAnimationFrame(() => {
+          rafStop = null
+          updateActive()
+        })
+        rafStop = () => {
+          if (typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(handle)
+        }
+      } else {
+        updateActive()
+      }
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    this.navDispose = () => {
+      rafStop?.()
+      rafStop = null
+      if (typeof scroller.removeEventListener === 'function') scroller.removeEventListener('scroll', onScroll)
+    }
+  }
+
+  private latestKnownRun(id: string, latestId: string): Run | undefined {
+    const confirmed = this.chainDetails.get(latestId)
+    if (confirmed) return confirmed.run
+    const fromHost = (this.host.runs?.() ?? []).find(item => item.run_id === latestId)
+    if (fromHost) return fromHost
+    const lastKnown = this.chainLastKnown.get(id)
+    return lastKnown?.run.run_id === latestId ? lastKnown.run : undefined
+  }
+
+  private latestKnownStatus(id: string, detail: RunDetail, latestId: string): string | null {
+    const run = this.latestKnownRun(id, latestId)
+    if (run) return run.status
+    const source = this.chainPolledSelf.get(id) ?? detail
+    const seg = source.history?.segments.find(item => item.run_id === latestId)
+    return seg?.status ?? null
+  }
+
+  private renderLatestBanner(
+    id: string,
+    detail: RunDetail,
+    library: Library | null | undefined,
+    latestId: string | null,
+    openRelated: ((related: string, label: string) => HTMLElement) | null,
+  ) {
+    this.renderLatestBannerWithLib(id, detail, library ?? undefined, latestId, openRelated)
+  }
+
+  private renderLatestBannerWithLib(
+    id: string,
+    detail: RunDetail,
+    library: Library | undefined,
+    latestId: string | null,
+    openRelated: ((related: string, label: string) => HTMLElement) | null,
+  ) {
+    const slot = this.latestBanner
+    if (!slot) return
+    if (!latestId || !library || !openRelated) {
+      slot.hidden = true
+      slot.replaceChildren()
+      return
+    }
+    const activeEl = globalThis.document?.activeElement as HTMLElement | null
+    const hadFocus = Boolean(activeEl && typeof slot.contains === 'function' && slot.contains(activeEl))
+    const confirmedDetail = this.chainDetails.get(latestId)
+    const run = this.latestKnownRun(id, latestId)
+    const status = this.latestKnownStatus(id, detail, latestId)
+    const phase = confirmedDetail?.run.phase
+      ?? [...(confirmedDetail?.events ?? [])].reverse().find(ev => ev.phase)?.phase
+      ?? run?.phase
+      ?? null
+    const updatedAt = confirmedDetail?.run.finished_at
+      ?? confirmedDetail?.events.at(-1)?.at
+      ?? confirmedDetail?.run.created_at
+      ?? run?.finished_at
+      ?? run?.created_at
+      ?? null
+    const metaParts = [
+      this.progressPhaseText(status, this.statusLabel(status), phase, 'meta'),
+      updatedAt ? `更新：${dateTime(updatedAt)}` : '',
+      confirmedDetail ? '' : '未确认 · 上次已知',
+    ].filter(Boolean)
+    const badge = run
+      ? runBadge(run)
+      : node('span', `tag ${status === 'ready' ? 'ok' : status === 'failed' || status === 'incomplete' ? 'bad' : ''}`.trim(),
+        this.statusLabel(status))
+    const jump = openRelated(latestId, '查看最新进度')
+    slot.hidden = false
+    slot.replaceChildren(
+      node('div', 'build-latest-banner',
+        node('div', 'build-latest-row',
+          node('div', 'build-latest-info',
+            node('strong', '', '已续接 · 最新状态'),
+            badge,
+            metaParts.length > 0 && node('span', 'build-latest-meta', metaParts.join(' · '))),
+          jump),
+        node('p', 'muted build-latest-note', '当前查看历史分段，顶部状态与概览已同步链内最新；本段已禁止重复续接。')),
+    )
+    if (hadFocus) jump.focus?.({ preventScroll: true })
+  }
+
+  private renderOverviewSlot(id: string, detail: RunDetail, latestId: string | null) {
+    const slot = this.overviewSlot
+    if (!slot) return
+    const confirmed = latestId ? this.chainDetails.get(latestId) : undefined
+    const fallback = latestId ? this.chainLastKnown.get(id) : undefined
+    const target = confirmed ?? (fallback?.run.run_id === latestId ? fallback : undefined) ?? detail
+    if (latestId && target.run.run_id === latestId) {
+      slot.replaceChildren(
+        node('div', 'build-overview-meta',
+          node('span', 'tag', `最新概览 #${latestId}`),
+          !confirmed && node('span', 'muted', '上次已知')),
+        runOverview(target),
+      )
+      return
+    }
+    if (latestId) {
+      slot.replaceChildren(
+        node('div', 'build-overview-meta',
+          node('span', 'tag', '当前分段概览'),
+          node('span', 'muted', `最新 #${latestId} 未确认 · 显示上次已知`)),
+        runOverview(detail),
+      )
+      return
+    }
+    slot.replaceChildren(runOverview(detail))
+  }
+
+  private updateTocProgress(id: string, detail: RunDetail, latestId: string | null) {
+    const el = this.tocProgress
+    if (!el) return
+    if (latestId) {
+      const confirmed = this.chainDetails.get(latestId)
+      const run = this.latestKnownRun(id, latestId)
+      const status = this.latestKnownStatus(id, detail, latestId)
+      const phase = confirmed?.run.phase
+        ?? [...(confirmed?.events ?? [])].reverse().find(ev => ev.phase)?.phase
+        ?? run?.phase
+        ?? null
+      const label = this.statusLabel(status)
+      el.textContent = `当前进度：最新 #${latestId} · ${label}${this.progressPhaseText(status, label, phase, 'toc')}`
+      return
+    }
+    const phase = detail.run.phase ?? [...detail.events].reverse().find(ev => ev.phase)?.phase ?? null
+    const label = this.statusLabel(detail.run.status)
+    el.textContent = `当前进度：${label}${this.progressPhaseText(detail.run.status, label, phase, 'toc')}`
+  }
+
+  private progressPhaseText(
+    status: string | null | undefined,
+    label: string,
+    phase: string | null | undefined,
+    style: 'toc' | 'meta',
+  ): string {
+    const trimmedPhase = phase?.trim() ?? ''
+    if (!trimmedPhase) return ''
+    const normalized = (status ?? '').trim().toLowerCase()
+    if (normalized === 'running' || normalized === 'in_progress' || label === '运行中') {
+      return style === 'toc' ? ` · ${trimmedPhase}` : `阶段：${trimmedPhase}`
+    }
+    if (
+      normalized === 'failed'
+      || normalized === 'error'
+      || normalized === 'cancelled'
+      || normalized === 'canceled'
+      || label.includes('失败')
+      || label.includes('取消')
+    ) {
+      return style === 'toc' ? ` · 最后记录：${trimmedPhase}` : `最后记录阶段：${trimmedPhase}`
+    }
+    return ''
+  }
+
+  private stopChainTimer() {
+    this.chainTimerStop?.()
+    this.chainTimerStop = null
+    this.chainTimerKey = ''
+  }
+
+  private setChainTimer(key: string, intervalMs: number, task: () => void) {
+    if (this.chainTimerKey === key && this.chainTimerStop) return
+    this.stopChainTimer()
+    const win = globalThis.window
+    if (!win || typeof win.setInterval !== 'function' || typeof win.clearInterval !== 'function') return
+    this.chainTimerKey = key
+    const handle = win.setInterval(() => {
+      if (globalThis.document?.hidden) return
+      task()
+    }, intervalMs)
+    this.chainTimerStop = () => win.clearInterval(handle)
+  }
+
+  private syncChainMonitor(
+    id: string,
+    detail: RunDetail,
+    library: Library | null | undefined,
+    allowResume: boolean,
+    latestId: string | null,
+    openRelated: ((related: string, label: string) => HTMLElement) | null,
+    actions: HTMLElement,
+  ) {
+    this.syncChainMonitorWithLib(id, detail, library ?? undefined, allowResume, latestId, openRelated, actions)
+  }
+
+  private syncChainMonitorWithLib(
+    id: string,
+    detail: RunDetail,
+    library: Library | undefined,
+    allowResume: boolean,
+    latestId: string | null,
+    openRelated: ((related: string, label: string) => HTMLElement) | null,
+    actions: HTMLElement,
+  ) {
+    const token = this.runViewToken
+    if (latestId && library) {
+      const hasLatestDetail = this.chainDetails.has(latestId)
+      const triggerFetch = () => {
+        const inflight = this.chainMonitorInflight ?? (this.chainMonitorInflight = new Set<string>())
+        const inflightKey = `${token}:${id}:${library.library_id}:${latestId}`
+        if (inflight.has(inflightKey)) return
+        inflight.add(inflightKey)
+        let pending: unknown
+        try {
+          pending = this.fetchChainLatest(id, latestId, library, detail, allowResume, openRelated, actions, token)
+        } catch (err) {
+          inflight.delete(inflightKey)
+          throw err
+        }
+        if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
+          const clear = () => { inflight.delete(inflightKey) }
+          void Promise.resolve(pending).then(clear, clear)
+        } else {
+          inflight.delete(inflightKey)
+        }
+      }
+      if (!hasLatestDetail) {
+        triggerFetch()
+      }
+      const status = this.latestKnownStatus(id, detail, latestId)
+      if (!hasLatestDetail || !status || this.isRunActive(status)) {
+        this.setChainTimer(`latest:${id}:${latestId}:active`, 8000, triggerFetch)
+      } else if (['failed', 'cancelled', 'incomplete'].includes(status)) {
+        this.setChainTimer(`latest:${id}:${latestId}:watch`, 15000, triggerFetch)
+      } else {
+        this.stopChainTimer()
+      }
+      return
+    }
+    if (allowResume && library && ['failed', 'cancelled', 'incomplete'].includes(detail.run.status)) {
+      this.setChainTimer(`self:${id}:watch`, 15000, () => {
+        void this.pollSelfForSuccessor(id, library, allowResume, openRelated, actions, token)
+      })
+      return
+    }
+    this.stopChainTimer()
+  }
+
+  private async fetchChainLatest(
+    id: string,
+    latestId: string,
+    library: Library,
+    detail: RunDetail,
+    allowResume: boolean,
+    openRelated: ((related: string, label: string) => HTMLElement) | null,
+    actions: HTMLElement,
+    token: number,
+  ) {
+    if (token !== this.runViewToken || this.selected !== id || !this.target) return
+    if (!this.sameLibraryIds(library).has(latestId)) return
+    if (this.chainInflight.has(latestId)) return
+    const now = Date.now()
+    if (now - (this.chainLastFetch.get(latestId) ?? 0) < 3000) return
+    this.chainInflight.add(latestId)
+    this.chainLastFetch.set(latestId, now)
+    try {
+      const fetched = await this.readDetail(latestId)
+      if (token !== this.runViewToken || this.selected !== id || !this.target) return
+      if (!this.sameLibraryIds(library).has(latestId)) return
+      this.chainDetails.set(latestId, fetched)
+      this.chainLastKnown.set(id, fetched)
+      const activeLibrary = await this.refreshLibraryIfUnseen(id, latestId, fetched, library, token)
+      if (token !== this.runViewToken || this.selected !== id || !this.target || this.host.library()?.library_id !== library.library_id) return
+      if (!activeLibrary || !this.sameLibraryIds(activeLibrary).has(latestId)) return
+      const currentDetail = this.details.get(id) ?? detail
+      const resolved = this.resolveLatestChainRunId(id, currentDetail, activeLibrary, null) ?? latestId
+      if (!this.sameLibraryIds(activeLibrary).has(resolved)) return
+      this.disableOldSegmentResume(actions)
+      this.syncRunHeader(id, currentDetail, resolved)
+      this.renderLatestBanner(id, currentDetail, activeLibrary, resolved, openRelated)
+      this.renderOverviewSlot(id, currentDetail, resolved)
+      this.updateTocProgress(id, currentDetail, resolved)
+      this.syncChainMonitor(id, currentDetail, activeLibrary, allowResume, resolved, openRelated, this.activeActions ?? actions)
+    } catch {
+      // Keep last known status when confirmation fails
+    } finally {
+      this.chainInflight.delete(latestId)
+    }
+  }
+
+  private async pollSelfForSuccessor(
+    id: string,
+    library: Library,
+    allowResume: boolean,
+    openRelated: ((related: string, label: string) => HTMLElement) | null,
+    actions: HTMLElement,
+    token: number,
+  ) {
+    if (token !== this.runViewToken || this.selected !== id || !this.target) return
+    if (this.chainInflight.has(id)) return
+    const now = Date.now()
+    if (now - (this.chainLastFetch.get(id) ?? 0) < 5000) return
+    this.chainInflight.add(id)
+    this.chainLastFetch.set(id, now)
+    try {
+      const fresh = await this.readDetail(id)
+      if (token !== this.runViewToken || this.selected !== id || !this.target) return
+      this.chainPolledSelf.set(id, fresh)
+      const activeLibrary = await this.refreshLibraryIfUnseen(id, id, fresh, library, token)
+      if (token !== this.runViewToken || this.selected !== id || !this.target || this.host.library()?.library_id !== library.library_id) return
+      if (!activeLibrary) return
+      const discovered = this.resolveLatestChainRunId(id, fresh, activeLibrary, null)
+      if (!discovered || !this.sameLibraryIds(activeLibrary).has(discovered)) return
+      const prevDetail = this.details.get(id)
+      const prevLatest = prevDetail ? this.resolveLatestChainRunId(id, prevDetail, activeLibrary, null) : null
+      const keepPrevEvents = Boolean(prevDetail && !fresh.events.length && prevDetail.events.length)
+      const mergedDetail = prevDetail
+        ? {
+          ...fresh,
+          events: keepPrevEvents ? prevDetail.events : fresh.events,
+          last_seq: keepPrevEvents ? prevDetail.last_seq : fresh.last_seq,
+          history: fresh.history ?? prevDetail.history ?? null,
+        }
+        : fresh
+      if (!prevLatest || prevLatest !== discovered) {
+        this.details.set(id, mergedDetail)
+      }
+      this.disableOldSegmentResume(actions)
+      this.syncRunHeader(id, mergedDetail, discovered)
+      this.renderLatestBanner(id, mergedDetail, activeLibrary, discovered, openRelated)
+      this.renderOverviewSlot(id, mergedDetail, discovered)
+      this.updateTocProgress(id, mergedDetail, discovered)
+      this.syncChainMonitor(id, mergedDetail, activeLibrary, allowResume, discovered, openRelated, this.activeActions ?? actions)
+    } catch {
+      // Ignore transient poll errors on historical detail pages
+    } finally {
+      this.chainInflight.delete(id)
+    }
+  }
+
+  private disposeRunExtras() {
+    this.runViewToken += 1
+    this.activeActions = null
+    this.headRow = null
+    this.headTitle = null
+    this.headUnchecked = null
+    this.headFailureBox = null
+    this.headFailureTitle = null
+    this.headSyncKey = ''
+    this.navDispose?.()
+    this.navDispose = null
+    this.stopChainTimer()
+    this.tocNav = null
+    this.tocProgress = null
+    this.tocButtons.clear()
+    this.sectionNodes.clear()
+    this.latestBanner = null
+    this.overviewSlot = null
+  }
+
   private leaveRun() {
+    this.disposeRunExtras()
     this.runView?.progress.dispose()
     this.runView?.trace.dispose()
     this.runView = undefined
@@ -402,16 +1414,27 @@ export class Builds {
     const metrics = node('div', 'build-run-metrics')
     const trace = new BuildTrace(id, available => {
       progress.setTraceAvailable(available)
-      const preceding = available ? trace.element : head
-      if (preceding.nextElementSibling === metrics) return
-      const focused = metrics.querySelector<HTMLElement>(':focus')
-      preceding.after(metrics)
-      focused?.focus({ preventScroll: true })
+
+
+
+
+
     })
     const report = node('div')
     const materials = new BuildMaterials(pager, doc => progress.selectDocument(doc.doc_id, true))
     this.runView = { target, head, metrics, progress, trace, report, materials }
-    target.replaceChildren(node('div', 'wrap build-run-wrap', head, metrics, progress.element, trace.element, report, materials.element))
+    report.className = 'build-run-section build-run-report'
+    const progressSec = node('section', 'build-run-section build-run-progress-sec', progress.element)
+    const traceSec = node('section', 'build-run-section build-run-trace-sec', trace.element)
+    const materialsSec = node('section', 'build-run-section build-run-materials-sec', materials.element)
+    const toc = this.createRunToc(target)
+    this.sectionNodes.clear()
+    this.sectionNodes.set('progress', progressSec)
+    this.sectionNodes.set('report', report)
+    this.sectionNodes.set('trace', traceSec)
+    this.sectionNodes.set('materials', materialsSec)
+    target.replaceChildren(node('div', 'wrap build-run-wrap', head, toc, metrics, progressSec, report, traceSec, materialsSec))
+    this.bindRunScroll(target, toc)
     return this.runView
   }
 
@@ -454,15 +1477,21 @@ export class Builds {
     order.append(node('option', '', '最新优先'), node('option', '', '最早优先'))
     const rows = node('div')
     const draw = () => {
+      this.historyToken++
+      this.historySlot = null
+      const sameLibRuns = new Map(runs.map(item => [item.run_id, item]))
+      this.listRuns = sameLibRuns
+      if (runs.length > 0) {
+        const libIds = new Set(sameLibRuns.keys())
+        for (const runId of libIds) this.knownLibRuns.set(runId, libIds)
+      }
       search.value = current.query
       status.value = current.status
       order.selectedIndex = current.oldest ? 1 : 0
       const query = current.query.trim().toLocaleLowerCase()
       const matching = runs.map((run, index) => ({ run, number: runs.length - index }))
         .filter(({ run, number }) => {
-          const text = `第 ${number} 次构建 ${run.run_id} ${run.version_name ?? ''} ${run.created_at} ${dateTime(run.created_at)}`
-          return text.toLocaleLowerCase().includes(query) && (!current.status || (current.status === 'active'
-            ? activeRun(run) : current.status === run.status || current.status === 'failed' && run.status === 'incomplete'))
+          return matchesRunFilter(run, number, query, current.status, sameLibRuns, dateTime(run.created_at))
         })
       if (current.oldest) matching.reverse()
       const shown = current.pager.slice(matching)
@@ -479,9 +1508,29 @@ export class Builds {
   }
 
   private runLine(run: Run, number?: number) {
-    const line = button('', () => this.host.showRun(run.run_id), 'line')
+    const latest = sameLibraryLatestRun(run, this.listRuns)
+    if (latest) {
+      const latestActive = this.isRunActive(latest.status)
+      const mainBtn = button('', () => this.host.showRun(run.run_id),
+        latestActive ? 'line line-active build-resumed-main' : 'line build-resumed-main')
+      mainBtn.append(
+        icon('runs'),
+        node('strong', '', number ? `第 ${number} 次构建` : `构建 #${run.run_id}`),
+        node('span', '', run.version_name ?? ''),
+        node('small', 'line-end', dateTime(run.created_at)),
+        node('span', `tag build-resumed-latest ${runBadgeTone(latest)}`.trim(), resumedLatestLabel(latest)),
+        node('small', 'muted build-old-status', oldSegmentLabel(run)),
+      )
+      if (uncheckedRanges(run)) mainBtn.append(node('span', 'tag', uncheckedLabel))
+      mainBtn.append('›')
+      const latestBtn = button('查看最新进度', () => this.host.showRun(latest.run_id), 'chip build-resumed-jump')
+      return node('div', 'row build-resumed-row', mainBtn, latestBtn)
+    }
+    const active = this.isRunActive(run.status)
+    const line = button('', () => this.host.showRun(run.run_id), active ? 'line line-active' : 'line')
     line.append(icon('runs'), node('strong', '', number ? `第 ${number} 次构建` : `构建 #${run.run_id}`),
       node('span', '', run.version_name ?? ''), node('small', 'line-end', dateTime(run.created_at)), runBadge(run))
+    if (active) line.append(node('span', 'tag build-active-tag', run.phase ? `进行中 · ${run.phase}` : '进行中'))
     if (uncheckedRanges(run)) line.append(node('span', 'tag', uncheckedLabel))
     line.append('›')
     return line
@@ -504,6 +1553,9 @@ export class Builds {
       const unchecked = uncheckedRanges(run)
       const latest = detail.events.at(-1)
       const actions = node('div', 'row')
+      const library = this.host.library?.()
+      const allowResume = Boolean(library && !library.archived && library.run_ids.includes(id) &&
+        globalThis.document?.querySelector?.<HTMLMetaElement>('meta[name="wiki-resume-extraction"]')?.content === 'true')
       let release: HTMLParagraphElement | undefined
       if (run.status === 'ready') {
         const current = this.host.library?.()?.current_run_id
@@ -515,24 +1567,74 @@ export class Builds {
         cancel.disabled = Boolean(run.cancel_requested || this.stopping.has(id))
         actions.append(cancel)
       } else {
+        if (allowResume && library && (run.status === 'failed' || run.status === 'cancelled' || run.status === 'incomplete')) {
+          actions.append(this.resumeAction(view, library))
+        }
         const retry = button('重新选材构建', () => this.choose(undefined, detail), 'chip')
         retry.disabled = !this.model.ready
+        if (allowResume) retry.title = '重新选择构建资料，重新执行提取'
         actions.append(retry)
         if (!this.model.ready) actions.append(node('p', 'notice', modelUnavailable))
       }
       const status = this.streamState.get(id)
-      const heading: HTMLElement[] = [this.back(), node('div', 'row', node('h1', '', `构建 #${id}`), runBadge(run),
-        unchecked && node('span', 'tag', uncheckedLabel)),
+      const latestId = this.resolveLatestChainRunId(id, detail, library, view.resume?.preview?.successor_run_id)
+      const openRelated = library
+        ? (related: string, label: string) => this.relatedRun(view, library.library_id, related, label)
+        : null
+      const latestBanner = node('div', 'build-latest-slot')
+      this.latestBanner = latestBanner
+      this.activeActions = actions
+      this.renderLatestBanner(id, detail, library, latestId, openRelated)
+      const { badge: headBadge, key: headBadgeKey } = this.buildHeadBadge(id, detail, latestId)
+      const headTitle = node('h1', '', `构建 #${id}`)
+      const headUnchecked = unchecked ? node('span', 'tag', uncheckedLabel) : null
+      const headRow = node('div', 'row', headTitle, headBadge,
+        latestId ? node('small', 'muted build-old-status', oldSegmentLabel(run)) : false,
+        headUnchecked ?? false)
+      this.headRow = headRow
+      this.headTitle = headTitle
+      this.headUnchecked = headUnchecked
+      this.headFailureBox = null
+      this.headFailureTitle = null
+      const heading: HTMLElement[] = [this.back(), headRow,
         node('p', 'muted', [run.version_name, dateTime(run.created_at), run.phase].filter(Boolean).join(' · ')),
-        actions]
+        ...(allowResume ? [] : [actions])]
       if (release) heading.push(release)
+      heading.push(latestBanner)
       if (this.detailErrors.has(id)) heading.push(problem(readError, () => void this.load(id)))
       if (status) heading.push(node('div', 'row notice', node('span', '', status),
         this.blocked.has(id) && button('重新读取构建状态', () => void this.load(id), 'chip')))
+      const failurePhase = ['failed', 'incomplete'].includes(run.status) && latest
+        ? ([...detail.events].reverse().find(event => event.phase)?.phase ?? '')
+        : ''
+      this.headSyncKey = `${id}|${run.status}|${latestId ?? ''}|${headBadgeKey}|${failurePhase}`
       if (['failed', 'incomplete'].includes(run.status) && latest) {
-        const phase = [...detail.events].reverse().find(event => event.phase)?.phase
-        heading.push(node('div', 'notice error', node('strong', '', phase ? `最后记录阶段 · ${phase}` : '构建未发布'),
-          node('p', '', latest.message)))
+        const phase = failurePhase
+        const failureTitle = node('strong', '', latestId
+          ? (phase ? `历史分段记录 · ${oldSegmentLabel(run)} · ${phase}` : `历史分段记录 · ${oldSegmentLabel(run)}`)
+          : (phase ? `最后记录阶段 · ${phase}` : '构建未发布'))
+        const failureBox = node('div', latestId ? 'notice muted build-old-failure' : 'notice error',
+          failureTitle,
+          node('p', '', latest.message))
+        this.headFailureBox = failureBox
+        this.headFailureTitle = failureTitle
+        heading.push(failureBox)
+      }
+      if (allowResume && library) {
+        heading.push(actions)
+        if (run.status === 'failed' || run.status === 'cancelled' || run.status === 'incomplete') {
+          heading.push(node('p', 'muted', '重新选材构建会重新执行提取。'))
+        }
+        const successor = view.resume?.preview?.successor_run_id ?? detail.successor_run_id
+        if (successor) heading.push(node('div', 'row', this.relatedRun(view, library.library_id, successor,
+          `查看后继任务 #${successor}`)))
+        if (detail.resume_run_id) heading.push(node('div', 'row', this.relatedRun(view, library.library_id,
+          detail.resume_run_id, `查看原任务 #${detail.resume_run_id}`)))
+        if (detail.resume_stage === 'resolver') {
+          heading.push(node('section', 'panel', node('h2', '', '本地核对'), resumeCounts(detail),
+            node('h2', '', '本次模型执行'),
+            node('p', '', '本地复核已交付的结果，实际请求阶段和用量见下方本段记录。')))
+        }
       }
       const plan = node('section', 'panel', node('h2', '', '构建计划'))
       if (detail.plan?.steps.length) {
@@ -553,13 +1655,152 @@ export class Builds {
         for (const [title, items] of [
           ['未恢复失败', detail.report.failures], ['构建疑问', detail.report.issues], ['检查结果', detail.report.checks],
         ] as const) {
-          if (items.length) report.append(node('h3', '', title), node('ul', '', ...items.map(item => node('li', '', item))))
+          if (title === '构建疑问') {
+            const docs = detail.documents ?? []
+            const issueHost = node('div', '')
+            let userInteracted = false
+            const markInteracted = () => { userInteracted = true }
+            issueHost.addEventListener('input', markInteracted)
+            issueHost.addEventListener('change', markInteracted)
+            issueHost.append(issuePanel(items, docs))
+            report.append(issueHost)
+            if (run.status === 'ready' && items.length) {
+              api.pages(run.run_id).then((pages) => {
+                if (!pages.length || !issueHost.isConnected || userInteracted) return
+                const hasInput = Array.from(issueHost.querySelectorAll('input, textarea')).some(
+                  (el) => (el as HTMLInputElement | HTMLTextAreaElement).value.trim().length > 0,
+                )
+                const hasSelect = Array.from(issueHost.querySelectorAll('select')).some(
+                  (el) => (el as HTMLSelectElement).selectedIndex > 0,
+                )
+                if (hasInput || hasSelect || issueHost.querySelector('details[open]') !== null) return
+                issueHost.textContent = ''
+                issueHost.append(issuePanel(items, docs, pages))
+              }).catch(() => {})
+            }
+          }
+          else if (title === '检查结果' && items.length) {
+            const docs = detail.documents ?? []
+            report.append(node('h3', '', title), node('ul', '', ...items.map(item => checkListItem(item, docs))))
+          } else if (items.length) report.append(node('h3', '', title), node('ul', '', ...items.map(item => node('li', '', item))))
         }
       } else report.append(node('p', 'muted', '暂无报告。'))
       const expanded = this.usageExpanded.get(id) ?? window.matchMedia('(min-width: 721px)').matches
       const usage = modelUsagePanel(run, detail.usage, expanded, next => this.usageExpanded.set(id, next))
+      if (latestId) this.disableOldSegmentResume(actions)
       view.head.replaceChildren(...heading)
-      view.metrics.replaceChildren(usage, plan)
+      const historyToken = ++this.historyToken
+      this.historySlot = null
+      const fullHistoryInflight = this.fullHistoryInflight ?? (this.fullHistoryInflight = new Map())
+      const fullHistoryInflightKeys = this.fullHistoryInflightKeys ?? (this.fullHistoryInflightKeys = new WeakMap())
+      const snapshotKey = JSON.stringify([detail.run.run_id, detail.run.status, detail.last_seq, latestId ?? null, detail.history ?? null])
+      const inflightKey = JSON.stringify([detail.run.run_id, detail.run.status, latestId ?? null, detail.history ?? null])
+      const renderHistory = (items: NonNullable<RunDetail['history']>) => (library
+        ? resumeHistory(items, id, status => Object.hasOwn(runLabels, status)
+          ? runLabels[status as Run['status']] : '未知状态',
+          (related, label) => this.relatedRun(view, library.library_id, related, label))
+        : null)
+      let history: HTMLElement | null = null
+      if (allowResume && library && detail.history_pending) {
+        const cachedFull = this.fullHistoryCache.get(id)
+        if (cachedFull && cachedFull.key === snapshotKey) {
+          fullHistoryInflight.delete(id)
+          history = renderHistory(cachedFull.history)
+        } else {
+          if (cachedFull) this.fullHistoryCache.delete(id)
+          const slot = node('div', 'build-history-slot')
+          this.historySlot = slot
+          const preview = detail.history ? renderHistory(detail.history) : null
+          let loadingFull = false
+          const renderPending = (errText?: string, busy = false) => {
+            const loadBtn = button(busy ? '读取完整核验中…' : '查看完整核验', () => { void loadFullHistory() }, 'chip')
+            loadBtn.disabled = busy
+            slot.replaceChildren(
+              node('section', 'panel build-history-pending',
+                node('div', 'row', node('strong', '', '完整历史核验按需读取'), loadBtn),
+                node('p', 'muted', errText ?? '当前已展示进度快照与累计用量，模型耗时待核验；点击查看完整核验后才核对模型耗时。')),
+              ...(preview ? [preview] : []),
+            )
+          }
+          const attachFullHistory = async (entry: { key: string, promise: Promise<RunDetail> }) => {
+            if (loadingFull || this.historyToken !== historyToken || this.historySlot !== slot) return
+            loadingFull = true
+            renderPending(undefined, true)
+            try {
+              const full = await entry.promise
+              if (this.historyToken !== historyToken || this.historySlot !== slot) return
+              if (full.history_pending) {
+                loadingFull = false
+                renderPending('完整历史核验暂未就绪，请重试。')
+                return
+              }
+              if (typeof full.last_seq === 'number' && typeof detail.last_seq === 'number' && full.last_seq < detail.last_seq) {
+                loadingFull = false
+                renderPending('完整历史核验滞后于当前进展，请重试。')
+                return
+              }
+              const rendered = full.history ? renderHistory(full.history) : null
+              if (full.history) this.fullHistoryCache.set(id, { key: snapshotKey, history: full.history })
+              loadingFull = false
+              slot.replaceChildren(rendered ?? node('p', 'muted', '暂无历史核验记录。'))
+            } catch (err) {
+              if (this.historyToken !== historyToken || this.historySlot !== slot) return
+              loadingFull = false
+              renderPending(err instanceof Error && err.message ? err.message : '读取完整历史核验失败，请重试。')
+            }
+          }
+          const loadFullHistory = async () => {
+            if (loadingFull || this.historyToken !== historyToken || this.historySlot !== slot) return
+            const existing = fullHistoryInflight.get(id)
+            let entry = existing && (existing.key === snapshotKey || fullHistoryInflightKeys.get(existing) === inflightKey) ? existing : null
+            if (!entry) {
+              let promise: Promise<RunDetail>
+              try {
+                promise = Promise.resolve(this.readDetail(id, false))
+              } catch (err) {
+                renderPending(err instanceof Error && err.message ? err.message : '读取完整历史核验失败，请重试。')
+                return
+              }
+              const created = { key: snapshotKey, promise }
+              fullHistoryInflightKeys.set(created, inflightKey)
+              fullHistoryInflight.set(id, created)
+              const cleanup = () => {
+                if (fullHistoryInflight.get(id) === created) fullHistoryInflight.delete(id)
+              }
+              void promise.then(cleanup, cleanup)
+              entry = created
+            }
+            await attachFullHistory(entry)
+          }
+          const matchedInflight = fullHistoryInflight.get(id)
+          const activeInflight = matchedInflight && (matchedInflight.key === snapshotKey || fullHistoryInflightKeys.get(matchedInflight) === inflightKey)
+            ? matchedInflight
+            : undefined
+          if (activeInflight) {
+            void attachFullHistory(activeInflight)
+          } else {
+            if (matchedInflight) fullHistoryInflight.delete(id)
+            renderPending()
+          }
+          history = slot
+        }
+      } else if (allowResume && library && detail.history) {
+        this.fullHistoryCache.delete(id)
+        fullHistoryInflight.delete(id)
+        history = renderHistory(detail.history)
+      }
+      const overviewSlot = node('div', 'build-overview-slot')
+      this.overviewSlot = overviewSlot
+      this.renderOverviewSlot(id, detail, latestId)
+      const overviewSec = node('section', 'build-run-section build-run-overview-sec', overviewSlot, ...(history ? [history] : []))
+      const usageSec = node('section', 'build-run-section build-run-usage-sec', usage)
+      const planSec = node('section', 'build-run-section build-run-plan-sec', plan)
+      this.sectionNodes.set('overview', overviewSec)
+      this.sectionNodes.set('usage', usageSec)
+      this.sectionNodes.set('plan', planSec)
+      view.metrics.replaceChildren(overviewSec, usageSec, planSec)
+      this.updateTocProgress(id, detail, latestId)
+      this.syncChainMonitor(id, detail, library, allowResume, latestId, openRelated, actions)
       view.progress.update(detail)
       view.trace.update(run.status)
       view.report.replaceChildren(report)
@@ -572,7 +1813,41 @@ export class Builds {
       this.leaveRun()
       if (this.detailErrors.has(id)) {
         wrap.append(this.back(), node('h1', '', '构建详情'), problem(readError, () => void this.load(id)))
-      } else wrap.append(loading('正在读取构建详情…'))
+      } else {
+        this.historyToken++
+        this.historySlot = null
+        const allRuns = this.host.runs?.() ?? []
+        const cached = allRuns.find(item => item.run_id === id)
+        const latestTarget = cached ? this.resolveCachedLatestRun(cached, allRuns) : null
+        wrap.append(
+          node('div', 'build-run-head',
+            this.back(),
+            node('div', 'row',
+              node('h1', '', `构建 #${id}`),
+              latestTarget
+                ? node('span', `tag build-resumed-latest ${runBadgeTone(latestTarget)}`.trim(), resumedLatestLabel(latestTarget))
+                : (cached ? runBadge(cached) : node('span', 'tag', '读取中')),
+              latestTarget && cached ? node('small', 'muted build-old-status', oldSegmentLabel(cached)) : false),
+            node('p', 'muted', cached
+              ? [cached.version_name, dateTime(cached.created_at), cached.phase].filter(Boolean).join(' · ')
+              : '正在读取构建详情…'),
+            latestTarget
+              ? node('div', 'build-latest-banner',
+                node('div', 'build-latest-row',
+                  node('div', 'build-latest-info',
+                    node('strong', '', '已续接 · 最新状态'),
+                    runBadge(latestTarget),
+                    latestTarget.phase ? node('span', 'build-latest-meta', latestTarget.phase) : false),
+                  button('查看最新进度', () => this.host.showRun(latestTarget.run_id), 'chip')),
+                node('p', 'muted build-latest-note', '正在读取本段进度快照，顶部已优先展示最新状态。'))
+              : false),
+          node('section', 'build-run-skeleton',
+            loading('正在读取构建详情…'),
+            node('div', 'build-skel-grid',
+              node('div', 'build-skel-card', node('span', 'build-skel-line short'), node('span', 'build-skel-line')),
+              node('div', 'build-skel-card', node('span', 'build-skel-line short'), node('span', 'build-skel-line')),
+              node('div', 'build-skel-card', node('span', 'build-skel-line short'), node('span', 'build-skel-line')))))
+      }
     }
     this.target.replaceChildren(wrap)
   }

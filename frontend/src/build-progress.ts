@@ -162,6 +162,66 @@ function attemptState(attempt: Attempt, frame: Frame, phase: string) {
     ? '未记录结果' : attemptLabels[attempt.state]
 }
 
+const LOG_PAGE_SIZE = 20
+const HISTORY_PAGE_SIZE = 30
+const STAGE_ONLY_BATCH = '__stage__'
+
+interface StreamState {
+  page: number
+  paused: boolean
+  scrollTop: number | null
+  lastCount: number
+  lastMaxSeq: number
+  pendingNew: number
+}
+
+interface StageLogState extends StreamState {
+  batch: string
+  attempt: number | null
+  onlyErrors: boolean
+}
+
+interface BatchCardInfo {
+  batch: string
+  card: HTMLDetailsElement
+  events: Event[]
+  anomalies: number
+}
+
+function makeStreamState(): StreamState {
+  return { page: 1, paused: false, scrollTop: null, lastCount: 0, lastMaxSeq: 0, pendingNew: 0 }
+}
+
+function makeStageLogState(): StageLogState {
+  return { ...makeStreamState(), batch: '', attempt: null, onlyErrors: false }
+}
+
+function isErrorText(text: string): boolean {
+  return /失败|异常|错误|超时|取消|中断|未记录|未核查|降级|告警|警告|error|fail|timeout|exception/i.test(text)
+}
+
+function isAnomalyEvent(event: Event, badAttempts: ReadonlySet<string>): boolean {
+  if (event.batch && event.attempt !== undefined && badAttempts.has(`${event.batch}#${event.attempt}`)) return true
+  if (event.batch_state) {
+    const raw = String(event.batch_state)
+    const label = attemptLabels[event.batch_state] ?? ''
+    if (isErrorText(label)) return true
+    if (!['started', 'completed', 'succeeded', 'done', 'ok', 'ready', 'finished', 'passed'].includes(raw)) return true
+  }
+  return isErrorText(event.message)
+}
+
+function isDesktopWide(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(min-width: 721px)').matches
+    : true
+}
+
+function setDisabled(el: HTMLElement, disabled: boolean): void {
+  if (disabled) el.setAttribute('disabled', '')
+  else el.removeAttribute?.('disabled')
+}
+
 function eventList(events: Event[], docs: ReadonlyMap<string, Doc>, full: boolean) {
   const timeline = node('ol', full ? 'timeline' : 'build-event-list')
   for (const event of events) {
@@ -763,6 +823,351 @@ export class BuildProgress {
     } else arrived()
   }
 
+  private readonly stageStates = new Map<string, StageLogState>()
+  private readonly historyState: StreamState = makeStreamState()
+
+  private stageLogState(stageName: string): StageLogState {
+    let state = this.stageStates.get(stageName)
+    if (!state) {
+      state = makeStageLogState()
+      this.stageStates.set(stageName, state)
+    }
+    return state
+  }
+
+  private captureScrollPositions(): void {
+    const stageViewport = this.panel.querySelector<HTMLElement>('.build-log-viewport')
+    const stageName = stageViewport?.dataset.stage
+    if (stageViewport && stageName) {
+      const state = this.stageStates.get(stageName)
+      if (state) state.scrollTop = stageViewport.scrollTop
+    }
+    const historyViewport = this.history.querySelector<HTMLElement>('.build-history-viewport')
+    if (historyViewport) this.historyState.scrollTop = historyViewport.scrollTop
+  }
+
+  private syncStream(state: StreamState, events: Event[], pageSize: number): { total: number; totalPages: number; slice: Event[] } {
+    const total = events.length
+    const totalPages = Math.max(1, Math.ceil(total / pageSize))
+    const last = events[events.length - 1]
+    const maxSeq = last ? last.seq : 0
+    if (total === 0) {
+      state.page = 1
+      state.pendingNew = 0
+      state.scrollTop = null
+    } else if (state.lastMaxSeq > 0 && maxSeq < state.lastMaxSeq) {
+      state.pendingNew = 0
+      if (!state.paused || state.page > totalPages) state.page = totalPages
+    } else if (state.lastMaxSeq > 0 && maxSeq > state.lastMaxSeq) {
+      const added = events.filter(item => item.seq > state.lastMaxSeq).length
+      if (state.paused && added > 0) state.pendingNew += added
+      else if (!state.paused) {
+        state.page = totalPages
+        state.pendingNew = 0
+      }
+    } else if (state.lastMaxSeq === 0 && !state.paused) {
+      state.page = totalPages
+    }
+    state.page = Math.min(Math.max(1, state.page), totalPages)
+    state.lastCount = total
+    state.lastMaxSeq = maxSeq
+    const start = (state.page - 1) * pageSize
+    return { total, totalPages, slice: events.slice(start, start + pageSize) }
+  }
+
+  private applyStreamScroll(viewport: HTMLElement | null, state: StreamState): void {
+    if (!viewport) return
+    if (state.paused) {
+      if (state.scrollTop !== null) viewport.scrollTop = state.scrollTop
+      return
+    }
+    if (viewport.scrollHeight > 0) {
+      viewport.scrollTop = viewport.scrollHeight
+      state.scrollTop = viewport.scrollTop
+    }
+  }
+
+  private attachStreamScroll(viewport: HTMLElement, state: StreamState, totalPages: number, onNotice: () => void): void {
+    viewport.addEventListener('scroll', () => {
+      state.scrollTop = viewport.scrollTop
+      const overflow = viewport.scrollHeight > viewport.clientHeight + 8
+      const gap = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop
+      if (overflow && gap > 24) {
+        if (!state.paused) {
+          state.paused = true
+          onNotice()
+        }
+      } else if (state.paused && state.page >= totalPages && (!overflow || gap <= 24)) {
+        state.paused = false
+        state.pendingNew = 0
+        onNotice()
+      }
+    })
+  }
+
+  private renderStageLog(
+    host: HTMLElement,
+    stageName: string,
+    stageTitle: string,
+    batchCards: BatchCardInfo[],
+    otherEvents: Event[],
+    badAttempts: ReadonlySet<string>,
+    emptyMessage: string,
+    syncBatchSelection: () => void,
+  ): void {
+    const state = this.stageLogState(stageName)
+    const seen = new Set<number>()
+    const allEvents: Event[] = []
+    for (const item of batchCards) {
+      for (const event of item.events) {
+        if (seen.has(event.seq)) continue
+        seen.add(event.seq)
+        allEvents.push(event)
+      }
+    }
+    for (const event of otherEvents) {
+      if (seen.has(event.seq)) continue
+      seen.add(event.seq)
+      allEvents.push(event)
+    }
+    allEvents.sort((left, right) => left.seq - right.seq)
+
+    const batchMap = new Map(batchCards.map(item => [item.batch, item]))
+    if (state.batch && state.batch !== STAGE_ONLY_BATCH && !batchMap.has(state.batch)) {
+      state.batch = ''
+      state.attempt = null
+      state.page = 1
+      state.paused = false
+      state.pendingNew = 0
+      state.scrollTop = null
+      state.lastCount = 0
+      state.lastMaxSeq = 0
+    } else if (state.batch === STAGE_ONLY_BATCH && !otherEvents.length) {
+      state.batch = ''
+      state.attempt = null
+    }
+
+    const rawScoped = state.batch === STAGE_ONLY_BATCH
+      ? otherEvents
+      : state.batch
+        ? (batchMap.get(state.batch)?.events ?? [])
+        : allEvents
+    const batchScoped = [...rawScoped].sort((left, right) => left.seq - right.seq)
+    const attemptNums = [...new Set(batchScoped.map(item => item.attempt).filter((num): num is number => num !== undefined))]
+      .sort((left, right) => left - right)
+    if (state.attempt !== null && !attemptNums.includes(state.attempt)) state.attempt = null
+
+    const attemptScoped = state.attempt === null
+      ? batchScoped
+      : batchScoped.filter(item => item.attempt === state.attempt)
+    const anomalyEvents = attemptScoped.filter(item => isAnomalyEvent(item, badAttempts))
+    const filtered = state.onlyErrors ? anomalyEvents : attemptScoped
+    const { total, totalPages, slice } = this.syncStream(state, filtered, LOG_PAGE_SIZE)
+
+    const rerender = () => {
+      this.renderStageLog(host, stageName, stageTitle, batchCards, otherEvents, badAttempts, emptyMessage, syncBatchSelection)
+    }
+    const resetFilter = () => {
+      state.page = 1
+      state.paused = false
+      state.pendingNew = 0
+      state.scrollTop = null
+      state.lastCount = 0
+      state.lastMaxSeq = 0
+    }
+
+    const filters = node('div', 'build-log-filters')
+    if (batchCards.length > 0) {
+      const batchSelect = document.createElement('select')
+      batchSelect.className = 'build-log-select'
+      batchSelect.setAttribute('aria-label', '按批次筛选')
+      const addOpt = (value: string, label: string) => {
+        const opt = document.createElement('option')
+        opt.value = value
+        opt.textContent = label
+        batchSelect.append(opt)
+      }
+      addOpt('', `全部批次（${allEvents.length}）`)
+      for (const item of batchCards) addOpt(item.batch, `批次 ${item.batch}（${item.events.length}）`)
+      if (otherEvents.length > 0) addOpt(STAGE_ONLY_BATCH, `阶段关联事件（${otherEvents.length}）`)
+      batchSelect.value = state.batch
+      batchSelect.addEventListener('change', () => {
+        state.batch = batchSelect.value
+        state.attempt = null
+        resetFilter()
+        rerender()
+      })
+      filters.append(batchSelect)
+    }
+    if (attemptNums.length > 0) {
+      const attemptSelect = document.createElement('select')
+      attemptSelect.className = 'build-log-select'
+      attemptSelect.setAttribute('aria-label', '按尝试筛选')
+      const allOpt = document.createElement('option')
+      allOpt.value = ''
+      allOpt.textContent = '全部尝试'
+      attemptSelect.append(allOpt)
+      for (const num of attemptNums) {
+        const opt = document.createElement('option')
+        opt.value = String(num)
+        opt.textContent = `第 ${num} 次尝试`
+        attemptSelect.append(opt)
+      }
+      attemptSelect.value = state.attempt === null ? '' : String(state.attempt)
+      attemptSelect.addEventListener('change', () => {
+        state.attempt = attemptSelect.value ? Number(attemptSelect.value) : null
+        resetFilter()
+        rerender()
+      })
+      filters.append(attemptSelect)
+    }
+    const errorBtn = button(`仅看异常（${anomalyEvents.length}）`, () => {
+      state.onlyErrors = !state.onlyErrors
+      resetFilter()
+      rerender()
+    }, state.onlyErrors ? 'build-filter-btn is-active' : 'build-filter-btn')
+    errorBtn.setAttribute('aria-pressed', state.onlyErrors ? 'true' : 'false')
+    filters.append(errorBtn)
+    if (state.batch || state.attempt !== null || state.onlyErrors) {
+      filters.append(button('重置筛选', () => {
+        state.batch = ''
+        state.attempt = null
+        state.onlyErrors = false
+        resetFilter()
+        rerender()
+      }, 'link'))
+    }
+
+    const notice = node('div', 'build-log-notice')
+    const updateNotice = () => {
+      if (!state.paused) {
+        notice.hidden = true
+        notice.classList.add('is-hidden')
+        notice.replaceChildren()
+        return
+      }
+      notice.hidden = false
+      notice.classList.remove('is-hidden')
+      notice.replaceChildren(
+        node('span', '', state.pendingNew > 0 ? `已暂停自动跟随 · 新增 ${state.pendingNew} 条记录` : '已暂停自动跟随（上翻或翻页中）'),
+        button('回最新', () => {
+          state.paused = false
+          state.pendingNew = 0
+          state.page = totalPages
+          state.scrollTop = null
+          rerender()
+        }, 'build-latest-btn'),
+      )
+    }
+    updateNotice()
+
+    const viewport = node('div', 'build-log-viewport')
+    viewport.dataset.stage = stageName
+    if (slice.length > 0) viewport.append(eventList(slice, this.documents, true))
+    else viewport.append(node('p', 'muted', allEvents.length === 0 ? emptyMessage : '当前筛选条件下暂无匹配记录。'))
+    this.attachStreamScroll(viewport, state, totalPages, updateNotice)
+
+    const head = node('div', 'build-log-head',
+      node('strong', '', batchCards.length > 0 ? `${stageTitle} · 共享记录区` : `${stageTitle} · 阶段记录`),
+      node('small', 'muted', `显示 ${total} / ${allEvents.length} 条${total > 0 && !state.paused ? ' · 自动跟随最新' : ''}`))
+
+    const section = node('section', 'build-log-panel', head, filters, notice, viewport)
+    if (total > 0) {
+      const prevBtn = button('上一页', () => {
+        if (state.page <= 1) return
+        state.page -= 1
+        state.paused = true
+        state.scrollTop = 0
+        rerender()
+      }, 'build-page-btn')
+      setDisabled(prevBtn, state.page <= 1)
+      const nextBtn = button('下一页', () => {
+        if (state.page >= totalPages) return
+        state.page += 1
+        state.paused = true
+        state.scrollTop = 0
+        rerender()
+      }, 'build-page-btn')
+      setDisabled(nextBtn, state.page >= totalPages)
+      section.append(node('div', 'build-log-pager',
+        prevBtn,
+        node('span', 'muted', `第 ${state.page} / ${totalPages} 页 · 共 ${total} 条`),
+        nextBtn,
+        (state.page < totalPages || state.paused) && button('回最新', () => {
+          state.paused = false
+          state.pendingNew = 0
+          state.page = totalPages
+          state.scrollTop = null
+          rerender()
+        }, 'build-latest-btn')))
+    }
+
+    host.replaceChildren(section)
+    syncBatchSelection()
+    this.applyStreamScroll(viewport, state)
+  }
+
+  private renderHistoryContent(history: HTMLDetailsElement, events: Event[]): void {
+    const state = this.historyState
+    const { total, totalPages, slice } = this.syncStream(state, events, HISTORY_PAGE_SIZE)
+    const rerender = () => this.renderHistoryContent(history, events)
+    const notice = node('div', 'build-log-notice')
+    const updateNotice = () => {
+      if (!state.paused) {
+        notice.hidden = true
+        notice.classList.add('is-hidden')
+        notice.replaceChildren()
+        return
+      }
+      notice.hidden = false
+      notice.classList.remove('is-hidden')
+      notice.replaceChildren(
+        node('span', '', state.pendingNew > 0 ? `已暂停自动跟随 · 新增 ${state.pendingNew} 条记录` : '已暂停自动跟随（上翻或翻页中）'),
+        button('回最新', () => {
+          state.paused = false
+          state.pendingNew = 0
+          state.page = totalPages
+          state.scrollTop = null
+          rerender()
+        }, 'build-latest-btn'),
+      )
+    }
+    updateNotice()
+    const viewport = node('div', 'build-history-viewport', eventList(slice, this.documents, true))
+    this.attachStreamScroll(viewport, state, totalPages, updateNotice)
+    const prevBtn = button('上一页', () => {
+      if (state.page <= 1) return
+      state.page -= 1
+      state.paused = true
+      state.scrollTop = 0
+      rerender()
+    }, 'build-page-btn')
+    setDisabled(prevBtn, state.page <= 1)
+    const nextBtn = button('下一页', () => {
+      if (state.page >= totalPages) return
+      state.page += 1
+      state.paused = true
+      state.scrollTop = 0
+      rerender()
+    }, 'build-page-btn')
+    setDisabled(nextBtn, state.page >= totalPages)
+    const pager = node('div', 'build-log-pager',
+      prevBtn,
+      node('span', 'muted', `第 ${state.page} / ${totalPages} 页 · 共 ${total} 条`),
+      nextBtn,
+      (state.page < totalPages || state.paused) && button('回最新', () => {
+        state.paused = false
+        state.pendingNew = 0
+        state.page = totalPages
+        state.scrollTop = null
+        rerender()
+      }, 'build-latest-btn'))
+    const existing = history.querySelector<HTMLElement>('.build-history-panel')
+    if (existing) existing.replaceChildren(notice, viewport, pager)
+    else history.append(node('div', 'build-history-panel', notice, viewport, pager))
+    this.applyStreamScroll(viewport, state)
+  }
+
   private renderDetails(frame: Frame, index: number, unchecked: boolean) {
     const stage = stages[index]
     if (!stage) return
@@ -792,9 +1197,14 @@ export class BuildProgress {
       open.setAttribute('aria-haspopup', 'dialog')
       content.push(open)
     }
+    this.captureScrollPositions()
     const hasSharedScope = shared || index === 0
-    const batches = trackedBatches(events)
+    const isBatchStage = index === 1 || index === 3
+    const batches = isBatchStage ? trackedBatches(events) : new Map<string, Map<number, Attempt>>()
     const seenAttempts = new Set<number>()
+    const badAttempts = new Set<string>()
+    const batchCards: BatchCardInfo[] = []
+    let onSelectBatch: (batch: string, attempt: number | null) => void = () => {}
     const byBatch = new Map<string, Event[]>()
     for (const event of events) {
       if (!event.batch) continue
@@ -810,37 +1220,121 @@ export class BuildProgress {
       const list = [...attempts.values()].sort((left, right) => left.number - right.number)
       const latest = list[list.length - 1]
       if (!latest) continue
-      const group = this.fold(JSON.stringify([stage.name, batch]), `批次 ${batch} · ${attemptState(latest, frame, stage.name)}`,
-        batches.size <= 4 && window.matchMedia('(min-width: 721px)').matches)
-      if (names.length) group.append(node('small', 'build-batch-sources', `本批资料 · ${names.join('、')}`))
+      const latestLabel = attemptState(latest, frame, stage.name)
+      const attemptRows = node('div', 'build-attempt-summary-list')
+      const attemptEventTotal = list.reduce((sum, item) => sum + item.events.length, 0)
+      const group = this.fold(JSON.stringify([stage.name, batch]), `批次 ${batch} · ${latestLabel} · ${list.length} 次尝试`,
+        batches.size <= 4 && isDesktopWide())
+      group.classList.add('build-batch-card')
+      group.dataset.batch = batch
+      const cardBody = node('div', 'build-batch-body')
+      if (names.length) {
+        const sources = node('div', 'build-batch-sources',
+          node('span', 'build-batch-sources-label', '本批资料：'),
+          node('span', 'build-batch-sources-text', names.join('、')))
+        sources.setAttribute('title', names.join('、'))
+        cardBody.append(sources)
+      }
+      cardBody.append(attemptRows, node('div', 'build-batch-actions',
+        button(`查看本批记录（${attemptEventTotal}）`, () => onSelectBatch(batch, null), 'build-batch-action')))
+      group.append(cardBody)
+      const batchInfo: BatchCardInfo = { batch, card: group, events: [], anomalies: 0 }
+      batchCards.push(batchInfo)
       for (const attempt of list) {
         attempt.events.forEach(event => seenAttempts.add(event.seq))
-        group.append(node('div', 'build-attempt', node('strong', '', `第 ${attempt.number} 次尝试 · ${attemptState(attempt, frame, stage.name)}`),
-          eventList(attempt.events, this.documents, false)))
+        const stateText = attemptState(attempt, frame, stage.name)
+        if (isErrorText(stateText)) badAttempts.add(`${batch}#${attempt.number}`)
+        const errCount = attempt.events.filter(event => isAnomalyEvent(event, badAttempts)).length
+        batchInfo.events.push(...attempt.events)
+        batchInfo.anomalies += errCount
+        if (errCount > 0) group.classList.add('has-anomaly')
+        const attemptNum = attempt.number
+        attemptRows.append(node('div', 'build-attempt-row',
+          node('span', 'build-attempt-meta', node('strong', '', `第 ${attemptNum} 次尝试`), ` · ${stateText} · ${attempt.events.length} 条`,
+            errCount > 0 && node('span', 'build-anomaly-pill', `异常 ${errCount}`)),
+          button('筛选记录', () => onSelectBatch(batch, attemptNum), 'link')))
+        const lastMsg = attempt.events[attempt.events.length - 1]?.message.trim()
+        if (lastMsg) {
+          const msgEl = node('div', 'build-attempt-msg', lastMsg)
+          msgEl.title = lastMsg
+          attemptRows.append(msgEl)
+        }
+        // 尝试日志改由下方共享限高记录区展示
       }
       grid.append(group)
     }
-    if (doc && !hasSharedScope) content.push(node('p', 'muted', '按事件中的资料编号定位批次。尝试状态和工具摘要适用于整个批次。'))
-    if (grid.childElementCount) content.push(grid)
+    const stageBody: HTMLElement[] = []
+    if (doc && !hasSharedScope) stageBody.push(node('p', 'muted', '按事件中的资料编号定位批次。尝试状态和工具摘要适用于整个批次。'))
+    if (grid.childElementCount) {
+      const anomalyBatches = batchCards.filter(item => item.anomalies > 0).length
+      const batchBar = node('div', 'build-batch-toolbar',
+        node('span', 'muted', `批次摘要 · 共 ${batchCards.length} 批${anomalyBatches > 0 ? ` · ${anomalyBatches} 批含异常` : ''}`),
+        node('div', 'build-batch-toolbar-actions',
+          button('全部展开', () => {
+            for (const item of batchCards) item.card.open = true
+            this.rememberGroups()
+          }, 'build-tool-btn'),
+          button('全部收起', () => {
+            for (const item of batchCards) item.card.open = false
+            this.rememberGroups()
+          }, 'build-tool-btn')))
+      stageBody.push(batchBar, grid)
+    }
 
     const other = events.filter(event =>
       !seenAttempts.has(event.seq) && (!doc || hasSharedScope || event.doc_ids.includes(doc.doc_id)))
-    if (other.length) content.push(eventList(other, this.documents, true))
-    if (!grid.childElementCount && !other.length) content.push(node('p', 'muted',
-      doc && !hasSharedScope && events.length ? '这份资料暂无可关联的阶段记录。' : '暂无此阶段的事件。'))
+    const logHost = node('div', 'build-log-host')
+    stageBody.push(logHost)
+    const stageCount = batchCards.reduce((sum, item) => sum + item.events.length, 0) + other.length
+    const stageFold = this.fold(JSON.stringify(['stage', stage.name]), `阶段详情 · ${stage.title}（${stageCount} 条记录）`, true)
+    stageFold.classList.add('build-stage-fold')
+    stageFold.append(...stageBody)
+    stageFold.addEventListener('toggle', () => {
+      if (stageFold.open) {
+        const viewport = logHost.querySelector<HTMLElement>('.build-log-viewport')
+        this.applyStreamScroll(viewport, this.stageLogState(stage.name))
+      }
+    })
+    content.push(stageFold)
+    const emptyStageMessage =
+      doc && !hasSharedScope && events.length ? '这份资料暂无可关联的阶段记录。' : '暂无此阶段的事件。'
     this.panel.replaceChildren(...content)
+    const syncBatchSelection = () => {
+      const activeBatch = this.stageLogState(stage.name).batch
+      for (const item of batchCards) item.card.classList?.toggle?.('is-selected', activeBatch === item.batch)
+    }
+    const renderLog = () => {
+      this.renderStageLog(logHost, stage.name, stage.title, batchCards, other, badAttempts, emptyStageMessage, syncBatchSelection)
+    }
+    onSelectBatch = (batch: string, attempt: number | null) => {
+      const state = this.stageLogState(stage.name)
+      state.batch = batch
+      state.attempt = attempt
+      state.paused = false
+      state.pendingNew = 0
+      state.scrollTop = null
+      state.lastCount = 0
+      state.lastMaxSeq = 0
+      state.page = 1
+      renderLog()
+    }
+    renderLog()
 
     if (!frame.events.length) this.history.replaceChildren(node('p', 'muted', '暂无运行事件。'))
     else {
       const history = this.fold('timeline', `运行记录 · 完整事件顺序（${frame.events.length} 条）`, false)
       const showEvents = () => {
-        if (history.open && !history.querySelector('.timeline')) {
-          history.append(eventList(frame.events, this.documents, true))
+        if (history.open) {
+          this.renderHistoryContent(history, frame.events)
         }
       }
       history.addEventListener('toggle', showEvents)
       showEvents()
       this.history.replaceChildren(history)
+      if (history.open) {
+        const viewport = history.querySelector<HTMLElement>('.build-history-viewport')
+        this.applyStreamScroll(viewport, this.historyState)
+      }
     }
     if (focused !== undefined) {
       const group = [...this.element.querySelectorAll<HTMLDetailsElement>('.build-event-group')]
