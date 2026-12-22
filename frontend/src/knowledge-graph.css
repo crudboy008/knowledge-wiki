@@ -1998,6 +1998,20 @@
   .kg-canvas-stage { min-height: 460px; }
 }
 @media (min-width: 901px) {
+  .kg-root .kg-stage .kg-canvas-wrap.kg-canvas-stage { min-height: 0; }
+}
+@media all {
+  .kg-root [data-kg-dense-local="1"] > g > path:not(.is-active):not(.is-selected),
+  .kg-root [data-kg-dense-local="1"] > g > line:not(.is-active):not(.is-selected),
+  .kg-root [data-kg-dense-local="1"] > g > g:not(.kg-node):not(.is-active):not(.is-selected) > path:not(.is-active):not(.is-selected),
+  .kg-root [data-kg-dense-local="1"] > g > g:not(.kg-node):not(.is-active):not(.is-selected) > line:not(.is-active):not(.is-selected) { opacity: 0.24; }
+  .kg-root .is-collided,
+  .kg-root .kg-node .kg-node-label.is-collided { opacity: 0; pointer-events: none; }
+  .kg-root .kg-node:hover .kg-node-label.is-collided,
+  .kg-root .kg-node:focus .kg-node-label.is-collided,
+  .kg-root .kg-node:focus-visible .kg-node-label.is-collided { opacity: 1; }
+}
+@media (min-width: 901px) {
   .kg-watermark-visible.kg-watermark-visible.kg-watermark-visible {
     width: auto;
     height: 72%;

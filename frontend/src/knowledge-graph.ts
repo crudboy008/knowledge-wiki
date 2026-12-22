@@ -2550,6 +2550,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     btn.append(swatch, label)
     btn.addEventListener('click', () => {
       state = toggleEdgeKindState(state, kind)
+      if (state.mode === 'local' && state.hops === 2) { renderAll(true); return }
       renderAll(false)
     })
     filterButtons.set(kind, btn)
@@ -2742,14 +2743,167 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
 
   let focusFitIds: string[] = []
 
+  const denseGenericEdgeLabeled = new WeakSet<object>()
+  function isDenseLocal2Mode(): boolean {
+    return state.mode === 'local' && state.hops === 2 && activePositions.size > 24
+  }
+  function allowDenseEdgeLabel(
+    boxes: object,
+    label: string,
+    isMerged: boolean,
+    isActive: boolean,
+  ): boolean {
+    if (!isDenseLocal2Mode()) return true
+    const trimmed = label.trim()
+    const isGeneric = trimmed === '页面关联' || trimmed === '关联页面' || trimmed === 'Page Link'
+    if (!isGeneric || isMerged) return true
+    if (!isActive || denseGenericEdgeLabeled.has(boxes)) return false
+    denseGenericEdgeLabeled.add(boxes)
+    return true
+  }
+
   function applyTransform(): void {
     viewportGroup.setAttribute(
       'transform',
       `translate(${viewTransform.x.toFixed(2)}, ${viewTransform.y.toFixed(2)}) scale(${viewTransform.scale.toFixed(4)})`,
     )
-    const invScale = 1 / Math.max(0.72, Math.min(1.8, viewTransform.scale))
+    const invScale = 1 / Math.max(isDenseLocal2Mode() ? 0.32 : 0.72, Math.min(1.8, viewTransform.scale))
     viewportGroup.style.setProperty('--kg-inv-scale', invScale.toFixed(4))
     zoomReadout.textContent = `${Math.round(viewTransform.scale * 100)}%`
+    const denseLocal2 = isDenseLocal2Mode()
+    viewportGroup.setAttribute('data-kg-dense-local', denseLocal2 ? '1' : '0')
+    if (!denseLocal2) {
+      for (const el of Array.from(viewportGroup.querySelectorAll('.is-collided'))) {
+        el.classList.remove('is-collided')
+      }
+      return
+    }
+    const wrapRect = canvasWrap.getBoundingClientRect()
+    if (wrapRect.width <= 0 || wrapRect.height <= 0) return
+    type Box = { left: number; top: number; right: number; bottom: number }
+    const obstacleRects: Box[] = []
+    const collectObstacles = (parent: Element): void => {
+      for (const child of Array.from(parent.children)) {
+        if (child.tagName.toLowerCase() === 'svg') continue
+        const cls = child.getAttribute('class') ?? ''
+        if (cls.includes('watermark')) continue
+        const r = child.getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) continue
+        if (r.width >= wrapRect.width * 0.85 || r.height >= wrapRect.height * 0.85) {
+          collectObstacles(child)
+        } else {
+          obstacleRects.push({
+            left: r.left - 4,
+            top: r.top - 4,
+            right: r.right + 4,
+            bottom: r.bottom + 4,
+          })
+        }
+      }
+    }
+    collectObstacles(canvasWrap)
+    const nodeEntries: Array<{
+      label: SVGTextElement
+      box: Box
+      priority: number
+      order: number
+      hidden: boolean
+    }> = []
+    let order = 0
+    for (const nodeEl of Array.from(canvasWrap.querySelectorAll<SVGGElement>('.kg-node'))) {
+      const label = nodeEl.querySelector<SVGTextElement>('.kg-node-label')
+      if (!label || label.classList.contains('is-hidden')) continue
+      const r = label.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) continue
+      const isFocus = nodeEl.querySelector('.kg-node-focus-orbit') !== null
+      const isSelected = nodeEl.classList.contains('is-selected')
+      const isNeighbor = nodeEl.classList.contains('is-neighbor')
+      const isDimmed = nodeEl.classList.contains('is-dimmed')
+      const priority = isFocus ? 0 : isSelected ? 1 : isNeighbor ? 2 : isDimmed ? 4 : 3
+      nodeEntries.push({
+        label,
+        box: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        priority,
+        order: order++,
+        hidden: false,
+      })
+    }
+    const edgeEntries: Array<{ target: Element; box: Box; hidden: boolean }> = []
+    for (const textEl of Array.from(viewportGroup.querySelectorAll<SVGTextElement>('text:not(.kg-node-label)'))) {
+      if (textEl.classList.contains('is-hidden')) continue
+      if (!(textEl.textContent?.trim() ?? '')) continue
+      const parent: Element | null = textEl.parentElement
+      const target: Element =
+        parent &&
+        parent !== viewportGroup &&
+        parent.tagName.toLowerCase() === 'g' &&
+        !parent.classList.contains('kg-node') &&
+        parent.children.length <= 2 &&
+        parent.querySelector('rect') !== null &&
+        parent.querySelectorAll('text').length === 1
+          ? parent
+          : textEl
+      const r = target.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) continue
+      edgeEntries.push({
+        target,
+        box: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        hidden: false,
+      })
+    }
+    const intersects = (a: Box, b: Box, pad: number): boolean =>
+      a.left - pad < b.right &&
+      a.right + pad > b.left &&
+      a.top - pad < b.bottom &&
+      a.bottom + pad > b.top
+    const placedBoxes: Box[] = []
+    const fits = (box: Box): boolean => {
+      if (
+        box.right <= wrapRect.left ||
+        box.left >= wrapRect.right ||
+        box.bottom <= wrapRect.top ||
+        box.top >= wrapRect.bottom
+      ) {
+        return false
+      }
+      for (const obs of obstacleRects) {
+        if (intersects(box, obs, 0)) return false
+      }
+      for (const placed of placedBoxes) {
+        if (intersects(box, placed, 3)) return false
+      }
+      return true
+    }
+    nodeEntries.sort((a, b) => a.priority - b.priority || a.order - b.order)
+    for (const entry of nodeEntries) {
+      if (entry.priority > 2) continue
+      if (fits(entry.box)) {
+        placedBoxes.push(entry.box)
+      } else {
+        entry.hidden = true
+      }
+    }
+    for (const entry of edgeEntries) {
+      if (fits(entry.box)) {
+        placedBoxes.push(entry.box)
+      } else {
+        entry.hidden = true
+      }
+    }
+    for (const entry of nodeEntries) {
+      if (entry.priority <= 2) continue
+      if (fits(entry.box)) {
+        placedBoxes.push(entry.box)
+      } else {
+        entry.hidden = true
+      }
+    }
+    for (const entry of nodeEntries) {
+      entry.label.classList.toggle('is-collided', entry.hidden)
+    }
+    for (const entry of edgeEntries) {
+      entry.target.classList.toggle('is-collided', entry.hidden)
+    }
   }
 
   function fitToView(): void {
@@ -2788,7 +2942,11 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       const pad = 88
       const spanX = Math.max(180, maxX - minX + pad * 2)
       const spanY = Math.max(160, maxY - minY + pad * 2)
-      scale = Math.max(0.32, Math.min(1.38, Math.min(width / spanX, height / spanY)))
+      const baseScale = Math.max(0.32, Math.min(1.38, Math.min(width / spanX, height / spanY)))
+      const safeW = Math.max(160, width - 128)
+      const safeH = Math.max(120, height - 136)
+      const safeScale = Math.min(safeW / Math.max(1, maxX - minX), safeH / Math.max(1, maxY - minY))
+      scale = state.mode === 'local' ? Math.max(0.16, Math.min(baseScale, safeScale)) : baseScale
     }
     const cx = (minX + maxX) / 2
     const cy = (minY + maxY) / 2
@@ -3063,7 +3221,10 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         card.append(createEl('div', 'kg-metric-meta', `生效时间：${detail.node.metric.effective}`))
       }
       if (detail.node.metric.definition) {
-        card.append(createEl('p', 'kg-metric-def', detail.node.metric.definition))
+        const metricDefText = detail.node.metric.definition.trim()
+        if (metricDefText) {
+          card.append(createEl('p', 'kg-metric-def', /^(?:口径|定义)\s*[：:]/.test(metricDefText) ? metricDefText : `定义：${metricDefText}`))
+        }
       }
       sec.append(card)
       detailPanel.append(sec)
@@ -3407,6 +3568,33 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       visibleEdges = localSub.edges
       localFocusId = localSub.focusId
       activePositions = computeLocalGraphLayout(localSub, BASE_WIDTH, BASE_HEIGHT, fullPositions)
+      if (isDenseLocal2Mode() && activePositions.size > 1) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+        for (const pos of activePositions.values()) {
+          if (pos.x < minX) minX = pos.x
+          if (pos.x > maxX) maxX = pos.x
+          if (pos.y < minY) minY = pos.y
+          if (pos.y > maxY) maxY = pos.y
+        }
+        const spanX = maxX - minX
+        const spanY = maxY - minY
+        if (spanX > 1 && spanY > 1) {
+          const svgRect = viewportGroup.closest('svg')?.getBoundingClientRect()
+          const availW = svgRect && svgRect.width > 0 ? svgRect.width : BASE_WIDTH
+          const availH = svgRect && svgRect.height > 0 ? svgRect.height : BASE_HEIGHT
+          const fitScaleY = Math.max(0.16, Math.min(1.38, availH / Math.max(160, spanY + 176), Math.max(120, availH - 136) / spanY))
+          const targetW = Math.max(240, availW - 240)
+          const spreadX = Math.min(1.8, Math.max(1, targetW / (fitScaleY * spanX)))
+          if (spreadX > 1.02) {
+            const cx = (minX + maxX) / 2
+            const spreadPositions = new Map(activePositions)
+            for (const [id, pos] of activePositions) {
+              spreadPositions.set(id, { ...pos, x: cx + (pos.x - cx) * spreadX })
+            }
+            activePositions = spreadPositions
+          }
+        }
+      }
       if (visibleEdges.length === 0) {
         statusBanner.hidden = false
         statusBanner.textContent = '当前筛选条件下无关联边'
@@ -3650,6 +3838,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         shortEdgeLabel.length > 0 &&
         !alreadyLabeled &&
         (renderItem.isMergedRelation || placedEdgeLabelBoxes.length < 10) &&
+        allowDenseEdgeLabel(placedEdgeLabelBoxes, shortEdgeLabel, Boolean(renderItem.isMergedRelation), isActive) &&
         (isActive || (state.mode === 'local' && !isDimmed))
       if (showEdgeLabel) {
         if (useDirectedLabelSlot) {
@@ -4175,6 +4364,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     },
     setEdgeFilter: (kind, enabled) => {
       state = { ...state, enabledEdges: { ...state.enabledEdges, [kind]: enabled } }
+      if (state.mode === 'local' && state.hops === 2) { renderAll(true); return }
       renderAll(false)
     },
     fitToView,
