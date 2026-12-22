@@ -1,5 +1,5 @@
 import { actionKey, api, ApiError } from './api/client'
-import type { Build, Library, ResumePreview, Run, RunDetail as ContractRunDetail } from './api/contracts'
+import type { Build, Library, PageLink, ResumePreview, Run, RunDetail as ContractRunDetail } from './api/contracts'
 type RunDetail = ContractRunDetail & { readonly latest_run_id?: string | null }
 import type { Doc } from './api/contracts'
 import { openSourceAppend } from './source-append'
@@ -1615,6 +1615,34 @@ export class Builds {
     return line
   }
 
+  /** 按已发布任务编号缓存同版知识页目录，避免构建报告反复拉取且绝不跨版本。 */
+  private runPagesCache = new Map<string, readonly PageLink[]>()
+  private runPagesInflight = new Map<string, Promise<readonly PageLink[]>>()
+
+  private loadRunPages(runId: string, docs: readonly Doc[]): Promise<readonly PageLink[]> {
+    const cached = this.runPagesCache.get(runId)
+    if (cached) return Promise.resolve(cached)
+    const inflight = this.runPagesInflight.get(runId)
+    if (inflight) return inflight
+    const docNames = new Map<string, string>()
+    for (const doc of docs) {
+      const id = doc.doc_id.trim().toLowerCase()
+      const clean = typeof reading.cleanDocumentName === 'function' ? reading.cleanDocumentName(doc.name) : doc.name.trim()
+      if (id && clean) docNames.set(id, clean)
+    }
+    const pending = api.pages(runId).then(rawPages => {
+      const formatted = typeof reading.formatKnowledgeDirectory === 'function'
+        ? reading.formatKnowledgeDirectory(rawPages, docNames)
+        : rawPages
+      this.runPagesCache.set(runId, formatted)
+      return formatted
+    }).finally(() => {
+      if (this.runPagesInflight.get(runId) === pending) this.runPagesInflight.delete(runId)
+    })
+    this.runPagesInflight.set(runId, pending)
+    return pending
+  }
+
   private render() {
     if (!this.target) return
     const id = this.selected
@@ -1814,10 +1842,11 @@ export class Builds {
                 showVerifyNotice(label, '加载指标页失败，未能核验对应原文引用。')
               }
             }
-            issueHost.append(issuePanel(items, docs, undefined, openPageLine))
+            const cachedPages = run.status === 'ready' ? this.runPagesCache.get(run.run_id) : undefined
+            issueHost.append(issuePanel(items, docs, cachedPages, openPageLine))
             report.append(issueHost)
-            if (run.status === 'ready' && items.length) {
-              api.pages(run.run_id).then((pages) => {
+            if (run.status === 'ready' && items.length && !cachedPages) {
+              this.loadRunPages(run.run_id, docs).then((pages) => {
                 if (!pages.length || !issueHost.isConnected || userInteracted) return
                 const hasInput = Array.from(issueHost.querySelectorAll('input, textarea')).some(
                   (el) => (el as HTMLInputElement | HTMLTextAreaElement).value.trim().length > 0,
@@ -1833,7 +1862,15 @@ export class Builds {
           }
           else if (title === '检查结果' && items.length) {
             const docs = detail.documents ?? []
-            report.append(node('h3', '', title), node('ul', '', ...items.map(item => checkListItem(item, docs))))
+            const cachedPages = run.status === 'ready' ? this.runPagesCache.get(run.run_id) : undefined
+            const checksList = node('ul', '', ...items.map(item => checkListItem(item, docs, cachedPages)))
+            report.append(node('h3', '', title), checksList)
+            if (run.status === 'ready' && !cachedPages) {
+              this.loadRunPages(run.run_id, docs).then((pages) => {
+                if (!pages.length || !checksList.isConnected || checksList.querySelector('details[open]') !== null) return
+                checksList.replaceChildren(...items.map(item => checkListItem(item, docs, pages)))
+              }).catch(() => {})
+            }
           } else if (items.length) report.append(node('h3', '', title), node('ul', '', ...items.map(item => node('li', '', item))))
         }
       } else report.append(node('p', 'muted', '暂无报告。'))

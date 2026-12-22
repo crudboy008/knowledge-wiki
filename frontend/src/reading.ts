@@ -1,30 +1,112 @@
 import { api } from './api/client'
 import type { Doc, Evidence, Gap, Page, PageLink, Text } from './api/contracts'
-import { button, dateTime, Dialog, externalLink, icon, loading, node, pressed, problem } from './dom'
-import { foldKnowledgeSections, groupBuildIssues, pageDescription, pagePreview, separateIndexLinks } from './knowledge-reading'
+import { button, dateTime, Dialog, externalLink, icon, loading, node, pressed, problem, resolveClickableKnowledgeLink, stripKnowledgePageIdWrapper } from './dom'
+import {
+  createKnowledgePageIndex,
+  foldKnowledgeSections,
+  groupBuildIssues,
+  isSafeChineseKnowledgeAlias,
+  pageDescription,
+  pagePreview,
+  parseKnowledgeLinkMarker,
+  replaceKnowledgeLinksInText,
+  resolveKnowledgeLinkDisplay,
+  separateIndexLinks,
+  toHalfwidthAscii as normalizeHalfwidthAscii,
+  WIKI_LINK_START_RE,
+  type KnowledgePageIndex,
+} from './knowledge-reading'
 import { markdown, type Reference } from './markdown'
 import { Pager } from './pager'; import './knowledge-graph.css'; import { mountKnowledgeGraphInReading } from './knowledge-graph'
+import type { ChatGapEntry, ChatGapsState, HistoricalVersionAccess, RunIssuesPayload } from './issue-browser'
 
 const DOC_FILE_PREFIX = /^\d{8}[0-9a-f]+doc-/i
+const SECONDARY_DOC_FILE_PREFIX = /^\d{8}[0-9a-f]+-@[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-/i
+const STACKED_FILE_EXT = /(?:\.(?:md|markdown|html?|xhtml|mhtml|pdf|docx?|xlsx?|pptx?|txt|csv|tsv|json|xml|ya?ml|rtf|rst|epub))+$/i
 const INTERNAL_ENDPOINT_ID = /^[a-z0-9_.\/#-][a-z0-9_.:\/#-]*$/i
 
-function resolveMetricTitle(rawTitle: string, pageLink: PageLink | undefined): string {
-  const cleaned = rawTitle.replace(DOC_FILE_PREFIX, '').trim()
-  if (cleaned) return cleaned
-  const fallback = pageLink?.title.replace(DOC_FILE_PREFIX, '').trim()
-  return fallback || '未命名指标'
+/** 将全角字母、数字、常见符号及全角空格统一为半角，用于内部页名规范化。 */
+export function toHalfwidthAscii(value: string): string {
+  return normalizeHalfwidthAscii(value)
+}
+
+/**
+ * 基于同版页面清单构造唯一页 ID 解析器。
+ * 支持全角/半角和带空格的内部页名，仅按同版唯一页 ID 命中；
+ * 同名目标 ID 失效或存在歧义时返回 null，绝不按标题回退误跳。
+ */
+export function createUniquePageIdResolver(
+  pages: readonly PageLink[],
+  resolveLink: (link: PageLink) => PageLink = link => link,
+): (targetRef: string) => PageLink | null {
+  const index = createKnowledgePageIndex(pages, resolveLink)
+  return (targetRef: string): PageLink | null => {
+    const result = index.resolve(targetRef)
+    return result.status === 'found' ? result.page : null
+  }
+}
+
+/** 统一清洗指标名称：去除机器文件前缀；空指标名绝不用文档或页面标题回退。 */
+export function resolveMetricTitle(rawTitle: string): string {
+  const trimmed = rawTitle.trim()
+  if (!trimmed) return '未命名指标'
+  const hasDocPrefix = DOC_FILE_PREFIX.test(trimmed) || SECONDARY_DOC_FILE_PREFIX.test(trimmed)
+  const stripped = trimmed
+    .replace(DOC_FILE_PREFIX, '')
+    .replace(SECONDARY_DOC_FILE_PREFIX, '')
+  const cleaned = (hasDocPrefix ? stripped.replace(STACKED_FILE_EXT, '') : stripped).trim()
+  return cleaned || '未命名指标'
+}
+
+/** 格式化指标数值，保留原始金额、单位与币种且不重复拼接。 */
+export function formatReadingMetricValue(metric: ReadingGraphMetric | undefined): string {
+  if (!metric) return '未注明'
+  const raw = metric.value.trim()
+  if (!raw) return '未注明'
+  const parts = [raw]
+  const unit = metric.unit?.trim()
+  if (unit && !raw.includes(unit)) parts.push(unit)
+  const currency = metric.currency?.trim()
+  if (currency && currency !== unit && !raw.includes(currency)) parts.push(currency)
+  return parts.join(' ')
+}
+
+function isMetricSummaryPageLink(link: PageLink | undefined): boolean {
+  if (!link) return false
+  return detectPageKind(link) === 'metrics' || classifyV2Category(link.category) === 'metric'
+}
+
+/** 解析非指标端点名称：去除机器文件前缀，禁止因文件前缀退化成指标汇总页名。 */
+function resolveNonMetricEndpointTitle(rawTitle: string, link: PageLink | undefined): string {
+  const trimmed = rawTitle.trim()
+  if (DOC_FILE_PREFIX.test(trimmed) || SECONDARY_DOC_FILE_PREFIX.test(trimmed)) {
+    const cleaned = cleanDocumentName(trimmed)
+    if (cleaned) return cleaned
+    if (link && !isMetricSummaryPageLink(link)) return link.title
+    return '未知对象'
+  }
+  if (trimmed) return trimmed
+  if (link && !isMetricSummaryPageLink(link)) return link.title
+  return '未知对象'
 }
 
 function resolveUnknownEndpointTitle(endpointId: string): string {
   const trimmed = endpointId.trim()
-  if (!trimmed || DOC_FILE_PREFIX.test(trimmed) || INTERNAL_ENDPOINT_ID.test(trimmed)) return '未知对象'
+  if (!trimmed || DOC_FILE_PREFIX.test(trimmed) || SECONDARY_DOC_FILE_PREFIX.test(trimmed) || INTERNAL_ENDPOINT_ID.test(trimmed)) return '未知对象'
   return trimmed
 }
 
 export type V2CategoryKind = 'metric' | 'relation' | 'entity'
 
+/** 跨组图谱聚焦事件负载：实体传同版 pageId，关系传原 edge.id。 */
+export type WikiFocusRecordDetail =
+  | { kind: 'entity'; pageId: string }
+  | { kind: 'relation'; edgeId: string }
+
 export interface ReadingGraphMetric {
   value: string
+  unit?: string
+  currency?: string
   definition?: string
   period?: string
 }
@@ -70,6 +152,8 @@ export interface MetricTableRow {
 
 export interface RelationTableRow {
   key: string
+  /** 图谱原始关系边编号，缺失时不猜测构造。 */
+  edgeId?: string
   sourceTitle: string
   sourcePageId?: string
   sourceLink?: PageLink
@@ -167,6 +251,7 @@ function formatBuildIssueBodyText(
   text: string,
   relatedLinks: readonly PageLink[],
   docNames?: ReadonlyMap<string, string> | ReadonlyMap<string, string | undefined> | Readonly<Record<string, string | undefined>>,
+  protectedTitles?: readonly string[],
 ): string {
   if (!text.trim()) return text
 
@@ -176,6 +261,7 @@ function formatBuildIssueBodyText(
     isMetric: boolean
     priority: number
     requireBoundary: boolean
+    isProtected?: boolean
   }
 
   const byMatch = new Map<string, IssueTermEntry>()
@@ -238,6 +324,26 @@ function formatBuildIssueBodyText(
     }
   }
 
+  const protectedBracketStarts: string[] = []
+  if (protectedTitles && protectedTitles.length > 0) {
+    for (const rawProtected of protectedTitles) {
+      const exact = rawProtected.trim()
+      if (!exact) continue
+      byMatch.set(exact, {
+        match: exact,
+        replacement: exact,
+        isMetric: false,
+        priority: 4,
+        requireBoundary: false,
+        isProtected: true,
+      })
+      if (exact.startsWith('「') || exact.startsWith('『') || exact.startsWith('《')) {
+        protectedBracketStarts.push(exact)
+      }
+    }
+    protectedBracketStarts.sort((a, b) => b.length - a.length)
+  }
+
   if (byMatch.size === 0) return text
 
   const candidates = Array.from(byMatch.values()).sort((a, b) => {
@@ -257,6 +363,12 @@ function formatBuildIssueBodyText(
     const ch = text.charAt(i)
     const closeBracket = openToClose[ch]
     if (closeBracket) {
+      const protectedHit = protectedBracketStarts.find(pt => text.startsWith(pt, i))
+      if (protectedHit) {
+        out += protectedHit
+        i += protectedHit.length
+        continue
+      }
       const closeIdx = text.indexOf(closeBracket, i + 1)
       if (closeIdx !== -1) {
         out += text.slice(i, closeIdx + 1)
@@ -269,32 +381,36 @@ function formatBuildIssueBodyText(
     let matched: IssueTermEntry | undefined
     let step = 0
 
-    if (prevChar !== '「' && prevChar !== '『' && prevChar !== '《') {
-      for (const candidate of candidates) {
-        if (!text.startsWith(candidate.match, i)) continue
-        let endIdx = i + candidate.match.length
-        if (
-          candidate.isMetric &&
-          (text.startsWith('·指标', endIdx) || text.startsWith('・指标', endIdx))
-        ) {
-          endIdx += 3
-        }
-        const nextChar = endIdx < text.length ? text.charAt(endIdx) : ''
-        if (nextChar === '」' || nextChar === '』' || nextChar === '》') continue
-        const firstCh = candidate.match.charAt(0)
-        const lastCh = text.charAt(endIdx - 1)
-        if (isBuildIssueAsciiWordChar(firstCh) && isBuildIssueAsciiWordChar(prevChar)) continue
-        if (isBuildIssueAsciiWordChar(lastCh) && isBuildIssueAsciiWordChar(nextChar)) continue
-        if (
-          candidate.requireBoundary &&
-          (!isBuildIssueBoundaryChar(prevChar) || !isBuildIssueBoundaryChar(nextChar))
-        ) {
-          continue
-        }
+    for (const candidate of candidates) {
+      if (!text.startsWith(candidate.match, i)) continue
+      if (candidate.isProtected) {
         matched = candidate
-        step = endIdx - i
+        step = candidate.match.length
         break
       }
+      if (prevChar === '「' || prevChar === '『' || prevChar === '《') continue
+      let endIdx = i + candidate.match.length
+      if (
+        candidate.isMetric &&
+        (text.startsWith('·指标', endIdx) || text.startsWith('・指标', endIdx))
+      ) {
+        endIdx += 3
+      }
+      const nextChar = endIdx < text.length ? text.charAt(endIdx) : ''
+      if (nextChar === '」' || nextChar === '』' || nextChar === '》') continue
+      const firstCh = candidate.match.charAt(0)
+      const lastCh = text.charAt(endIdx - 1)
+      if (isBuildIssueAsciiWordChar(firstCh) && isBuildIssueAsciiWordChar(prevChar)) continue
+      if (isBuildIssueAsciiWordChar(lastCh) && isBuildIssueAsciiWordChar(nextChar)) continue
+      if (
+        candidate.requireBoundary &&
+        (!isBuildIssueBoundaryChar(prevChar) || !isBuildIssueBoundaryChar(nextChar))
+      ) {
+        continue
+      }
+      matched = candidate
+      step = endIdx - i
+      break
     }
 
     if (matched) {
@@ -318,6 +434,7 @@ export interface ParsedBuildIssue {
 
 export interface V2TableCallbacks {
   focusMetric?: (metricId: string) => void
+  focusRecord?: (detail: WikiFocusRecordDetail) => void
   openPage: (pageId: string) => void
   openCitations: (citationIds: readonly string[]) => void
   docNames: ReadonlyMap<string, string>
@@ -327,7 +444,6 @@ export interface V2TableCallbacks {
 const GENERIC_ENTITY_TYPES = new Set([
   'entity', '实体', 'page', 'node', 'unknown', 'other', '未知', '未分类', '待确认', 'none', 'null',
 ])
-const ENTITY_TYPE_EVIDENCE_RE = /(?:^|[；;。\n|]\s*)(?:实体)?(?:类型|类别)\s*[:：]\s*([^\s，,。；;|\n]{1,16})/
 const ISSUE_FOUND_RE = /^(?:[-*+]\s+|#{1,6}\s+)?(?:\*\*)?(?:已查到|已有说明|当前说明|已知信息|已知|现状|背景|当前发现|已确认|说明)(?:\*\*)?\s*[:：]?\s*(.*)$/
 const ISSUE_MISSING_RE = /^(?:[-*+]\s+|#{1,6}\s+)?(?:\*\*)?(?:仍需补充|待补充|待补|待确认|待核实|需补充|需确认|缺失信息|缺失|缺口|未明确|建议补充)(?:\*\*)?\s*[:：]?\s*(.*)$/
 const ISSUE_RELATED_RE = /^(?:[-*+]\s+|#{1,6}\s+)?(?:\*\*)?(?:相关知识|相关页面|相关文档|相关条目|关联知识|关联页面|相关)(?:\*\*)?\s*[:：]?\s*(.*)$/
@@ -377,7 +493,7 @@ export function classifyV2Category(rawCategory: string): V2CategoryKind | null {
 
 const normalizeEntityTypeLabel = (value: unknown): string | undefined => {
   const text = readText(value)
-  if (!text || text.length > 24) return undefined
+  if (!text) return undefined
   if (GENERIC_ENTITY_TYPES.has(text.toLowerCase())) return undefined
   return text
 }
@@ -385,9 +501,9 @@ const normalizeEntityTypeLabel = (value: unknown): string | undefined => {
 const entityTypeTone = (label: string): EntityTypeEvidence['tone'] => {
   if (/机构|组织|企业|公司|部门|单位|主体/.test(label)) return 'blue'
   if (/产品|服务|项目|活动|方案/.test(label)) return 'teal'
-  if (/政策|规则|制度|条款|标准/.test(label)) return 'amber'
+  if (/政策|规则|制度|条款|标准|合同|文档/.test(label)) return 'amber'
   if (/人员|角色|用户|人群|对象/.test(label)) return 'plum'
-  if (/地点|区域|地区|渠道|平台/.test(label)) return 'sage'
+  if (/地点|区域|地区|渠道|平台|系统/.test(label)) return 'sage'
   const palette: readonly EntityTypeEvidence['tone'][] = ['teal', 'amber', 'blue', 'plum', 'sage']
   let sum = 0
   for (let i = 0; i < label.length; i += 1) sum += label.charCodeAt(i)
@@ -402,28 +518,33 @@ export function normalizeReadingGraph(raw: unknown): ReadingGraphPayload | null 
     for (const rawNode of raw.nodes) {
       if (!isRecord(rawNode)) continue
       const id = readText(rawNode.id)
-      const title = readText(rawNode.title)
-      if (!id || !title) continue
       const kind = (readText(rawNode.kind) ?? '').toLowerCase()
+      const rawTitleText = readText(rawNode.title)
+      // 指标节点即使原标题为空也保留，交由 resolveMetricTitle 统一展示“未命名指标”，不丢弃或误回退到页名。
+      if (!id || (kind !== 'metric' && !rawTitleText)) continue
+      const title = rawTitleText ?? ''
       const pageId = readText(rawNode.page_id)
       const citationIds = readUniqueStrings(rawNode.citation_ids)
       let metric: ReadingGraphMetric | undefined
       if (isRecord(rawNode.metric)) {
         const value = readScalarText(rawNode.metric.value)
         if (value !== undefined) {
+          const unit = readText(rawNode.metric.unit)
+          const currency = readText(rawNode.metric.currency)
           const definition = readText(rawNode.metric.definition)
           const period = readText(rawNode.metric.period)
           metric = {
             value,
+            ...(unit !== undefined ? { unit } : {}),
+            ...(currency !== undefined ? { currency } : {}),
             ...(definition !== undefined ? { definition } : {}),
             ...(period !== undefined ? { period } : {}),
           }
         }
       }
       const entityObj = isRecord(rawNode.entity) ? rawNode.entity : undefined
-      const entityType = normalizeEntityTypeLabel(
-        rawNode.entity_type ?? rawNode.entityType ?? rawNode.subtype ?? entityObj?.type ?? entityObj?.category ?? entityObj?.kind,
-      )
+      // 实体类型只认后端透传的页首登记字段 graph.nodes.entity_type，不回退 subtype/category/entity.*。
+      const entityType = normalizeEntityTypeLabel(rawNode.entity_type)
       const description = readText(rawNode.description) ?? readText(entityObj?.description)
       nodes.push({
         id,
@@ -504,28 +625,27 @@ export function resolveCitationLabel(citationId: string, docNames: ReadonlyMap<s
   return prefix ? docNames.get(prefix) : undefined
 }
 
+const UNKNOWN_VALIDITY_START_RE = /^(?:未载明|未知|未明确|未约定|未提及|不详|待定|待确认|无|暂无|unknown|n\/a|none|null|-+|—+)$/i
+
 export function formatValidityPeriod(validFrom?: string, validTo?: string): string {
   const from = validFrom?.trim() ?? ''
   const to = validTo?.trim() ?? ''
+  const unknownStart = from.length > 0 && UNKNOWN_VALIDITY_START_RE.test(from)
   if (to.toLowerCase() === 'open') {
+    if (unknownStart) return '起始日期未载明，未设截止日期'
     return from && from !== '未注明' ? `${from}起，未设截止日期` : '未设截止日期'
   }
-  if (validFrom && validTo) return `${validFrom} 至 ${validTo}`
-  if (validFrom) return `${validFrom} 起`
-  if (validTo) return `至 ${validTo}`
+  if (from && to) return unknownStart ? `起始日期未载明，至 ${to}` : `${from} 至 ${to}`
+  if (from) return unknownStart ? '起始日期未载明' : `${from} 起`
+  if (to) return `至 ${to}`
   return '未注明'
 }
 
-export function extractEntityTypeEvidence(page: PageLink, graphNode?: ReadingGraphNode): EntityTypeEvidence {
+export function extractEntityTypeEvidence(_page: PageLink, graphNode?: ReadingGraphNode): EntityTypeEvidence {
+  // 只认页首真实登记的 graph.nodes.entity_type，绝不从 description/snippet 正文提取或推测。
   const fromGraph = normalizeEntityTypeLabel(graphNode?.entityType)
   if (fromGraph) return { label: fromGraph, confirmed: true, tone: entityTypeTone(fromGraph) }
-  for (const text of [page.description, page.snippet]) {
-    if (!text) continue
-    const match = ENTITY_TYPE_EVIDENCE_RE.exec(text)
-    const matched = normalizeEntityTypeLabel(match?.[1])
-    if (matched) return { label: matched, confirmed: true, tone: entityTypeTone(matched) }
-  }
-  return { label: '待确认', confirmed: false, tone: 'pending' }
+  return { label: '未分类', confirmed: false, tone: 'pending' }
 }
 
 export function buildMetricRows(
@@ -534,6 +654,7 @@ export function buildMetricRows(
   resolveLink: (link: PageLink) => PageLink,
   directoryById: ReadonlyMap<string, PageLink>,
 ): { rows: MetricTableRow[]; unmatchedPages: PageLink[] } {
+  const pageIndex = createKnowledgePageIndex(Array.from(directoryById.values()), resolveLink)
   const seenIds = new Set<string>()
   const matchedPageIds = new Set<string>()
   const rows: MetricTableRow[] = []
@@ -541,16 +662,19 @@ export function buildMetricRows(
     if (item.kind !== 'metric') continue
     if (seenIds.has(item.id)) continue
     seenIds.add(item.id)
-    const pageId = item.page_id
+    const rawPageId = item.page_id
+    const rawLink = rawPageId ? directoryById.get(rawPageId) : undefined
+    // 仅当目标页在同版目录有效（或目录未提供）时允许跳转，避免失效目标 ID 误跳。
+    const pageId = rawLink ? rawPageId : (directoryById.size === 0 ? rawPageId : undefined)
     if (pageId) matchedPageIds.add(pageId)
-    const rawLink = pageId ? directoryById.get(pageId) : undefined
     const pageLink = rawLink ? resolveLink(rawLink) : undefined
-    const title = resolveMetricTitle(item.title, pageLink)
-    const definition = item.metric?.definition
+    const title = replaceKnowledgeLinksInText(resolveMetricTitle(item.title), pageIndex)
+    const rawDef = item.metric?.definition
+    const definition = rawDef !== undefined ? replaceKnowledgeLinksInText(rawDef, pageIndex) : undefined
     rows.push({
       id: item.id,
       title,
-      value: item.metric?.value ?? '未注明',
+      value: formatReadingMetricValue(item.metric),
       period: item.metric?.period ?? '未注明',
       citationIds: item.citation_ids,
       ...(definition !== undefined ? { definition } : {}),
@@ -568,6 +692,7 @@ export function buildRelationRows(
   resolveLink: (link: PageLink) => PageLink,
   directoryById: ReadonlyMap<string, PageLink>,
 ): { rows: RelationTableRow[]; unmatchedPages: PageLink[] } {
+  const pageIndex = createKnowledgePageIndex(Array.from(directoryById.values()), resolveLink)
   const nodeById = new Map<string, ReadingGraphNode>()
   for (const item of graph.nodes) nodeById.set(item.id, item)
   const seenEdgeIds = new Set<string>()
@@ -577,13 +702,20 @@ export function buildRelationRows(
     const graphNode = nodeById.get(endpointId)
     const candidatePageId = graphNode?.page_id ?? (directoryById.has(endpointId) ? endpointId : undefined)
     const rawLink = candidatePageId ? directoryById.get(candidatePageId) : undefined
-    const link = rawLink ? resolveLink(rawLink) : undefined
-    const title = graphNode
-      ? (graphNode.kind === 'metric' ? resolveMetricTitle(graphNode.title, link) : (DOC_FILE_PREFIX.test(graphNode.title) && link ? link.title : graphNode.title))
+    const indexedLookup = !rawLink ? pageIndex.resolve(graphNode?.page_id ?? endpointId) : null
+    const verifiedPageId = rawLink
+      ? candidatePageId
+      : (indexedLookup?.status === 'found' ? indexedLookup.page.page_id : (directoryById.size === 0 ? candidatePageId : undefined))
+    const link = rawLink ? resolveLink(rawLink) : (indexedLookup?.status === 'found' ? indexedLookup.page : undefined)
+    const rawTitle = graphNode
+      ? (graphNode.kind === 'metric'
+        ? resolveMetricTitle(graphNode.title)
+        : resolveNonMetricEndpointTitle(graphNode.title, link))
       : (link?.title ?? resolveUnknownEndpointTitle(endpointId))
+    const title = replaceKnowledgeLinksInText(rawTitle, pageIndex)
     return {
       title,
-      ...(candidatePageId !== undefined ? { pageId: candidatePageId } : {}),
+      ...(verifiedPageId !== undefined ? { pageId: verifiedPageId } : {}),
       ...(link !== undefined ? { link } : {}),
     }
   }
@@ -596,16 +728,18 @@ export function buildRelationRows(
     }
     const source = resolveEndpoint(edge.source)
     const target = resolveEndpoint(edge.target)
-    const pageId = edge.page_id
+    const rawPageId = edge.page_id
+    const rawLink = rawPageId ? directoryById.get(rawPageId) : undefined
+    const pageId = rawLink ? rawPageId : (directoryById.size === 0 ? rawPageId : undefined)
     if (pageId) matchedPageIds.add(pageId)
-    const rawLink = pageId ? directoryById.get(pageId) : undefined
     const pageLink = rawLink ? resolveLink(rawLink) : undefined
     rows.push({
       key: edge.id ?? `${index}:${edge.source}:${edge.label}:${edge.target}`,
+      ...(edge.id !== undefined ? { edgeId: edge.id } : {}),
       sourceTitle: source.title,
       ...(source.pageId !== undefined ? { sourcePageId: source.pageId } : {}),
       ...(source.link !== undefined ? { sourceLink: source.link } : {}),
-      label: edge.label,
+      label: replaceKnowledgeLinksInText(edge.label, pageIndex),
       targetTitle: target.title,
       ...(target.pageId !== undefined ? { targetPageId: target.pageId } : {}),
       ...(target.link !== undefined ? { targetLink: target.link } : {}),
@@ -624,13 +758,21 @@ export function buildEntityRows(
   graph: ReadingGraphPayload | null,
   resolveLink: (link: PageLink) => PageLink,
 ): EntityTableRow[] {
+  const pageIndex = createKnowledgePageIndex(pages, resolveLink)
   const entityNodeByPageId = new Map<string, ReadingGraphNode>()
   const citationsByPageId = new Map<string, string[]>()
   if (graph) {
     for (const item of graph.nodes) {
       if (!item.page_id) continue
-      if (item.kind !== 'metric' && !entityNodeByPageId.has(item.page_id)) {
-        entityNodeByPageId.set(item.page_id, item)
+      if (item.kind !== 'metric') {
+        const prev = entityNodeByPageId.get(item.page_id)
+        if (
+          !prev ||
+          (prev.kind !== 'entity' && item.kind === 'entity') ||
+          (prev.kind === item.kind && !prev.entityType && item.entityType)
+        ) {
+          entityNodeByPageId.set(item.page_id, item)
+        }
       }
       if (item.citation_ids.length > 0) {
         const existing = citationsByPageId.get(item.page_id) ?? []
@@ -649,7 +791,8 @@ export function buildEntityRows(
     const page = resolveLink(rawPage)
     const graphNode = entityNodeByPageId.get(page.page_id)
     const typeInfo = extractEntityTypeEvidence(page, graphNode)
-    const description = pageDescription(page) ?? graphNode?.description
+    const rawDesc = pageDescription(page) ?? graphNode?.description
+    const description = rawDesc !== undefined ? replaceKnowledgeLinksInText(rawDesc, pageIndex) : undefined
     const citationIds = citationsByPageId.get(page.page_id) ?? []
     return {
       page,
@@ -695,9 +838,11 @@ export function parseBuildIssueCard(
   rawMarkdown: string,
   resolveTarget?: (target: string, label?: string) => PageLink | null,
   docNames?: ReadonlyMap<string, string> | ReadonlyMap<string, string | undefined> | Readonly<Record<string, string | undefined>>,
+  resolveDisplayTarget?: (target: string, label?: string) => PageLink | null,
 ): ParsedBuildIssue {
   const relatedLinks: PageLink[] = []
   const seenPageIds = new Set<string>()
+  const resolveDisplay = resolveDisplayTarget ?? resolveTarget
   const collectLink = (target: string, label?: string) => {
     if (!resolveTarget) return
     const resolved = resolveTarget(target, label)
@@ -725,13 +870,27 @@ export function parseBuildIssueCard(
   let title = ''
   const fmMatch = /^\uFEFF?\s*---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(rawMarkdown)
   if (fmMatch) {
-    return parseBuildIssueCard(rawMarkdown.slice(fmMatch[0].length), resolveTarget, docNames)
+    return parseBuildIssueCard(rawMarkdown.slice(fmMatch[0].length), resolveTarget, docNames, resolveDisplayTarget)
+  }
+  // 严格信任唯一解析器的结果（含歧义拒绝返回的 null），严禁压空格后再次尝试精确命中绕开歧义。
+  const resolveTargetStrict = (rawTarget: string, rawLabel?: string): PageLink | null => {
+    if (!resolveTarget) return null
+    const trimmed = rawTarget.trim()
+    if (!trimmed) return null
+    return resolveTarget(trimmed, rawLabel)
+  }
+  const resolveDisplayStrict = (rawTarget: string, rawLabel?: string): PageLink | null => {
+    if (!resolveDisplay) return null
+    const trimmed = rawTarget.trim()
+    if (!trimmed) return null
+    return resolveDisplay(trimmed, rawLabel)
   }
   const isInternalToken = (value: string): boolean => {
     const trimmed = value.trim()
     if (!trimmed) return true
     if (/[\u4e00-\u9fff]/.test(trimmed)) return false
-    return /^[A-Za-z0-9_./:#-]+$/.test(trimmed)
+    const half = toHalfwidthAscii(trimmed).trim()
+    return /^[A-Za-z0-9_./:#\s-]+$/.test(half)
   }
   const ISSUE_TECH_FILE_PREFIX_RE = /^(?:(?:b|d|c|p|doc|batch|chunk|seg|part|file|item|src|raw)[-_]?\d+(?:[-_](?:c|p|s|chunk|seg|part)[-_]?\d+)*[-_]+|[0-9a-f]{8,}[-_]+|\d{10,}[-_]+)+/i
   const ISSUE_STACKED_EXT_RE = /(?:\.(?:md|markdown|txt|pdf|docx?|xlsx?|pptx?|csv|json|html?|rtf|odt|ods|odp))+$/i
@@ -779,18 +938,22 @@ export function parseBuildIssueCard(
     if (!cleaned || isInternalToken(cleaned)) return null
     return cleaned
   }
-  const resolveIssueWikiLinks = (value: string): string => {
+  const protectedIssueTitles = new Set<string>()
+  const resolveIssueWikiLinks = (value: string, protectTitle?: (title: string) => string): string => {
     const withWiki = value.replace(
       /(?:\[|［)\s*(?:\[|［)\s*([^\]］|｜\n]+?)(?:\s*(?:\||｜)\s*([^\]］\n]+?))?\s*(?:\]|］)\s*(?:\]|］)/g,
       (_match: string, rawTarget: string, rawLabel?: string) => {
         const target = (rawTarget ?? '').trim()
         const label = (rawLabel ?? '').trim()
-        const resolved = target ? (resolveTarget?.(target, label || undefined) ?? null) : null
-        if (resolved?.title?.trim()) return resolved.title.trim()
-        const docName = target ? lookupDocName(target) : null
+        const resolved = target ? resolveDisplayStrict(target, label || undefined) : null
+        if (resolved?.title?.trim()) {
+          const resolvedTitle = resolved.title.trim()
+          return protectTitle && /[\u4e00-\u9fff]/.test(resolvedTitle) ? protectTitle(resolvedTitle) : resolvedTitle
+        }
+        const docName = target ? lookupDocName(toHalfwidthAscii(target).replace(/\s+/g, '')) : null
         if (docName) return docName
-        if (label && !isInternalToken(label)) return label
-        if (target && !isInternalToken(target)) return target
+        if (label && isSafeChineseKnowledgeAlias(label, target)) return label
+        if (target && isSafeChineseKnowledgeAlias(target)) return target
         return '相关知识页'
       },
     )
@@ -800,11 +963,11 @@ export function parseBuildIssueCard(
         if (bang === '!') return ''
         const label = (rawLabel ?? '').trim()
         const target = (rawTarget ?? '').trim()
-        const resolved = target ? (resolveTarget?.(target, label || undefined) ?? null) : null
+        const resolved = target ? resolveDisplayStrict(target, label || undefined) : null
         if (resolved?.title?.trim()) return resolved.title.trim()
-        const docName = target ? lookupDocName(target) : null
+        const docName = target ? lookupDocName(toHalfwidthAscii(target).replace(/\s+/g, '')) : null
         if (docName) return docName
-        if (label && !isInternalToken(label)) return label
+        if (label && isSafeChineseKnowledgeAlias(label, target)) return label
         return /^https?:\/\//i.test(target) ? match : '相关资料'
       },
     )
@@ -817,14 +980,14 @@ export function parseBuildIssueCard(
         const scheme = rawScheme.toLowerCase()
         const ref = rawRef.trim()
         if (scheme === 'page') {
-          const resolved = resolveTarget?.(ref) ?? null
+          const resolved = resolveDisplayStrict(ref)
           if (resolved?.title?.trim()) return resolved.title.trim()
           return '相关知识页'
         }
         if (scheme === 'batch') return '资料批次'
         const docName = lookupDocName(ref)
         if (docName) return docName
-        const resolved = resolveTarget?.(ref) ?? null
+        const resolved = resolveDisplayStrict(ref)
         if (resolved?.title?.trim()) return resolved.title.trim()
         return scheme === 'chunk' ? '原文片段' : '相关资料'
       },
@@ -834,7 +997,7 @@ export function parseBuildIssueCard(
       (rawPath: string) => {
         const normalized = rawPath.replace(/\\/g, '/')
         if (/^pages?\//i.test(normalized)) {
-          const resolved = resolveTarget?.(normalized) ?? null
+          const resolved = resolveDisplayStrict(normalized)
           if (resolved?.title?.trim()) return resolved.title.trim()
           return '相关知识页'
         }
@@ -867,7 +1030,7 @@ export function parseBuildIssueCard(
     cleaned = cleaned.replace(
       /(?<![A-Za-z0-9_:/\\])([A-Za-z0-9][A-Za-z0-9_-]*(?:\.(?:md|markdown|txt|pdf|docx?|xlsx?|pptx?|csv|json|html?|rtf|odt|ods|odp))+)(?![A-Za-z0-9_])/gi,
       (rawFile: string) => {
-        const resolved = resolveTarget?.(rawFile) ?? null
+        const resolved = resolveDisplayStrict(rawFile)
         if (resolved?.title?.trim()) return resolved.title.trim()
         const docIdMatch = /^((?:doc|document)[-_]?\d+|d0\d{2,})(?:[-_.]|$)/i.exec(rawFile)
         if (docIdMatch?.[1]) {
@@ -888,14 +1051,15 @@ export function parseBuildIssueCard(
       '',
     )
     cleaned = cleaned.replace(
-      /(?<![A-Za-z0-9_:/\\-])[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+(?![A-Za-z0-9_:/\\-])/gi,
+      /(?<![A-Za-z0-9Ａ-Ｚａ-ｚ０-９_:/\\-])[A-Za-zＡ-Ｚａ-ｚ][A-Za-z0-9Ａ-Ｚａ-ｚ０-９]*(?:\s*[-_－＿]\s*[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+)+(?![A-Za-z0-9Ａ-Ｚａ-ｚ０-９_:/\\-])/g,
       (slug: string) => {
-        const resolved = resolveTarget?.(slug) ?? null
+        const resolved = resolveDisplayStrict(slug)
         if (resolved?.title?.trim()) return resolved.title.trim()
-        const docName = lookupDocName(slug)
+        const normalizedSlug = toHalfwidthAscii(slug).replace(/\s*([-_])\s*/g, '$1')
+        const docName = lookupDocName(normalizedSlug)
         if (docName) return docName
-        if (/^(?:(?:doc|document)[-_]?\d+|d\d+)[-_](?:c|chunk|p|s)\d+$/i.test(slug)) return slug
-        if (/[-_](?:d0\d{2,}|b0\d{2,}|c0\d{2,})$/i.test(slug)) return '相关知识页'
+        if (/^(?:(?:doc|document)[-_]?\d+|d\d+)[-_](?:c|chunk|p|s)\d+$/i.test(normalizedSlug)) return normalizedSlug
+        if (/[-_](?:d0\d{2,}|b0\d{2,}|c0\d{2,})$/i.test(normalizedSlug)) return '相关知识页'
         return slug
       },
     )
@@ -939,9 +1103,7 @@ export function parseBuildIssueCard(
         .replace(/^[、，,；;：:和与及/\s]+|[、，,；;：:和与及/\s]+$/g, '')
         .trim()
       if (!tail || ISSUE_GENERIC_REF_RE.test(tail)) return cleanPrefix
-      const candidate = wrapped ? `${cleanPrefix}（见 ${tail}）` : `${cleanPrefix}，见 ${tail}`
-      if (candidate.length > 28) return cleanPrefix
-      return candidate
+      return wrapped ? `${cleanPrefix}（见 ${tail}）` : `${cleanPrefix}，见 ${tail}`
     }
     const parenSeeMatch = /^([\s\S]*?)[（(【\[]\s*(?:详|参)?见\s*[:：]?\s*([^）)】\]]*)\s*[）)】\]]\s*[。；;，,、]*$/.exec(text)
     if (parenSeeMatch) {
@@ -960,22 +1122,40 @@ export function parseBuildIssueCard(
     return text || '待核查事项'
   }
   const formatIssueText = (value: string): string => {
-    const preResolved = resolveIssueWikiLinks(value)
+    const protectedSegments: string[] = []
+    const protectTitle = (resolvedTitle: string): string => {
+      protectedIssueTitles.add(resolvedTitle)
+      const token = `\uE000${protectedSegments.length}\uE001`
+      protectedSegments.push(resolvedTitle)
+      return token
+    }
+    let preResolved = resolveIssueWikiLinks(value, protectTitle)
+    if (protectedIssueTitles.size > 0) {
+      const orderedTitles = Array.from(protectedIssueTitles).sort((a, b) => b.length - a.length)
+      for (const knownTitle of orderedTitles) {
+        if (preResolved.includes(knownTitle)) {
+          preResolved = preResolved.split(knownTitle).join(protectTitle(knownTitle))
+        }
+      }
+    }
     const withWikiResolved = preResolved.replace(/\[\[([^\]|]+?)(?:\|([^\]]+?))?\]\]/g, (_match: string, rawTarget: string, rawLabel?: string) => {
       const target = (rawTarget ?? '').trim()
       const label = (rawLabel ?? '').trim()
-      const resolved = target ? (resolveTarget?.(target, label || undefined) ?? null) : null
-      if (resolved?.title?.trim()) return resolved.title.trim()
-      if (label && !isInternalToken(label)) return label
+      const resolved = target ? resolveDisplayStrict(target, label || undefined) : null
+      if (resolved?.title?.trim()) {
+        const resolvedTitle = resolved.title.trim()
+        return /[\u4e00-\u9fff]/.test(resolvedTitle) ? protectTitle(resolvedTitle) : resolvedTitle
+      }
+      if (label && isSafeChineseKnowledgeAlias(label, target)) return label
       return ''
     })
     const withLinksResolved = withWikiResolved.replace(/(!?)\[([^\]]+)\]\(([^)]+)\)/g, (match: string, bang: string, rawLabel: string, rawTarget: string) => {
       if (bang === '!') return ''
       const label = (rawLabel ?? '').trim()
       const target = (rawTarget ?? '').trim()
-      const resolved = target ? (resolveTarget?.(target, label || undefined) ?? null) : null
+      const resolved = target ? resolveDisplayStrict(target, label || undefined) : null
       if (resolved?.title?.trim()) return resolved.title.trim()
-      if (label && !isInternalToken(label)) return label
+      if (label && isSafeChineseKnowledgeAlias(label, target)) return label
       return /^https?:\/\//i.test(target) ? match : ''
     })
     return sanitizeIssueDisplayText(stripInlineMarkdown(withLinksResolved))
@@ -983,6 +1163,7 @@ export function parseBuildIssueCard(
       .replace(/[、，,；;]\s*([、，,；;])/g, '$1')
       .replace(/\s{2,}/g, ' ')
       .replace(/^[、，,；;\s]+|[、，,；;\s]+$/g, '')
+      .replace(/\uE000(\d+)\uE001/g, (_match: string, idx: string) => protectedSegments[Number(idx)] ?? '')
       .trim()
   }
   if (resolveTarget) {
@@ -991,7 +1172,7 @@ export function parseBuildIssueCard(
     const addVerified = (target: string, label?: string) => {
       const t = target.trim()
       if (!t) return
-      const resolved = resolveTarget(t, label?.trim() || undefined)
+      const resolved = resolveTargetStrict(t, label?.trim() || undefined)
       if (!resolved || verifiedIds.has(resolved.page_id)) return
       verifiedIds.add(resolved.page_id)
       verifiedLinks.push(resolved)
@@ -1011,6 +1192,13 @@ export function parseBuildIssueCard(
         addVerified(wMatch[1], wMatch[2])
       }
       wMatch = wikiRe.exec(rawMarkdown)
+    }
+    // 同步收集标题/正文中全角、半角或带空格的裸内部页名，仅按有效唯一页 ID 命中。
+    const bareSlugRe = /(?<![A-Za-z0-9Ａ-Ｚａ-ｚ０-９_:/\\-])[A-Za-zＡ-Ｚａ-ｚ][A-Za-z0-9Ａ-Ｚａ-ｚ０-９]*(?:\s*[-_－＿]\s*[A-Za-z0-9Ａ-Ｚａ-ｚ０-９]+)+(?![A-Za-z0-9Ａ-Ｚａ-ｚ０-９_:/\\-])/g
+    let bMatch = bareSlugRe.exec(rawMarkdown)
+    while (bMatch !== null) {
+      if (bMatch[0]) addVerified(bMatch[0])
+      bMatch = bareSlugRe.exec(rawMarkdown)
     }
     relatedLinks.splice(0, relatedLinks.length, ...verifiedLinks)
   }
@@ -1073,7 +1261,7 @@ export function parseBuildIssueCard(
       if (body && !isNonePlaceholder(body)) pendingGapParts.push(body)
       continue
     }
-    const statusMatch = /^(?:(?:当前状态|状态|核查状态|处理状态)\s*[:：]\s*)?(当前材料不足|待复核|未处理|已解决)(?:\s*[:：\-—–,，;；]\s*(.*)|\s*[（(](.+?)[）)]\s*|\s+(.+))?$/.exec(itemText)
+    const statusMatch = /^(?:(?:当前状态|状态|核查状态|处理状态)\s*[:：]\s*)?(当前材料不足|待复核|未处理|已解决)(?:\s*[:：\-—–,，;；]\s*(.*)|\s*[（(]([^）)]+)[）)]\s*|\s*(.+))?$/.exec(itemText)
     if (statusMatch) {
       hasBackendIssueFields = true
       activeField = 'status'
@@ -1244,6 +1432,85 @@ export function renderMetricTable(rows: readonly MetricTableRow[], callbacks: V2
   return node('section', 'v2-table-card v2-table-metric', head, ...body)
 }
 
+const LEADING_DOC_ID_PREFIX_RE = /^((?:doc|document)[-_]?\d+|d\d+)\s+(.+)$/i
+
+function cleanRegisteredChineseDocName(rawName: string, docId: string): string | undefined {
+  const base = rawName.trim().replace(/^.*[\\/]/, '').trim()
+  if (!base) return undefined
+  const escapedDocId = docId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const stripped = base
+    .replace(DOC_FILE_PREFIX, '')
+    .replace(SECONDARY_DOC_FILE_PREFIX, '')
+    .replace(new RegExp(`^${escapedDocId}(?:[-_\\s]+)`, 'i'), '')
+    .replace(STACKED_FILE_EXT, '')
+    .trim()
+  if (!stripped || !/[\u4e00-\u9fff]/.test(stripped)) return undefined
+  return stripped
+}
+
+/**
+ * 仅对可确认“前置内部文档编号 + 空格”的文档页标题展示已登记可读中文名；
+ * 不修改原始页面对象与链接身份，且不误删正常名称中的编号。
+ */
+export function formatReadableEntityTitle(
+  rawTitle: string,
+  docNames?: ReadonlyMap<string, string>,
+  pageId?: string,
+): string {
+  const trimmed = rawTitle.trim()
+  if (!trimmed || !docNames || docNames.size === 0) return rawTitle
+  const match = LEADING_DOC_ID_PREFIX_RE.exec(trimmed)
+  if (!match || !match[1] || !match[2]) return rawTitle
+  const docId = match[1]
+  const remainder = match[2].trim()
+  const registeredRaw =
+    docNames.get(docId) ?? docNames.get(docId.toLowerCase()) ?? docNames.get(docId.toUpperCase())
+  if (!registeredRaw) return rawTitle
+  const readableName = cleanRegisteredChineseDocName(registeredRaw, docId)
+  if (!readableName) return rawTitle
+  const cleanRemainder = remainder
+    .replace(DOC_FILE_PREFIX, '')
+    .replace(SECONDARY_DOC_FILE_PREFIX, '')
+    .replace(STACKED_FILE_EXT, '')
+    .trim()
+  const escapedDocId = docId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pageMatchesDocId = Boolean(
+    pageId && new RegExp(`(?:^|[-_:/])(?:doc|document)?[-_]?${escapedDocId}(?:$|[-_:/])`, 'i').test(pageId.trim()),
+  )
+  const remainderMatchesDocName =
+    cleanRemainder === readableName ||
+    cleanRemainder.replace(/\s+/g, '') === readableName.replace(/\s+/g, '') ||
+    (cleanRemainder.length >= 2 && (readableName.startsWith(cleanRemainder) || cleanRemainder.startsWith(readableName)))
+  if (!pageMatchesDocId && !remainderMatchesDocName) return rawTitle
+  return readableName
+}
+
+function splitValidityLines(validity: string): string[] {
+  const trimmed = validity.trim()
+  if (!trimmed) return ['未注明']
+  const formatStartLine = (rawStart: string): string => {
+    const clean = rawStart.trim().replace(/\s*起$/, '').trim()
+    if (!clean || clean === '未注明' || UNKNOWN_VALIDITY_START_RE.test(clean)) return '起始日期未载明'
+    if (clean === '起始日期未载明') return clean
+    return `${clean} 起`
+  }
+  const rangeMatch = /^(.+?)\s+至\s+(.+)$/.exec(trimmed)
+  if (rangeMatch && rangeMatch[1] && rangeMatch[2]) {
+    const end = rangeMatch[2].trim()
+    return [formatStartLine(rangeMatch[1]), end.startsWith('至') ? end : `至 ${end}`]
+  }
+  const openMatch = /^(.+?)(?:起)?[，,]\s*((?:未设截止|至\s*).+)$/.exec(trimmed)
+  if (openMatch && openMatch[1] && openMatch[2]) {
+    return [formatStartLine(openMatch[1]), openMatch[2].trim()]
+  }
+  const singleStartMatch = /^(.+?)\s*起$/.exec(trimmed)
+  if (singleStartMatch && singleStartMatch[1]) {
+    return [formatStartLine(singleStartMatch[1])]
+  }
+  if (UNKNOWN_VALIDITY_START_RE.test(trimmed)) return ['起始日期未载明']
+  return [trimmed]
+}
+
 export function renderRelationTable(rows: readonly RelationTableRow[], callbacks: V2TableCallbacks): HTMLElement {
   const head = node(
     'div',
@@ -1255,34 +1522,62 @@ export function renderRelationTable(rows: readonly RelationTableRow[], callbacks
     node('span', 'v2-col-head', '原始文档'),
   )
   const renderNodeEndpoint = (title: string, pageId?: string, link?: PageLink): HTMLElement => {
+    const displayTitle = formatReadableEntityTitle(title, callbacks.docNames, pageId)
     if (pageId) {
-      const btn = button(title, () => callbacks.openPage(pageId), 'v2-cell-link v2-rel-node')
-      btn.title = title
+      const btn = button(displayTitle, () => callbacks.openPage(pageId), 'v2-cell-link v2-rel-node')
+      btn.title = displayTitle
       if (link && callbacks.bindPreview) callbacks.bindPreview(btn, link)
       return btn
     }
-    return node('span', 'v2-rel-node', title)
+    const span = node('span', 'v2-rel-node', displayTitle)
+    span.title = displayTitle
+    return span
   }
   const body = rows.map(row => {
+    const displaySourceTitle = formatReadableEntityTitle(row.sourceTitle, callbacks.docNames, row.sourcePageId)
+    const displayTargetTitle = formatReadableEntityTitle(row.targetTitle, callbacks.docNames, row.targetPageId)
     const sourceCell = node('div', 'v2-cell v2-cell-subject', renderNodeEndpoint(row.sourceTitle, row.sourcePageId, row.sourceLink))
     const relPill = row.pageId
       ? (() => {
         const pid = row.pageId
         const btn = button(row.label, () => callbacks.openPage(pid), 'v2-rel-pill')
+        btn.title = row.label
         btn.setAttribute('aria-label', `查看关系详情：${row.label}`)
         return btn
       })()
-      : node('span', 'v2-rel-pill', row.label)
+      : (() => {
+        const span = node('span', 'v2-rel-pill', row.label)
+        span.title = row.label
+        return span
+      })()
     const relCell = node(
       'div',
       'v2-cell v2-rel-cell',
-      node('span', 'v2-rel-track', ''),
       relPill,
       node('span', 'v2-rel-arrow', '→'),
     )
     const targetCell = node('div', 'v2-cell v2-cell-object', renderNodeEndpoint(row.targetTitle, row.targetPageId, row.targetLink))
-    const validityCell = node('div', 'v2-cell v2-cell-validity', node('span', 'v2-rel-validity', row.validity))
+    const validityEl = node(
+      'div',
+      'v2-rel-validity',
+      ...splitValidityLines(row.validity).map(line => node('span', 'v2-rel-validity-line', line)),
+    )
+    validityEl.title = row.validity
+    const validityCell = node('div', 'v2-cell v2-cell-validity', validityEl)
     const sourceDocCell = renderSourceCell(row.citationIds, callbacks, row.pageId)
+    const focusRecord = callbacks.focusRecord
+    // 关系看图谱严格使用原始 edge.id，置于原始文档列来源按钮下方且不增列；缺失时不猜测构造。
+    if (focusRecord && row.edgeId) {
+      const edgeId = row.edgeId
+      const btn = button('看图谱', () => focusRecord({ kind: 'relation', edgeId }), 'v2-action-btn v2-rel-graph-btn')
+      btn.setAttribute('aria-label', `在图谱中查看关系：${displaySourceTitle} ${row.label} ${displayTargetTitle}`)
+      sourceDocCell.append(btn)
+    } else if (!focusRecord && row.pageId && row.citationIds.length > 0) {
+      const pid = row.pageId
+      const btn = button('查看详情', () => callbacks.openPage(pid), 'v2-action-btn')
+      btn.setAttribute('aria-label', `查看关系详情：${row.label}`)
+      sourceDocCell.append(btn)
+    }
     return node('div', 'v2-table-row', sourceCell, relCell, targetCell, validityCell, sourceDocCell)
   })
   return node('section', 'v2-table-card v2-table-relation', head, ...body)
@@ -1301,9 +1596,10 @@ export function renderEntityTable(rows: readonly EntityTableRow[], callbacks: V2
     const badge = node('span', `v2-type-badge v2-tone-${row.typeInfo.tone}`, row.typeInfo.label)
     badge.setAttribute('data-confirmed', row.typeInfo.confirmed ? 'true' : 'false')
     const typeCell = node('div', 'v2-cell v2-cell-type', badge)
-    const titleBtn = button(row.page.title, () => callbacks.openPage(row.page.page_id), 'v2-cell-link v2-entity-title')
-    titleBtn.title = row.page.title
-    if (callbacks.bindPreview && (row.page.title.length > 40 || (row.description?.length ?? 0) > 85)) {
+    const displayTitle = formatReadableEntityTitle(row.page.title, callbacks.docNames, row.page.page_id)
+    const titleBtn = button(displayTitle, () => callbacks.openPage(row.page.page_id), 'v2-cell-link v2-entity-title')
+    titleBtn.title = displayTitle
+    if (callbacks.bindPreview && (displayTitle.length > 40 || (row.description?.length ?? 0) > 85)) {
       callbacks.bindPreview(titleBtn, row.page)
     }
     const infoCell = node(
@@ -1313,9 +1609,18 @@ export function renderEntityTable(rows: readonly EntityTableRow[], callbacks: V2
       row.description ? node('small', 'v2-entity-desc', formatEntityRowDescriptionText(row.description)) : false,
     )
     const sourceCell = renderSourceCell(row.citationIds, callbacks)
+    const actionItems: HTMLElement[] = []
+    const focusRecord = callbacks.focusRecord
+    const entityPageId = row.page.page_id.trim()
+    if (focusRecord && entityPageId) {
+      const graphBtn = button('看图谱', () => focusRecord({ kind: 'entity', pageId: entityPageId }), 'v2-action-btn')
+      graphBtn.setAttribute('aria-label', `在图谱中查看实体：${displayTitle}`)
+      actionItems.push(graphBtn)
+    }
     const actionBtn = button('查看详情', () => callbacks.openPage(row.page.page_id), 'v2-action-btn')
-    actionBtn.setAttribute('aria-label', `查看实体详情：${row.page.title}`)
-    const actionCell = node('div', 'v2-cell v2-cell-action', actionBtn)
+    actionBtn.setAttribute('aria-label', `查看实体详情：${displayTitle}`)
+    actionItems.push(actionBtn)
+    const actionCell = node('div', 'v2-cell v2-cell-action v2-action-group', ...actionItems)
     return node('div', 'v2-table-row', typeCell, infoCell, sourceCell, actionCell)
   })
   return node('section', 'v2-table-card v2-table-entity', head, ...body)
@@ -1355,8 +1660,30 @@ export function renderBuildIssueCard(
   resolveTarget: (target: string, label?: string) => PageLink | null,
   renderPageLink: (link: PageLink) => HTMLElement,
   docNames?: ReadonlyMap<string, string> | ReadonlyMap<string, string | undefined> | Readonly<Record<string, string | undefined>>,
+  resolveDisplayTarget?: (target: string, label?: string) => PageLink | null,
 ): HTMLElement {
-  const parsed = parseBuildIssueCard(rawItem, resolveTarget, docNames)
+  const parsed = parseBuildIssueCard(rawItem, resolveTarget, docNames, resolveDisplayTarget)
+  const displayResolver = resolveDisplayTarget ?? resolveTarget
+  const resolvedDisplayTitles: string[] = []
+  const seenDisplayTitles = new Set<string>()
+  const bodyForDisplayRefs = rawItem.replace(/^\uFEFF?\s*---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/, '')
+  const wikiRefRe = /(?:\[|［)\s*(?:\[|［)\s*([^\]］|｜\n]+?)(?:\s*(?:\||｜)\s*([^\]］\n]+?))?\s*(?:\]|］)\s*(?:\]|］)/g
+  let wikiRefMatch = wikiRefRe.exec(bodyForDisplayRefs)
+  while (wikiRefMatch !== null) {
+    const refTarget = (wikiRefMatch[1] ?? '').trim()
+    const refLabel = (wikiRefMatch[2] ?? '').trim()
+    if (refTarget) {
+      const resolved = displayResolver(refTarget, refLabel || undefined)
+      const fullTitle = resolved?.title?.trim()
+      if (fullTitle && !seenDisplayTitles.has(fullTitle)) {
+        seenDisplayTitles.add(fullTitle)
+        resolvedDisplayTitles.push(fullTitle)
+      }
+    }
+    wikiRefMatch = wikiRefRe.exec(bodyForDisplayRefs)
+  }
+  const relatedTitleSet = new Set(parsed.relatedLinks.map(link => link.title.trim()).filter(Boolean))
+  const protectedTitles = resolvedDisplayTitles.filter(title => !relatedTitleSet.has(title))
   const head = node(
     'header',
     'v2-issue-head',
@@ -1364,13 +1691,19 @@ export function renderBuildIssueCard(
     statusLabel ? node('span', `v2-issue-status ${statusLabel === '已解决' ? 'is-resolved' : 'is-open'}`, statusLabel) : false,
   )
   const rows: HTMLElement[] = []
-  if (parsed.found) {
-    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label', '已查到'), node('div', 'v2-issue-value', formatBuildIssueBodyText(parsed.found, parsed.relatedLinks, docNames))))
+  const formattedFound = parsed.found
+    ? formatBuildIssueBodyText(parsed.found, parsed.relatedLinks, docNames, protectedTitles)
+    : ''
+  const formattedMissing = parsed.missing
+    ? formatBuildIssueBodyText(parsed.missing, parsed.relatedLinks, docNames, protectedTitles)
+    : ''
+  if (formattedFound) {
+    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label', '已查到'), node('div', 'v2-issue-value', formattedFound)))
   }
-  if (parsed.missing) {
-    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label is-missing', '仍需补充'), node('div', 'v2-issue-value', formatBuildIssueBodyText(parsed.missing, parsed.relatedLinks, docNames))))
+  if (formattedMissing) {
+    rows.push(node('div', 'v2-issue-row', node('span', 'v2-issue-label is-missing', '仍需补充'), node('div', 'v2-issue-value', formattedMissing)))
   }
-  if (!parsed.found && !parsed.missing) {
+  if (!formattedFound && !formattedMissing) {
     rows.push(node(
       'div',
       'v2-issue-row',
@@ -1386,6 +1719,21 @@ export function renderBuildIssueCard(
       node('div', 'v2-issue-links', ...parsed.relatedLinks.map(link => renderPageLink(link))),
     ))
   }
+  const visibleCardText = [
+    parsed.title,
+    formattedFound,
+    formattedMissing,
+    ...parsed.relatedLinks.map(link => link.title),
+  ].join('\n')
+  const missingVisibleTitles = resolvedDisplayTitles.filter(title => !visibleCardText.includes(title))
+  if (missingVisibleTitles.length > 0) {
+    rows.push(node(
+      'div',
+      'v2-issue-row',
+      node('span', 'v2-issue-label', '提及知识'),
+      node('div', 'v2-issue-value', missingVisibleTitles.join('、')),
+    ))
+  }
   const audit = node(
     'details',
     'v2-issue-audit',
@@ -1395,8 +1743,305 @@ export function renderBuildIssueCard(
   audit.open = false
   return node('article', 'v2-issue-card', head, ...rows, audit)
 }
-const SECONDARY_DOC_FILE_PREFIX = /^\d{8}[0-9a-f]+-@[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-/i
-const STACKED_FILE_EXT = /(?:\.(?:md|markdown|html?|xhtml|mhtml|pdf|docx?|xlsx?|pptx?|txt|csv|tsv|json|xml|ya?ml|rtf|rst|epub))+$/i
+
+const ISSUE_METRIC_LINK_RE = /(?:\[|［)\s*(?:\[|［)\s*([^\[\]［］|｜\n]+?)(?:\s*(?:\||｜)\s*[^\[\]［］\n]*)?\s*(?:\]|］)\s*(?:\]|］)|\[[^\]\n]+\]\(([^)\s]+)\)/g
+const METRIC_HEADER_NAME_RE = /^(?:指标|指标名称|指标名|指标项|关键指标|名称|metric(?:\s*name)?|indicator(?:\s*name)?)$/i
+const METRIC_TABLE_NAME_HEADER_RE = /^(?:指标|指标名称|指标名|指标项|关键指标|metric(?:\s*name)?|indicator(?:\s*name)?)$/i
+const METRIC_TABLE_VALUE_HEADER_RE = /^(?:指标值|数值|值|金额|数额|比例|比率|上限|下限|标准值|value|amount|metric\s*value)$/i
+const METRIC_STRUCTURED_FIELD_RE = /^(币种|单位|计量单位|金额单位|期间|适用期间|口径|定义|性质|事实性质|主体|适用主体|对象|生效|截止|备注)\s*[:：]\s*(.*)$/
+const METRIC_STRUCTURED_CORE_KEY_RE = /^(?:币种|单位|计量单位|金额单位|期间|适用期间|口径|定义|性质|事实性质|主体|适用主体)$/
+const METRIC_NON_METRIC_NAME_RE = /^(?:说明|备注|注释|核查|实体|问题|疑问|状态|来源|摘要|结论|当前材料不足|待复核|已解决|未处理|发现于提取|发现于核查|发现证据|查证依据|处置后仍待补齐|待核事项|待补材料|name|comment|verify|entity|note|source)$/i
+const METRIC_EMPTY_VAL_RE = /^(?:—|-+|无|暂无|n\/a|null)$/i
+const METRIC_REF_TOKEN_RE = /\[(?:[a-z0-9_-]+-c\d+|source:\s*[^\]]+)\]/i
+const FENCE_OPEN_RE = /^[ \t]{0,3}(?:>\s*)*(`{3,}|~{3,})/
+
+/** 判断 Markdown 指定行是否位于 frontmatter 或围栏代码块内部（含围栏边界行）。 */
+function buildMarkdownIgnoredLineMask(rows: readonly string[]): boolean[] {
+  const ignored = new Array<boolean>(rows.length).fill(false)
+  let startLine = 0
+  if (rows.length >= 2 && /^\uFEFF?[ \t]*---[ \t]*$/.test(rows[0] ?? '')) {
+    for (let i = 1; i < rows.length; i += 1) {
+      if (/^[ \t]*---[ \t]*$/.test(rows[i] ?? '')) {
+        for (let j = 0; j <= i; j += 1) ignored[j] = true
+        startLine = i + 1
+        break
+      }
+    }
+  }
+  let fenceChar = ''
+  let fenceLen = 0
+  for (let i = startLine; i < rows.length; i += 1) {
+    const line = rows[i] ?? ''
+    if (!fenceChar) {
+      const openMatch = FENCE_OPEN_RE.exec(line)
+      if (openMatch && openMatch[1]) {
+        const marker = openMatch[1]
+        const rest = line.slice(openMatch[0].length)
+        // 反引号围栏的 info string 不允许包含反引号
+        if (marker[0] !== '`' || !rest.includes('`')) {
+          fenceChar = marker[0] ?? '`'
+          fenceLen = marker.length
+          ignored[i] = true
+        }
+      }
+    } else {
+      ignored[i] = true
+      const closeRe = new RegExp(`^[ \\t]{0,3}(?:>\\s*)*${fenceChar}{${fenceLen},}[ \\t]*$`)
+      if (closeRe.test(line)) {
+        fenceChar = ''
+        fenceLen = 0
+      }
+    }
+  }
+  return ignored
+}
+
+function cleanIssueMetricNameCell(raw: string): string {
+  const cleanedRawName = cleanMetricCell(raw)
+  const hasDocPrefix = DOC_FILE_PREFIX.test(cleanedRawName) || SECONDARY_DOC_FILE_PREFIX.test(cleanedRawName)
+  const strippedName = cleanedRawName
+    .replace(DOC_FILE_PREFIX, '')
+    .replace(SECONDARY_DOC_FILE_PREFIX, '')
+  return (hasDocPrefix ? strippedName.replace(STACKED_FILE_EXT, '') : strippedName).trim()
+}
+
+function parseStructuredMetricLine(rawLine: string): { name: string; value: string; unit?: string; currency?: string } | null {
+  if (rawLine.includes('|')) return null
+  const withoutBullet = rawLine.trim().replace(/^(?:[-*+]|\d+[.)、])\s+/, '')
+  if (!withoutBullet || /^#{1,6}\s/.test(withoutBullet)) return null
+  // 去掉行尾句号与引证标记，保留结构化分号字段。
+  const withoutRefs = withoutBullet
+    .replace(/[。.;；\s]+$/, '')
+    .replace(/(?:\s*\[(?:[a-z0-9_-]+-c\d+|source:\s*[^\]]+)\])+\s*$/gi, '')
+    .replace(/[。.;；\s]+$/, '')
+    .trim()
+  if (!withoutRefs || METRIC_REF_TOKEN_RE.test(withoutRefs)) return null
+  const segments = withoutRefs.split(/[；;]+/).map(s => s.trim()).filter(Boolean)
+  if (segments.length < 2) return null
+  const head = segments[0]
+  if (!head) return null
+  const headMatch = /^([^:：]+?)\s*[:：]\s*(.+)$/.exec(head)
+  if (!headMatch || !headMatch[1] || !headMatch[2]) return null
+  const name = cleanIssueMetricNameCell(headMatch[1])
+  const value = cleanMetricCell(headMatch[2])
+  if (!name || !value) return null
+  if (METRIC_HEADER_NAME_RE.test(name) || METRIC_NON_METRIC_NAME_RE.test(name) || METRIC_EMPTY_VAL_RE.test(value)) return null
+  let hasCoreField = false
+  let unit: string | undefined
+  let currency: string | undefined
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i]
+    if (!seg) return null
+    const fieldMatch = METRIC_STRUCTURED_FIELD_RE.exec(seg)
+    if (!fieldMatch || !fieldMatch[1]) return null
+    const fieldKey = fieldMatch[1]
+    const fieldVal = cleanMetricCell(fieldMatch[2] ?? '')
+    if (METRIC_STRUCTURED_CORE_KEY_RE.test(fieldKey)) hasCoreField = true
+    if (/^(?:单位|计量单位|金额单位)$/.test(fieldKey) && fieldVal && !METRIC_EMPTY_VAL_RE.test(fieldVal)) {
+      unit = fieldVal
+    } else if (fieldKey === '币种' && fieldVal && !METRIC_EMPTY_VAL_RE.test(fieldVal)) {
+      currency = fieldVal
+    }
+  }
+  if (!hasCoreField) return null
+  return {
+    name,
+    value,
+    ...(unit !== undefined ? { unit } : {}),
+    ...(currency !== undefined ? { currency } : {}),
+  }
+}
+
+function splitMetricTableCells(line: string): string[] | null {
+  const trimmed = line.trim()
+  if (!trimmed || !trimmed.includes('|')) return null
+  const stripped = trimmed.replace(/^\|/, '').replace(/\|$/, '')
+  const cells = stripped.split(/(?<!\\)\|/).map(cell => cell.replace(/\\\|/g, '|').trim())
+  return cells.length >= 2 ? cells : null
+}
+
+function isMetricTableSeparator(line: string): boolean {
+  const cells = splitMetricTableCells(line)
+  return cells !== null && cells.every(cell => /^:?-{1,}:?$/.test(cell))
+}
+
+function cleanMetricCell(raw: string): string {
+  return raw
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** 从构建疑问原文中提取指向目标指标汇总页的唯一明确行号；缺行号、范围或多行均返回 null。 */
+export function findUniqueIssueMetricLine(
+  rawItem: string,
+  pageId: string,
+  resolveTarget?: (target: string) => PageLink | null,
+): number | null {
+  const refRe = new RegExp(ISSUE_METRIC_LINK_RE.source, 'g')
+  const lines = new Set<number>()
+  let ambiguous = false
+  let match: RegExpExecArray | null
+  while ((match = refRe.exec(rawItem)) !== null) {
+    const target = (match[1] ?? match[2] ?? '').trim()
+    if (!target) continue
+    // 提供唯一解析器时严格按解析器结果判定，避免压空格绕开同版歧义拒绝。
+    const matchesPage = resolveTarget
+      ? resolveTarget(target)?.page_id === pageId
+      : (target === pageId || stripKnowledgePageIdWrapper(toHalfwidthAscii(target)).replace(/\s*([-_/:.])\s*/g, '$1') === pageId)
+    if (!matchesPage) continue
+    const tail = rawItem.slice(match.index + match[0].length)
+    const lineMatch = /^\s*第\s*([1-9]\d*)\s*行/.exec(tail)
+    if (lineMatch && lineMatch[1]) {
+      const afterLine = tail.slice(lineMatch[0].length)
+      if (/^\s*(?:[-–—~～]\s*第?\s*\d+\s*行|[、,，和及与/]\s*第\s*\d+\s*行)/.test(afterLine)) {
+        ambiguous = true
+        break
+      }
+      lines.add(Number(lineMatch[1]))
+      continue
+    }
+    if (/^\s*第\s*\d+\s*[-–—~～、,，]/.test(tail)) {
+      ambiguous = true
+      break
+    }
+  }
+  if (ambiguous || lines.size !== 1) return null
+  return lines.values().next().value ?? null
+}
+
+/**
+ * 仅在指标汇总页指定行可核实为真实指标行时返回「统一指标名 · 指标值（含金额单位与币种）」；
+ * 拒绝围栏代码块、普通/备注表格、无明确指标/数值表头表格、跨文档或未登记在 page.citations 中的引证，
+ * 兼容明确指标表、五列管道指标事实行与结构化中文指标行，绝不虚构数据或回退页面标题。
+ */
+export function extractIssueMetricLabel(
+  markdownText: string,
+  pageId: string,
+  lineNumber: number,
+  pageCitations?: readonly string[],
+): string | null {
+  const rows = markdownText.split(/\r?\n/)
+  const rowIndex = lineNumber - 1
+  if (rowIndex < 0 || rowIndex >= rows.length) return null
+  const ignoredLines = buildMarkdownIgnoredLineMask(rows)
+  if (ignoredLines[rowIndex]) return null
+  const rawLine = rows[rowIndex]
+  if (rawLine === undefined || /^(?: {4}|\t)/.test(rawLine) || isMetricTableSeparator(rawLine)) return null
+
+  // 1. 核对同行唯一引证、同文档归属及 page.citations 登记一致性。
+  const pageDocMatch = /^metrics[-_]([a-z0-9_-]+)$/i.exec(pageId.trim())
+  const pageDocId = pageDocMatch?.[1]?.toLowerCase() ?? null
+  const cids = new Set<string>()
+  const cidDocs = new Set<string>()
+  const cidRe = /(?<!\[)\[([a-z0-9_-]+-c\d+)\](?!\])/gi
+  let m: RegExpExecArray | null
+  while ((m = cidRe.exec(rawLine)) !== null) {
+    const cid = m[1]?.toLowerCase()
+    if (!cid) continue
+    const doc = cid.replace(/-c\d+$/i, '')
+    if (!doc) continue
+    cids.add(cid)
+    cidDocs.add(doc)
+  }
+  if (cids.size !== 1 || cidDocs.size !== 1) return null
+  const cid = cids.values().next().value
+  const cidDoc = cidDocs.values().next().value
+  if (!cid || !cidDoc) return null
+  if (pageDocId !== null && cidDoc !== pageDocId) return null
+  if (pageCitations !== undefined) {
+    const allowedCitations = new Set(pageCitations.map(item => item.trim().toLowerCase()).filter(Boolean))
+    if (!allowedCitations.has(cid)) return null
+  }
+  const sourceDocs = new Set<string>()
+  const sourceRe = /\[source:\s*([^\]]+)\]/gi
+  while ((m = sourceRe.exec(rawLine)) !== null) {
+    const src = m[1]
+    if (!src) continue
+    for (const token of src.split(/[\s,，、;；]+/)) {
+      const clean = token.trim().toLowerCase()
+      if (clean) sourceDocs.add(clean)
+    }
+  }
+  if (sourceDocs.size > 0) {
+    if (sourceDocs.size !== 1 || !sourceDocs.has(cidDoc)) return null
+  } else if (pageDocId === null && pageCitations === undefined) {
+    return null
+  }
+
+  // 2. 解析表格/五列事实行，或兼容项目结构化中文指标行（名称：值；币种：...；单位：...；期间：...；口径：...）。
+  const cells = splitMetricTableCells(rawLine)
+  if (!cells) {
+    const structured = parseStructuredMetricLine(rawLine)
+    if (!structured) return null
+    const formattedValue = formatReadingMetricValue({
+      value: structured.value,
+      ...(structured.unit !== undefined ? { unit: structured.unit } : {}),
+      ...(structured.currency !== undefined ? { currency: structured.currency } : {}),
+    })
+    return `${structured.name} · ${formattedValue}`
+  }
+
+  let headerCells: string[] | null = null
+  let hasHeaderAndSeparator = false
+  for (let i = rowIndex - 1; i >= 1; i -= 1) {
+    if (ignoredLines[i]) break
+    const prev = rows[i]
+    if (prev === undefined) break
+    if (isMetricTableSeparator(prev)) {
+      if (ignoredLines[i - 1]) break
+      const header = rows[i - 1]
+      const parsedHeader = header !== undefined && !isMetricTableSeparator(header) ? splitMetricTableCells(header) : null
+      if (parsedHeader !== null) {
+        hasHeaderAndSeparator = true
+        headerCells = parsedHeader.map(cleanMetricCell)
+      }
+      break
+    }
+    if (!splitMetricTableCells(prev)) break
+  }
+
+  let nameIdx = 0
+  let valueIdx = 1
+  if (hasHeaderAndSeparator && headerCells) {
+    // Markdown 表格必须具备明确的指标名表头与数值表头，拒绝备注/普通实体表。
+    nameIdx = headerCells.findIndex(col => METRIC_TABLE_NAME_HEADER_RE.test(col))
+    valueIdx = headerCells.findIndex(col => METRIC_TABLE_VALUE_HEADER_RE.test(col))
+    if (nameIdx < 0 || valueIdx < 0 || nameIdx === valueIdx) return null
+  } else {
+    // 非表格行仅接受标准五列指标事实行（名称 | 数值 | 口径 | 期间 | [cid] [source:...]）。
+    if (!(cells.length === 5 && /\[source:\s*[^\s\]][^\]]*\]/i.test(cells[4] ?? ''))) return null
+    if (pageDocId === null && pageCitations === undefined) return null
+  }
+
+  const rawName = cells[nameIdx]
+  const rawValue = cells[valueIdx]
+  if (rawName === undefined || rawValue === undefined) return null
+  const metricName = cleanIssueMetricNameCell(rawName)
+  let metricValue = cleanMetricCell(rawValue)
+  if (!metricName || !metricValue) return null
+  if (METRIC_HEADER_NAME_RE.test(metricName) || METRIC_NON_METRIC_NAME_RE.test(metricName) || METRIC_EMPTY_VAL_RE.test(metricValue)) {
+    return null
+  }
+  if (/^:?-{1,}:?$/.test(metricName) || /^:?-{1,}:?$/.test(metricValue)) return null
+  if (METRIC_REF_TOKEN_RE.test(metricName) || METRIC_REF_TOKEN_RE.test(metricValue)) return null
+  if (headerCells) {
+    const unitIdx = headerCells.findIndex(col => /^(?:单位|计量单位|金额单位|unit)$/i.test(col))
+    const currencyIdx = headerCells.findIndex(col => /^(?:币种|货币|currency)$/i.test(col))
+    const unitRaw = unitIdx >= 0 ? cleanMetricCell(cells[unitIdx] ?? '') : ''
+    const currencyRaw = currencyIdx >= 0 ? cleanMetricCell(cells[currencyIdx] ?? '') : ''
+    const unit = unitRaw && !METRIC_EMPTY_VAL_RE.test(unitRaw) && !METRIC_REF_TOKEN_RE.test(unitRaw) ? unitRaw : undefined
+    const currency = currencyRaw && !METRIC_EMPTY_VAL_RE.test(currencyRaw) && !METRIC_REF_TOKEN_RE.test(currencyRaw) ? currencyRaw : undefined
+    metricValue = formatReadingMetricValue({
+      value: metricValue,
+      ...(unit !== undefined ? { unit } : {}),
+      ...(currency !== undefined ? { currency } : {}),
+    })
+  }
+  return `${metricName} · ${metricValue}`
+}
 const CJK_CHAR = /[\u4e00-\u9fff]/
 const DOC_ID_ONLY = /^(?:d|doc[-_]?)\d+$/i
 const TYPED_DOC_PAGE_ID = /^(?:relations?|metrics?|questions?)-(.+)$/i
@@ -1880,7 +2525,26 @@ export function formatKnowledgeDirectory(
     })
   }
 
-  return drafts.map(({ page, title }) => (title === page.title ? page : { ...page, title }))
+  const baseEntries = drafts.map(({ page, title }) => (title === page.title ? page : { ...page, title }))
+  const pageIndex = createKnowledgePageIndex(baseEntries)
+  return baseEntries.map(entry => {
+    const nextTitle = replaceKnowledgeLinksInText(entry.title, pageIndex)
+    const nextDescription = typeof entry.description === 'string'
+      ? replaceKnowledgeLinksInText(entry.description, pageIndex)
+      : entry.description
+    const nextSnippet = typeof entry.snippet === 'string'
+      ? replaceKnowledgeLinksInText(entry.snippet, pageIndex)
+      : entry.snippet
+    if (nextTitle === entry.title && nextDescription === entry.description && nextSnippet === entry.snippet) {
+      return entry
+    }
+    return {
+      ...entry,
+      title: nextTitle,
+      snippet: nextSnippet,
+      ...(nextDescription !== undefined ? { description: nextDescription } : {}),
+    }
+  })
 }
 
 export function isSamePageHeading(
@@ -1925,7 +2589,7 @@ export function mergeKnowledgeSearchResults(
   }
   for (const item of directory) {
     if (seen.has(item.page_id)) continue
-    if (matchesDisplayTitle(item.title, query)) {
+    if (matchesDisplayTitle(item.title, query) || (typeof item.description === 'string' && matchesDisplayTitle(item.description, query))) {
       seen.add(item.page_id)
       merged.push(item)
     }
@@ -2360,6 +3024,18 @@ function parseFactParagraph(p: HTMLElement, mode: 'metric' | 'relation'): FactTo
     if (mode === 'metric') {
       const [name, value, , , source] = cols
       if (!name || !value || !source || !cellText(name) || !cellText(value) || !hasCitation(source)) return null
+      // 统一清洗指标事实行首列文件前缀；清洗后若指标名为空则不渲染伪指标行。
+      const firstToken = name[0]
+      if (typeof firstToken === 'string' && (DOC_FILE_PREFIX.test(firstToken) || SECONDARY_DOC_FILE_PREFIX.test(firstToken))) {
+        const cleanedFirst = firstToken
+          .replace(DOC_FILE_PREFIX, '')
+          .replace(SECONDARY_DOC_FILE_PREFIX, '')
+          .replace(STACKED_FILE_EXT, '')
+          .trimStart()
+        if (cleanedFirst) name[0] = cleanedFirst
+        else name.shift()
+        if (!cellText(name)) return null
+      }
     } else {
       const [subj, rel, obj, from, to, source] = cols
       if (!subj || !rel || !obj || !from || !to || !source) return null
@@ -2853,6 +3529,7 @@ export function renderKnowledge(
   const pager = new Pager('条')
   let directory: PageLink[] = []
   let directoryById = new Map<string, PageLink>()
+  let directoryIndex: KnowledgePageIndex<PageLink> = createKnowledgePageIndex([])
   let resolvedDocNames: ReadonlyMap<string, string> = new Map()
   let docNamesPromise: Promise<Map<string, string>> | undefined
   const ensureDocNames = (): Promise<Map<string, string>> => {
@@ -2866,9 +3543,22 @@ export function renderKnowledge(
   }
   const resolveLinkSync = (link: PageLink): PageLink => {
     const known = directoryById.get(link.page_id)
-    if (known) return known.title === link.title ? link : { ...link, title: known.title }
-    const title = resolvePageDisplayTitle(link, resolvedDocNames)
-    return title === link.title ? link : { ...link, title }
+    const baseTitle = known ? known.title : resolvePageDisplayTitle(link, resolvedDocNames)
+    const title = replaceKnowledgeLinksInText(baseTitle, directoryIndex)
+    const rawDescription = link.description !== undefined ? link.description : known?.description
+    const description = typeof rawDescription === 'string'
+      ? replaceKnowledgeLinksInText(rawDescription, directoryIndex)
+      : rawDescription
+    const snippet = typeof link.snippet === 'string'
+      ? replaceKnowledgeLinksInText(link.snippet, directoryIndex)
+      : link.snippet
+    if (title === link.title && description === link.description && snippet === link.snippet) return link
+    return {
+      ...link,
+      title,
+      snippet,
+      ...(description !== undefined ? { description } : {}),
+    }
   }
   let category = ''
   let revision = 0
@@ -2886,22 +3576,28 @@ export function renderKnowledge(
     screen.focus?.focus({ preventScroll: true })
   }
 
-  const openPage = (id: string, anchor?: string) => {
+  const openPage = (id: string, anchor?: string, targetRunId = version, targetVersionLabel = versionLabel) => {
     window.clearTimeout(debounce)
     const focus = document.activeElement
     history.push({ nodes: Array.from(content.childNodes), scroll: target.scrollTop,
       ...(focus instanceof HTMLElement && content.contains(focus) ? { focus } : {}) })
-    void showPage(id, anchor)
+    void showPage(id, anchor, targetRunId, targetVersionLabel)
   }
 
-  const pageControl = (link: PageLink, label = pageLinkLabel(link.title)) => {
-    const control = button(label, () => openPage(link.page_id), 'chip knowledge-related-link')
+  const pageControl = (link: PageLink, label = pageLinkLabel(link.title), targetRunId = version, targetVersionLabel = versionLabel) => {
+    const control = button(label, () => openPage(link.page_id, undefined, targetRunId, targetVersionLabel), 'chip knowledge-related-link')
     control.setAttribute('aria-label', link.title)
     preview.bind(control, link)
     return control
   }
 
-  const cite = (citation: string) => dialog.show('引用详情', evidenceReader(version, citation))
+  let pageDialogRevision = 0
+  const invalidatePageDialog = () => { pageDialogRevision += 1 }
+
+  const cite = (citation: string, targetRunId = version) => {
+    invalidatePageDialog()
+    dialog.show('引用详情', evidenceReader(targetRunId, citation))
+  }
 
   let runGraphCache: Promise<ReadingGraphPayload | null> | undefined
   const ensureRunGraph = (): Promise<ReadingGraphPayload | null> => {
@@ -2914,17 +3610,18 @@ export function renderKnowledge(
     return pending
   }
 
-  const openCitations = (citationIds: readonly string[]) => {
+  const openCitations = (citationIds: readonly string[], targetRunId = version) => {
     const unique = Array.from(new Set(citationIds.filter(Boolean)))
     const first = unique[0]
     if (!first) return
     if (unique.length === 1) {
-      cite(first)
+      cite(first, targetRunId)
       return
     }
+    invalidatePageDialog()
     const list = node('div', 'v2-citation-dialog', ...unique.map((citationId, index) => {
       const label = resolveCitationLabel(citationId, resolvedDocNames) ?? `原始来源 ${index + 1}`
-      return button(label, () => cite(citationId), 'line v2-citation-item')
+      return button(label, () => cite(citationId, targetRunId), 'line v2-citation-item')
     }))
     dialog.show('原始文档来源', list)
   }
@@ -2950,150 +3647,59 @@ export function renderKnowledge(
     const index = ordered.indexOf(parsed.docId) + 1
     return `${parsed.prefix}（同名资料 ${index}）`
   }
-  const resolveIssueLink = (targetRef: string, label?: string): PageLink | null => {
-    const resolved = resolveIssueLinkBase(targetRef, label)
-    if (!resolved) return null
+  const formatIssuePageLink = (resolved: PageLink): PageLink => {
     const title = formatIssueTitle(resolved.title)
     return title === resolved.title ? resolved : { ...resolved, title }
   }
-  function resolveIssueLinkBase(targetRef: string, label?: string): PageLink | null {
-    const cleanRef = targetRef.trim().replace(/^#/, '').split('#')[0] ?? ''
-    if (!cleanRef || /^(?:https?:|mailto:|javascript:|cit:|citation:|evidence:)/i.test(cleanRef)) return null
-    const stripped = cleanRef.replace(/^(?:\.\/|\/)/, '').replace(/^(?:page:|pages\/)/i, '').replace(/\.md$/i, '')
-    const direct = directoryById.get(cleanRef) ?? directoryById.get(stripped)
-    if (direct) return resolveLinkSync(direct)
-    const wanted = label?.trim()
-    if (wanted) {
-      for (const item of directory) {
-        const resolved = resolveLinkSync(item)
-        if (resolved.title === wanted || item.title === wanted) return resolved
+  // 仅按同版唯一页 ID 解析构建疑问中的内部页名：可点击白名单严格限于本页登记 links，纯展示按同版完整目录补全中文名。
+  const createIssueLinkResolver = (allowedPages?: readonly PageLink[]) => {
+    if (!allowedPages) {
+      return (targetRef: string): PageLink | null => {
+        const lookup = directoryIndex.resolve(targetRef)
+        return lookup.status === 'found' ? formatIssuePageLink(lookup.page) : null
       }
     }
-    return null
+    return (targetRef: string): PageLink | null => {
+      const resolved = resolveClickableKnowledgeLink(targetRef, allowedPages, directoryIndex, resolveLinkSync)
+      return resolved ? formatIssuePageLink(resolved) : null
+    }
+  }
+  const createIssueDisplayResolver = (extraPages?: readonly PageLink[]) => {
+    const extraIndex = extraPages && extraPages.length > 0 ? createKnowledgePageIndex(extraPages, resolveLinkSync) : null
+    return (targetRef: string): PageLink | null => {
+      const dirHit = directoryIndex.resolve(targetRef)
+      if (dirHit.status === 'found') return formatIssuePageLink(dirHit.page)
+      if (dirHit.status === 'ambiguous') return null
+      const extraHit = extraIndex?.resolve(targetRef)
+      return extraHit?.status === 'found' ? formatIssuePageLink(extraHit.page) : null
+    }
   }
 
-  const issueMetricPageCache = new Map<string, Promise<string | null>>()
-  const loadIssueMetricMarkdown = (pageId: string): Promise<string | null> => {
+  const issueMetricPageCache = new Map<string, Promise<{ markdown: string; citations: readonly string[] } | null>>()
+  const loadIssueMetricPage = (pageId: string): Promise<{ markdown: string; citations: readonly string[] } | null> => {
     const cacheKey = `${version}\0${pageId}`
     const cached = issueMetricPageCache.get(cacheKey)
     if (cached) return cached
     const pending = Promise.resolve()
       .then(() => api.page(version, pageId))
-      .then(page => (page && page.page && page.page.page_id === pageId && typeof page.markdown === 'string' ? page.markdown : null))
+      .then(page => (
+        page && page.page && page.page.page_id === pageId && typeof page.markdown === 'string'
+          ? { markdown: page.markdown, citations: Array.isArray(page.citations) ? page.citations : [] }
+          : null
+      ))
       .catch(() => null)
     issueMetricPageCache.set(cacheKey, pending)
     return pending
   }
-  const splitMetricTableCells = (line: string): string[] | null => {
-    const trimmed = line.trim()
-    if (!trimmed || !trimmed.includes('|')) return null
-    const stripped = trimmed.replace(/^\|/, '').replace(/\|$/, '')
-    const cells = stripped.split(/(?<!\\)\|/).map(cell => cell.replace(/\\\|/g, '|').trim())
-    return cells.length >= 2 ? cells : null
-  }
-  const isMetricTableSeparator = (line: string): boolean => {
-    const cells = splitMetricTableCells(line)
-    return cells !== null && cells.every(cell => /^:?-{1,}:?$/.test(cell))
-  }
-  const cleanMetricCell = (raw: string): string =>
-    raw
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/__([^_]+)__/g, '$1')
-      .replace(/`([^`]+)`/g, '$1')
-      .replace(/\s+/g, ' ')
-      .trim()
-  const findUniqueIssueMetricLine = (rawItem: string, pageId: string): number | null => {
-    const refRe = /(?:\[\[|［［)\s*([^\[\]［］|]+?)(?:\|[^\[\]［］]*)?\s*(?:\]\]|］］)/g
-    const lines = new Set<number>()
-    let ambiguous = false
-    let match: RegExpExecArray | null
-    while ((match = refRe.exec(rawItem)) !== null) {
-      const target = match[1]?.trim() ?? ''
-      if (!target) continue
-      if (target !== pageId && resolveIssueLink(target)?.page_id !== pageId) continue
-      const tail = rawItem.slice(match.index + match[0].length)
-      const lineMatch = /^\s*第\s*([1-9]\d*)\s*行/.exec(tail)
-      if (lineMatch && lineMatch[1]) {
-        const afterLine = tail.slice(lineMatch[0].length)
-        if (/^\s*(?:[-–—~～]\s*第?\s*\d+\s*行|[、,，和及与/]\s*第\s*\d+\s*行)/.test(afterLine)) {
-          ambiguous = true
-          break
-        }
-        lines.add(Number(lineMatch[1]))
-        continue
-      }
-      if (/^\s*第\s*\d+\s*[-–—~～、,，]/.test(tail)) {
-        ambiguous = true
-        break
-      }
-    }
-    if (ambiguous || lines.size !== 1) return null
-    return lines.values().next().value ?? null
-  }
-  const extractIssueMetricLabel = (markdownText: string, pageId: string, lineNumber: number): string | null => {
-    const rows = markdownText.split(/\r?\n/)
-    const rowIndex = lineNumber - 1
-    if (rowIndex < 2 || rowIndex >= rows.length) return null
-    const rawLine = rows[rowIndex]
-    if (rawLine === undefined || isMetricTableSeparator(rawLine)) return null
-    const cells = splitMetricTableCells(rawLine)
-    if (!cells) return null
-    let hasHeaderAndSeparator = false
-    for (let i = rowIndex - 1; i >= 1; i--) {
-      const prev = rows[i]
-      if (prev === undefined) break
-      if (isMetricTableSeparator(prev)) {
-        const header = rows[i - 1]
-        hasHeaderAndSeparator = header !== undefined && splitMetricTableCells(header) !== null && !isMetricTableSeparator(header)
-        break
-      }
-      if (!splitMetricTableCells(prev)) break
-    }
-    if (!hasHeaderAndSeparator && !(/^metrics-d\d+$/i.test(pageId.trim()) && cells.length === 5 && /\[source:\s*[^\s\]][^\]]*\]/i.test(cells[4] ?? ''))) return null
-    const pageDocMatch = /^metrics[-_]([a-z0-9_-]+)$/i.exec(pageId.trim())
-    const pageDocId = pageDocMatch?.[1]?.toLowerCase() ?? null
-    const cids = new Set<string>()
-    const cidDocs = new Set<string>()
-    const cidRe = /(?<!\[)\[([a-z0-9_-]+)-c(\d+)\](?!\])/gi
-    let m: RegExpExecArray | null
-    while ((m = cidRe.exec(rawLine)) !== null) {
-      const doc = m[1]?.toLowerCase()
-      if (!doc) continue
-      cids.add(m[0].toLowerCase())
-      cidDocs.add(doc)
-    }
-    if (cids.size !== 1 || cidDocs.size !== 1) return null
-    const cidDoc = cidDocs.values().next().value
-    if (!cidDoc) return null
-    if (pageDocId !== null && cidDoc !== pageDocId) return null
-    const sourceDocs = new Set<string>()
-    const sourceRe = /\[source:\s*([^\]]+)\]/gi
-    while ((m = sourceRe.exec(rawLine)) !== null) {
-      const src = m[1]
-      if (!src) continue
-      for (const token of src.split(/[\s,，、;；]+/)) {
-        const clean = token.trim().toLowerCase()
-        if (clean) sourceDocs.add(clean)
-      }
-    }
-    if (sourceDocs.size > 0) {
-      if (sourceDocs.size !== 1 || !sourceDocs.has(cidDoc)) return null
-    } else if (pageDocId === null) {
-      return null
-    }
-    const rawName = cells[0]
-    const rawValue = cells[1]
-    if (rawName === undefined || rawValue === undefined) return null
-    const metricName = cleanMetricCell(rawName)
-    const metricValue = cleanMetricCell(rawValue)
-    if (!metricName || !metricValue) return null
-    if (/^:?-{1,}:?$/.test(metricName) || /^:?-{1,}:?$/.test(metricValue)) return null
-    const refTokenRe = /\[(?:[a-z0-9_-]+-c\d+|source:\s*[^\]]+)\]/i
-    if (refTokenRe.test(metricName) || refTokenRe.test(metricValue)) return null
-    return `${metricName} · ${metricValue}`
-  }
-  const buildIssueCard = (rawItem: string, statusLabel: string, format: Parameters<typeof markdown>[1]) =>
+  const buildIssueCard = (
+    rawItem: string,
+    statusLabel: string,
+    format: Parameters<typeof markdown>[1],
+    pageLinks?: readonly PageLink[],
+  ) =>
     {
+      const resolveIssueLink = createIssueLinkResolver(pageLinks)
+      const resolveIssueDisplay = createIssueDisplayResolver(pageLinks)
       const metricEntries: Array<{
         link: PageLink
         control: HTMLElement
@@ -3123,13 +3729,13 @@ export function renderKnowledge(
           }
         }
         return control
-      }, resolvedDocNames)
+      }, resolvedDocNames, resolveIssueDisplay)
       const tokenCounts = new Map<string, number>()
       for (const entry of metricEntries) {
         tokenCounts.set(entry.initialBodyToken, (tokenCounts.get(entry.initialBodyToken) ?? 0) + 1)
       }
       const replaceCardText = (fromText: string, toText: string) => {
-        if (!fromText || fromText === toText) return
+        if (!fromText || fromText === toText || typeof card.querySelectorAll !== 'function') return
         for (const valueEl of Array.from(card.querySelectorAll<HTMLElement>('.v2-issue-value'))) {
           if (valueEl.childElementCount > 0) continue
           const text = valueEl.textContent ?? ''
@@ -3142,11 +3748,11 @@ export function renderKnowledge(
         entry.control.textContent = entry.summaryLabel
         entry.control.setAttribute('aria-label', entry.summaryLabel)
         if (canReplaceBody) replaceCardText(entry.initialBodyToken, summaryBodyToken)
-        const lineNumber = findUniqueIssueMetricLine(rawItem, entry.link.page_id)
+        const lineNumber = findUniqueIssueMetricLine(rawItem, entry.link.page_id, resolveIssueLink)
         if (lineNumber === null) continue
-        void loadIssueMetricMarkdown(entry.link.page_id).then(markdownText => {
-          if (!markdownText) return
-          const metricLabel = extractIssueMetricLabel(markdownText, entry.link.page_id, lineNumber)
+        void loadIssueMetricPage(entry.link.page_id).then(metricPage => {
+          if (!metricPage || card.isConnected === false) return
+          const metricLabel = extractIssueMetricLabel(metricPage.markdown, entry.link.page_id, lineNumber, metricPage.citations)
           if (!metricLabel) return
           entry.control.textContent = metricLabel
           entry.control.setAttribute('aria-label', metricLabel)
@@ -3171,6 +3777,12 @@ export function renderKnowledge(
         const event = typeof CustomEvent === 'function'
           ? new CustomEvent('wiki-focus-metric', { detail: metricId, bubbles: true })
           : Object.assign(new Event('wiki-focus-metric', { bubbles: true }), { detail: metricId })
+        wrap.dispatchEvent(event)
+      },
+      focusRecord: detail => {
+        const event = typeof CustomEvent === 'function'
+          ? new CustomEvent('wiki-focus-record', { detail, bubbles: true })
+          : Object.assign(new Event('wiki-focus-record', { bubbles: true }), { detail })
         wrap.dispatchEvent(event)
       },
     }
@@ -3211,34 +3823,46 @@ export function renderKnowledge(
     return true
   }
 
-  const references = (page: Page, issue = false): Reference => {
-    const pagesById = new Map(page.links.map(link => [link.page_id, link]))
+  const leadingWikiMarkerRe = /^[\[［]\s*[\[［]\s*[^\[\]［］\n]+?\s*[\]］]\s*[\]］]/
+
+  const references = (
+    page: Page,
+    issue = false,
+    openTarget: (id: string, anchor?: string) => void = openPage,
+    openCite: (citation: string) => void = cite,
+    pageIndex: KnowledgePageIndex<PageLink> = directoryIndex,
+    resolvePageLink: (link: PageLink) => PageLink = resolveLinkSync,
+  ): Reference => {
     return {
       pattern: issue
-        ? /\[\[[^\[\]\n]+\]\](?: \[定位事实\]\(\.\.\/(?:wiki\/)?(?:entities|relations|metrics|open_questions)\/[a-zA-Z0-9_-]+\.md#fact-[a-f0-9]{32}\))?|\[[^\[\]\n]+\]/g
-        : /\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]/g,
+        ? /[\[［]\s*[\[［]\s*[^\[\]［］\n]+?\s*[\]］]\s*[\]］](?: \[定位事实\]\(\.\.\/(?:wiki\/)?(?:entities|relations|metrics|open_questions)\/[a-zA-Z0-9_-]+\.md#fact-[a-f0-9]{32}\))?|\[[^\[\]\n]+\]/g
+        : /[\[［]\s*[\[［]\s*[^\[\]［］\n]+?\s*[\]］]\s*[\]］]|\[[^\[\]\n]+\]/g,
       resolve: marker => {
-        if (marker.startsWith('[[')) {
-          // 路径只用于识别事实定位标记，跳转使用当前详情登记的同版目标编号。
-          try {
-            const end = marker.indexOf(']]')
-            const link = pagesById.get(decodeURIComponent(marker.slice(2, end)))
-            if (!link) return null
-            const anchor = issue ? /#(fact-[a-f0-9]{32})\)$/.exec(marker)?.[1] : undefined
-            const short = pageLinkLabel(link.title)
-            const caption = page.page.category === '知识索引' || short.length <= 30 ? short : `${short.slice(0, 29)}…`
-            const label = anchor ? `${caption} · 定位事实` : caption
-            return { label, title: `查看${link.title}${anchor ? '并定位事实' : ''}`, pageLink: true,
-              preview: control => preview.bind(control, link), open: () => openPage(link.page_id, anchor) }
-          } catch {
-            return null
-          }
+        if (WIKI_LINK_START_RE.test(marker)) {
+          // 路径只用于识别事实定位标记，跳转严格使用当前详情登记的同版唯一目标编号。
+          const wikiPart = leadingWikiMarkerRe.exec(marker)?.[0]
+          const parsed = wikiPart ? parseKnowledgeLinkMarker(wikiPart) : null
+          if (!parsed?.target) return null
+          const link = resolveClickableKnowledgeLink(parsed.target, page.links, pageIndex, resolvePageLink)
+          if (!link) return null
+          const anchor = issue ? /#(fact-[a-f0-9]{32})\)$/.exec(marker)?.[1] : undefined
+          const short = pageLinkLabel(link.title)
+          const caption = page.page.category === '知识索引' || short.length <= 30 ? short : `${short.slice(0, 29)}…`
+          const label = anchor ? `${caption} · 定位事实` : caption
+          return { label, title: `查看${link.title}${anchor ? '并定位事实' : ''}`, pageLink: true,
+            preview: control => preview.bind(control, link), open: () => openTarget(link.page_id, anchor) }
         }
         const raw = marker.slice(1, -1)
         const index = /^[1-9]\d*$/.test(raw) ? Number(raw) - 1 : page.citations.indexOf(raw)
         const citation = page.citations[index]
         const label = issue ? `核对原文 [${index + 1}]` : marker
-        return citation ? { label, title: `查看引用 ${marker}`, open: () => cite(citation) } : null
+        return citation ? { label, title: `查看引用 ${marker}`, open: () => openCite(citation) } : null
+      },
+      plainText: marker => {
+        if (!WIKI_LINK_START_RE.test(marker)) return null
+        const wikiPart = leadingWikiMarkerRe.exec(marker)?.[0]
+        if (!wikiPart) return null
+        return resolveKnowledgeLinkDisplay(wikiPart, pageIndex)
       },
     }
   }
@@ -3246,27 +3870,176 @@ export function renderKnowledge(
   const detailGroup = (label: string, ...children: HTMLElement[]) => node('details', 'knowledge-extra',
     node('summary', '', label), node('div', 'related', ...children))
 
-  const showPage = async (id: string, anchor?: string) => {
-    const request = ++revision
+  /** 图谱知识页弹窗：复用同版 API、安全 Markdown 渲染与 Dialog，关闭后保持图谱画布状态，并过滤异步过期请求。 */
+  const openPageDialog = async (id: string, anchor?: string): Promise<void> => {
+    const pageId = id.trim()
+    if (!pageId || typeof dialog?.show !== 'function') return
+    const request = ++pageDialogRevision
     preview.hide()
-    const actions = node('div', 'knowledge-actions',
-      button(category === '待解决问题' ? '← 返回构建发现' : '← 返回目录', () => back(true), 'link'))
-    if (history.length > 1) actions.append(button('返回上一页', () => back(false), 'link'))
-    content.replaceChildren(actions, loading('正在读取知识页面…'))
-    target.scrollTop = 0
+    const host = node('div', 'v2-page-dialog', loading('正在读取知识页面…'))
+    const initialTitle = directoryById.get(pageId)?.title ?? '知识页面'
+    dialog.show(initialTitle, host)
+    const dialogEl = dialog.element as (HTMLDialogElement | undefined)
+    if (dialogEl && typeof dialogEl.addEventListener === 'function') {
+      dialogEl.addEventListener('close', () => {
+        if (request === pageDialogRevision) invalidatePageDialog()
+      }, { once: true })
+    }
+    const isActive = (): boolean => {
+      if (request !== pageDialogRevision) return false
+      if (wrap.isConnected === false) return false
+      if (dialogEl && typeof dialogEl.showModal === 'function' && !dialogEl.open) return false
+      const dialogBody = dialog.body as (HTMLElement | undefined)
+      if (dialogBody && typeof dialogBody.contains === 'function' && !dialogBody.contains(host)) return false
+      return true
+    }
     try {
-      const page = await api.page(version, id)
-      if (page.page.page_id !== id) throw new Error('收到的页面与当前知识条目不一致。')
-      if (request !== revision) return
+      const page = await api.page(version, pageId)
+      if (page.page.page_id !== pageId) throw new Error('收到的页面与当前知识条目不一致。')
+      if (!isActive()) return
       const missingLinks = [page.page, ...page.links, ...(page.backlinks ?? []), ...(page.split_pages ?? [])]
         .filter(link => !directoryById.has(link.page_id))
       if (missingLinks.length && needsDocumentNames(missingLinks)) {
         await ensureDocNames()
-        if (request !== revision) return
+        if (!isActive()) return
       }
-      const displayTitle = resolveLinkSync(page.page).title
+      const resolvedPage = resolveLinkSync(page.page)
+      const displayTitle = resolvedPage.title
+      const openInDialog = (nextId: string, nextAnchor?: string) => {
+        void openPageDialog(nextId, nextAnchor)
+      }
+      const dialogPageControl = (link: PageLink, label = pageLinkLabel(link.title)) => {
+        const control = button(label, () => openInDialog(link.page_id), 'chip knowledge-related-link')
+        control.setAttribute('aria-label', link.title)
+        preview.bind(control, link)
+        return control
+      }
       const index = page.page.category === '知识索引'
-      const body = markdown(page.markdown, references(page, page.page.category === '构建疑问'), true)
+      const body = markdown(page.markdown, references(page, page.page.category === '构建疑问', openInDialog), true)
+      const first = body.firstElementChild
+      const heading = first?.tagName === 'H1' && isSamePageHeading(first.textContent, page.page, displayTitle) ? first : null
+      if (heading && heading.textContent !== displayTitle) {
+        if (typeof heading.replaceChildren === 'function') heading.replaceChildren(displayTitle)
+        else heading.textContent = displayTitle
+      }
+      const title = heading ?? node('h1', '', displayTitle)
+      if (index) separateIndexLinks(body)
+      const sections = foldKnowledgeSections(body, index)
+      const actions = node('div', 'knowledge-actions v2-page-dialog-actions')
+      let syncSections: (() => void) | null = null
+      if (sections.length) {
+        const toggle = button('全部收起', () => {
+          const open = sections.every(section => !section.open)
+          for (const section of sections) section.open = open
+          update()
+        }, 'chip')
+        const update = () => { toggle.textContent = sections.some(section => section.open) ? '全部收起' : '全部展开' }
+        syncSections = update
+        for (const section of sections) section.addEventListener('toggle', update)
+        update()
+        actions.append(toggle)
+      }
+      const description = pageDescription(resolvedPage)
+      const aliases = page.aliases ?? []
+      const pageInfo = node('details', 'knowledge-page-info', node('summary', '', '页面信息'),
+        node('div', '', node('div', '', `页面编号 · ${pageId}`),
+          aliases.length > 0 && node('div', '', `别名 · ${aliases.join('、')}`)))
+      pageInfo.name = 'knowledge-page-meta'
+      const meta = node('div', 'knowledge-meta', node('small', '', `${page.page.category} · ${versionLabel}`), pageInfo)
+      const backlinks = page.backlinks
+      const splits = page.split_pages ?? []
+      const observation = [backlinks && `引用此页 · ${backlinks.length}`, splits.length && '拆分记录'].filter(Boolean).join(' / ')
+      if (observation) {
+        const trace = node('details', 'knowledge-observation', node('summary', '', observation),
+          splits.length > 0 && node('section', '', node('strong', '', '拆分记录'),
+            node('div', 'related', ...splits.map(link => dialogPageControl(resolveLinkSync(link))))),
+          backlinks && node('section', '', node('strong', '', '引用此页的知识页面'),
+            backlinks.length ? node('div', 'related', ...backlinks.map(link => dialogPageControl(resolveLinkSync(link))))
+              : node('p', 'muted', '暂无反向引用。')))
+        trace.name = pageInfo.name
+        meta.append(trace)
+      }
+      const article = node('article', 'knowledge-article v2-page-dialog-article', title,
+        description && node('p', 'knowledge-description', description), meta, body)
+      if (!index && page.links.length) {
+        article.append(detailGroup('关联页面', ...page.links.map(link => dialogPageControl(resolveLinkSync(link)))))
+      }
+      if (page.citations.length) {
+        article.append(detailGroup('来源', ...page.citations.map((citation, position) =>
+          button(`引用 ${position + 1}`, () => cite(citation), 'chip'))))
+      }
+      const revealFact = enhanceKnowledgeArticle(article, body, index, page.page.category)
+      syncSections?.()
+      host.replaceChildren(...(actions.childNodes.length ? [actions, article] : [article]))
+      if (displayTitle !== initialTitle && isActive()) {
+        dialog.show(displayTitle, host)
+      }
+      if (anchor) {
+        const fact = revealFact(anchor) ?? (typeof body.querySelector === 'function' ? body.querySelector<HTMLElement>(`[data-fact="${anchor}"]`) : null)
+        if (fact) {
+          const section = typeof fact.closest === 'function' ? fact.closest('details') : null
+          if (section) section.open = true
+          syncSections?.()
+          if (fact.classList && typeof fact.classList.add === 'function') fact.classList.add('fact-located')
+          if (typeof fact.scrollIntoView === 'function') fact.scrollIntoView({ block: 'center' })
+        } else {
+          article.prepend(node('p', 'notice', '当前知识页没有登记的事实位置。'))
+        }
+      }
+    } catch (error) {
+      if (isActive()) host.replaceChildren(problem(error, () => void openPageDialog(pageId, anchor)))
+    }
+  }
+
+  const showPage = async (id: string, anchor?: string, targetRunId = version, targetVersionLabel = versionLabel) => {
+    const request = ++revision
+    preview.hide()
+    const backLabel = category === '已选中疑问'
+      ? '← 返回已选中疑问'
+      : category === '全部疑问'
+        ? '← 返回全部疑问'
+        : category === '待解决问题'
+          ? '← 返回构建发现'
+          : '← 返回目录'
+    const actions = node('div', 'knowledge-actions', button(backLabel, () => back(true), 'link'))
+    if (history.length > 1) actions.append(button('返回上一页', () => back(false), 'link'))
+    content.replaceChildren(actions, loading('正在读取知识页面…'))
+    target.scrollTop = 0
+    const isCurrentVersion = targetRunId === version
+    try {
+      const page = await api.page(targetRunId, id)
+      if (page.page.page_id !== id) throw new Error('收到的页面与当前知识条目不一致。')
+      if (request !== revision) return
+      let resolveForPage = resolveLinkSync
+      let indexForPage = directoryIndex
+      if (isCurrentVersion) {
+        const missingLinks = [page.page, ...page.links, ...(page.backlinks ?? []), ...(page.split_pages ?? [])]
+          .filter(link => !directoryById.has(link.page_id))
+        if (missingLinks.length && needsDocumentNames(missingLinks)) {
+          await ensureDocNames()
+          if (request !== revision) return
+        }
+      } else {
+        const loader = typeof api.runDocuments === 'function' ? (runId: string) => api.runDocuments(runId) : undefined
+        const histDocNames = await loadRunDocumentNames(targetRunId, loader)
+        if (request !== revision) return
+        const histLinks = [page.page, ...page.links, ...(page.backlinks ?? []), ...(page.split_pages ?? [])]
+        const histIndex = createKnowledgePageIndex(histLinks, link => ({
+          ...link,
+          title: resolvePageDisplayTitle(link, histDocNames),
+        }))
+        indexForPage = histIndex
+        resolveForPage = (link: PageLink) => {
+          const title = replaceKnowledgeLinksInText(resolvePageDisplayTitle(link, histDocNames), histIndex)
+          return title === link.title ? link : { ...link, title }
+        }
+      }
+      const resolvedPage = resolveForPage(page.page)
+      const displayTitle = resolvedPage.title
+      const index = page.page.category === '知识索引'
+      const openInTarget = (nextId: string, nextAnchor?: string) => openPage(nextId, nextAnchor, targetRunId, targetVersionLabel)
+      const citeInTarget = (citation: string) => cite(citation, targetRunId)
+      const body = markdown(page.markdown, references(page, page.page.category === '构建疑问', openInTarget, citeInTarget, indexForPage, resolveForPage), true)
       const first = body.firstElementChild
       const heading = first?.tagName === 'H1' && isSamePageHeading(first.textContent, page.page, displayTitle) ? first : null
       if (heading && heading.textContent !== displayTitle) {
@@ -3289,13 +4062,13 @@ export function renderKnowledge(
         update()
         actions.append(toggle)
       }
-      const description = pageDescription(page.page)
+      const description = pageDescription(resolvedPage)
       const aliases = page.aliases ?? []
       const pageInfo = node('details', 'knowledge-page-info', node('summary', '', '页面信息'),
         node('div', '', node('div', '', `页面编号 · ${id}`),
           aliases.length > 0 && node('div', '', `别名 · ${aliases.join('、')}`)))
       pageInfo.name = 'knowledge-page-meta'
-      const meta = node('div', 'knowledge-meta', node('small', '', `${page.page.category} · ${versionLabel}`),
+      const meta = node('div', 'knowledge-meta', node('small', '', `${page.page.category} · ${targetVersionLabel}`),
         pageInfo)
       const backlinks = page.backlinks
       const splits = page.split_pages ?? []
@@ -3303,18 +4076,18 @@ export function renderKnowledge(
       if (observation) {
         const trace = node('details', 'knowledge-observation', node('summary', '', observation),
           splits.length > 0 && node('section', '', node('strong', '', '拆分记录'),
-            node('div', 'related', ...splits.map(link => pageControl(link)))),
+            node('div', 'related', ...splits.map(link => pageControl(resolveForPage(link), undefined, targetRunId, targetVersionLabel)))),
           backlinks && node('section', '', node('strong', '', '引用此页的知识页面'),
-            backlinks.length ? node('div', 'related', ...backlinks.map(link => pageControl(resolveLinkSync(link))))
+            backlinks.length ? node('div', 'related', ...backlinks.map(link => pageControl(resolveForPage(link), undefined, targetRunId, targetVersionLabel)))
               : node('p', 'muted', '暂无反向引用。')))
         trace.name = pageInfo.name
         meta.append(trace)
       }
       const article = node('article', 'panel knowledge-article', title,
         description && node('p', 'knowledge-description', description), meta, body)
-      if (!index && page.links.length) article.append(detailGroup('关联页面', ...page.links.map(link => pageControl(resolveLinkSync(link)))))
+      if (!index && page.links.length) article.append(detailGroup('关联页面', ...page.links.map(link => pageControl(resolveForPage(link), undefined, targetRunId, targetVersionLabel))))
       if (page.citations.length) article.append(detailGroup('来源', ...page.citations.map((citation, position) =>
-        button(`引用 ${position + 1}`, () => cite(citation), 'chip'))))
+        button(`引用 ${position + 1}`, () => citeInTarget(citation), 'chip'))))
       const revealFact = enhanceKnowledgeArticle(article, body, index, page.page.category)
       syncSections?.()
       content.replaceChildren(actions, article)
@@ -3329,7 +4102,7 @@ export function renderKnowledge(
         } else article.prepend(node('p', 'notice', '当前知识页没有登记的事实位置。'))
       }
     } catch (error) {
-      if (request === revision) content.replaceChildren(actions, problem(error, () => void showPage(id, anchor)))
+      if (request === revision) content.replaceChildren(actions, problem(error, () => void showPage(id, anchor, targetRunId, targetVersionLabel)))
     }
   }
 
@@ -3339,14 +4112,25 @@ export function renderKnowledge(
       gap.chat_id !== null && gap.turn_no !== null && button(`返回原始问题 · 第 ${gap.turn_no} 轮`, () => {
         const request = revision
         if (gap.chat_id !== null && gap.turn_no !== null) openChat(gap.chat_id, gap.turn_no, {
-          current: () => wrap.isConnected && request === revision && category === '待解决问题',
-          refresh: () => void showGaps(),
+          current: () => wrap.isConnected && request === revision && category === '全部疑问',
+          refresh: () => void showIssues('all', { retryChatGaps: true }),
         })
       }, 'link'),
     )) : [node('p', 'muted', '暂无记录。')]),
   )
 
   // 从同版的已发布疑问页读取允许跳转的目标。报告摘要和临时缺口仅显示文字。
+  const getIssueCardVisibleText = (card: HTMLElement): string => {
+    const parts: string[] = []
+    for (const child of Array.from(card.childNodes ?? [])) {
+      if (child && typeof child === 'object' && 'tagName' in child && (child as HTMLElement).tagName === 'DETAILS') {
+        continue
+      }
+      parts.push(child.textContent ?? '')
+    }
+    return parts.join(' ')
+  }
+
   const issueGroup = (entry: PageLink, initiallyOpen: boolean) => {
     const body = node('div', 'gap-row')
     const group = node('details', '', node('summary', '', formatIssueTitle(entry.title)), body)
@@ -3356,13 +4140,69 @@ export function renderKnowledge(
         const page = await api.page(version, entry.page_id)
         if (page.page.page_id !== entry.page_id) throw new Error('收到的疑问页与当前知识条目不一致。')
         const format = references(page, true)
-        body.replaceChildren(...groupBuildIssues(page.markdown).map(({ label, items }) => {
-          const status = node('details', 'knowledge-issue-status', node('summary', '', `${label} · ${items.length}`),
-            ...items.map(item => buildIssueCard(item, label, format)))
-          status.open = label !== '已解决'
-          enhanceIssueStatus(status)
-          return status
+        const grouped = groupBuildIssues(page.markdown).map(({ label, items }) => ({
+          label,
+          cards: items.map(item => buildIssueCard(item, label, format, page.links)),
         }))
+        const totalCards = grouped.reduce((sum, item) => sum + item.cards.length, 0)
+        const listHost = node('div', 'v2-issue-groups')
+        const renderGrouped = (query: string): number => {
+          const trimmed = query.trim()
+          if (!trimmed) {
+            listHost.replaceChildren(...grouped.map(({ label, cards }) => {
+              const status = node('details', 'knowledge-issue-status', node('summary', '', `${label} · ${cards.length}`), ...cards)
+              status.open = label !== '已解决'
+              enhanceIssueStatus(status)
+              return status
+            }))
+            return totalCards
+          }
+          let matchedCount = 0
+          const filteredSections: HTMLElement[] = []
+          for (const { label, cards } of grouped) {
+            const matched = cards.filter(card => matchesTextQuery(getIssueCardVisibleText(card), trimmed))
+            if (!matched.length) continue
+            matchedCount += matched.length
+            const status = node('details', 'knowledge-issue-status', node('summary', '', `${label} · ${matched.length}`), ...matched)
+            status.open = true
+            filteredSections.push(status)
+          }
+          listHost.replaceChildren(...(filteredSections.length ? filteredSections : [node('p', 'muted reading-empty', '没有匹配的疑问条目。')]))
+          return matchedCount
+        }
+        renderGrouped('')
+        if (totalCards > 0) {
+          const filterBar = node('div', 'reading-filter v2-issue-filter')
+          const input = node('input', 'reading-filter-input')
+          input.type = 'search'
+          input.placeholder = '搜索疑问标题、正文或关联知识'
+          input.setAttribute('aria-label', input.placeholder)
+          const stat = node('span', 'muted reading-filter-stat')
+          const clearBtn = button('清空', () => {
+            input.value = ''
+            apply('')
+            if (typeof input.focus === 'function') input.focus()
+          }, 'link reading-filter-clear')
+          clearBtn.hidden = true
+          const apply = (next: string) => {
+            const matched = renderGrouped(next)
+            const active = next.trim().length > 0
+            clearBtn.hidden = !active
+            stat.textContent = active ? `匹配 ${matched} / ${totalCards} 条疑问` : ''
+          }
+          input.addEventListener('input', () => apply(input.value))
+          input.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && input.value) {
+              event.stopPropagation()
+              input.value = ''
+              apply('')
+            }
+          })
+          filterBar.append(input, clearBtn, stat)
+          body.replaceChildren(filterBar, listHost)
+        } else {
+          body.replaceChildren(listHost)
+        }
       } catch (error) {
         body.replaceChildren(problem(error, () => void load()))
       }
@@ -3374,61 +4214,217 @@ export function renderKnowledge(
     return group
   }
 
-  const showGaps = async () => {
-    category = '待解决问题'
+  let issueBrowserModulePromise: Promise<typeof import('./issue-browser')> | undefined
+  let issuesPayload: RunIssuesPayload | null = null
+  let issuesPromise: Promise<RunIssuesPayload> | undefined
+  let issueTabCounts: { selectedCount: number | null; totalCount: number } | null = null
+  let publishedRunIdsPromise: Promise<ReadonlySet<string>> | undefined
+  const historicalPagesByRun = new Map<string, ReadonlySet<string>>()
+  const historicalPagesPromises = new Map<string, Promise<ReadonlySet<string> | null>>()
+  let chatGapsState: ChatGapsState = { status: 'loading' }
+  let chatGapsLoaded = false
+
+  const isDisconnected = (): boolean => wrap.isConnected === false
+  void [gapList, issueGroup, enhanceGapSection, enhanceFindingsSection]
+
+  const loadIssueBrowser = () => {
+    if (!issueBrowserModulePromise) {
+      issueBrowserModulePromise = import('./issue-browser').catch(error => {
+        issueBrowserModulePromise = undefined
+        throw error
+      })
+    }
+    return issueBrowserModulePromise
+  }
+
+  const ensureRunIssues = async (): Promise<{
+    mod: typeof import('./issue-browser')
+    payload: RunIssuesPayload
+  }> => {
+    const mod = await loadIssueBrowser()
+    if (!issuesPromise) {
+      const pending = mod.fetchRunIssues(version).then(payload => {
+        issuesPayload = payload
+        issueTabCounts = mod.resolveIssueTabCounts(payload)
+        return payload
+      }).catch(error => {
+        if (issuesPromise === pending) issuesPromise = undefined
+        throw error
+      })
+      issuesPromise = pending
+    }
+    const [payload] = await Promise.all([issuesPromise, ensureDocNames().catch(() => resolvedDocNames)])
+    return { mod, payload }
+  }
+
+  const ensurePublishedRunIds = (): Promise<ReadonlySet<string>> => {
+    if (publishedRunIdsPromise) return publishedRunIdsPromise
+    const pending = Promise.all([api.libraries(), api.runs()]).then(([libraries, runs]) => {
+      const ids = new Set<string>([version])
+      const owner = libraries.find(lib => !lib.archived && lib.run_ids.includes(version))
+      if (!owner) return ids
+      const unavailable = new Set<string>([
+        ...(owner.candidate_run_ids ?? []),
+        ...(owner.discarded_run_ids ?? []),
+      ])
+      const ready = new Set<string>(runs.filter(run => run.status === 'ready').map(run => run.run_id))
+      for (const runId of owner.run_ids) {
+        if (ready.has(runId) && !unavailable.has(runId)) ids.add(runId)
+      }
+      return ids
+    }).catch(() => new Set<string>([version]))
+    publishedRunIdsPromise = pending
+    return pending
+  }
+
+  const buildHistoricalAccess = async (payload: RunIssuesPayload): Promise<HistoricalVersionAccess> => {
+    const hasHistorical = payload.rounds.some(round => round.run_id !== version)
+    const publishedRunIds = hasHistorical ? await ensurePublishedRunIds() : new Set<string>([version])
+    historicalPagesByRun.set(version, new Set(directoryById.keys()))
+    const ensurePages = (runId: string): Promise<ReadonlySet<string> | null> => {
+      if (!publishedRunIds.has(runId)) return Promise.resolve(null)
+      const cached = historicalPagesByRun.get(runId)
+      if (cached) return Promise.resolve(cached)
+      const existing = historicalPagesPromises.get(runId)
+      if (existing) return existing
+      const pending = api.pages(runId).then(pages => {
+        const ids = new Set(pages.map(page => page.page_id))
+        historicalPagesByRun.set(runId, ids)
+        return ids
+      }).catch(() => {
+        historicalPagesPromises.delete(runId)
+        return null
+      })
+      historicalPagesPromises.set(runId, pending)
+      return pending
+    }
+    return { publishedRunIds, pagesByRunId: historicalPagesByRun, ensurePages }
+  }
+
+  const loadChatGaps = async (force = false): Promise<ChatGapsState> => {
+    if (chatGapsLoaded && !force && chatGapsState.status === 'ready') return chatGapsState
+    chatGapsState = { status: 'loading' }
+    try {
+      const [gaps, chats] = await Promise.all([api.gaps(version), api.chats(version)])
+      const names = new Map(chats.map(chat => [chat.chat_id, chat.title]))
+      const entries: ChatGapEntry[] = gaps
+        .filter(gap => gap.origin === 'chat')
+        .map(gap => {
+          const title = gap.chat_id ? names.get(gap.chat_id) : undefined
+          return {
+            message: gap.message,
+            chat_id: gap.chat_id,
+            turn_no: gap.turn_no,
+            ...(title ? { chat_title: title } : {}),
+          }
+        })
+      chatGapsLoaded = true
+      chatGapsState = { status: 'ready', items: entries }
+      return chatGapsState
+    } catch (error) {
+      chatGapsLoaded = false
+      chatGapsState = {
+        status: 'error',
+        error,
+        retry: () => { void showIssues('all', { retryChatGaps: true }) },
+      }
+      return chatGapsState
+    }
+  }
+
+  const showIssues = async (mode: 'selected' | 'all', options?: { retryChatGaps?: boolean }) => {
+    category = mode === 'selected' ? '已选中疑问' : '全部疑问'
     search.value = ''
     window.clearTimeout(debounce)
     history.length = 0
     preview.hide()
     drawTabs()
     const request = ++revision
-    content.replaceChildren(loading())
+    if (!issuesPayload) content.replaceChildren(loading('正在读取疑问清单…'))
     target.scrollTop = 0
     try {
-      const [gaps, chats] = await Promise.all([api.gaps(version), api.chats(version)])
-      if (request !== revision) return
-      const names = new Map(chats.map(chat => [chat.chat_id, chat.title]))
-      const chatGaps = gaps.filter(gap => gap.origin === 'chat').map(gap => ({
-        ...gap,
-        message: gap.chat_id && names.get(gap.chat_id)
-          ? `${names.get(gap.chat_id)} · ${gap.message}` : gap.message,
-      }))
-      const issues = directory.filter(item => item.category === '构建疑问')
-      const pending = gaps.filter(gap => gap.origin === 'build')
-      const findings = node('section', 'panel knowledge-issues', node('h2', '', '构建发现'),
-        ...issues.map((entry, index) => issueGroup(entry, index === 0)))
-      if (pending.length) {
-        const summary = node('details', 'knowledge-extra', node('summary', '', '构建摘要'),
-          ...pending.map(gap => node('p', '', gap.message)))
-        summary.open = !issues.length
-        findings.append(summary)
-      } else if (!issues.length) findings.append(node('p', 'muted', '暂无记录。'))
-      const chatSection = gapList('会话发现', chatGaps)
-      enhanceGapSection(chatSection)
-      enhanceFindingsSection(findings)
-      content.replaceChildren(chatSection, findings)
+      const issuesTask = ensureRunIssues()
+      const chatTask = mode === 'all' ? loadChatGaps(Boolean(options?.retryChatGaps)) : null
+      const [{ mod, payload }, chatState] = await Promise.all([
+        issuesTask,
+        chatTask ?? Promise.resolve<ChatGapsState>({ status: 'loading' }),
+      ])
+      if (request !== revision || isDisconnected()) return
+      const historicalAccess = await buildHistoricalAccess(payload)
+      if (request !== revision || isDisconnected()) return
+      drawTabs()
+      const callbacks = {
+        openPage: (pageId: string, anchor?: string, targetRunId?: string, targetVersionLabel?: string) => {
+          openPage(pageId, anchor, targetRunId ?? version, targetVersionLabel ?? versionLabel)
+        },
+        openCitations: (citationIds: readonly string[], targetRunId?: string) => {
+          openCitations(citationIds, targetRunId ?? version)
+        },
+        switchToAll: () => void showIssues('all'),
+        switchToSelected: () => void showIssues('selected'),
+        openChatGap: (chatId: string, turnNo: number) => {
+          openChat(chatId, turnNo, {
+            current: () => !isDisconnected() && request === revision && category === '全部疑问',
+            refresh: () => void showIssues('all', { retryChatGaps: true }),
+          })
+        },
+      }
+      const view = mode === 'selected'
+        ? mod.renderSelectedIssuesView({
+          payload,
+          currentRunId: version,
+          versionLabel,
+          directory,
+          directoryIndex,
+          docNames: resolvedDocNames,
+          historicalAccess,
+          callbacks,
+        })
+        : mod.renderAllIssuesView({
+          payload,
+          currentRunId: version,
+          versionLabel,
+          directory,
+          directoryIndex,
+          docNames: resolvedDocNames,
+          historicalAccess,
+          chatGaps: chatState,
+          callbacks,
+        })
+      content.replaceChildren(view)
     } catch (error) {
-      if (request === revision) content.replaceChildren(problem(error, () => void showGaps()))
+      if (request !== revision || isDisconnected()) return
+      content.replaceChildren(problem(error, () => void showIssues(mode, options)))
     }
   }
 
-  const categoryOrder = ['知识规范', '知识索引', '阅读指南', '风险清单', '实体', '关系', '指标', '构建疑问']
+  const categoryOrder = ['知识规范', '知识索引', '阅读指南', '风险清单', '实体', '关系', '指标']
+  const specialTabs = new Set(['构建疑问', '待解决问题', '已选中疑问', '全部疑问'])
+
+  function issueTabButton(label: string, count: number | null | undefined, active: boolean, onClick: () => void) {
+    const btn = button('', onClick, active ? 'current' : '')
+    btn.append(label)
+    if (typeof count === 'number') btn.append(' ', node('span', 'ib-tab-count', String(count)))
+    return pressed(btn, active)
+  }
 
   function drawTabs() {
     const seen = new Set(directory.map(page => page.category))
-    seen.delete('待解决问题')
+    for (const special of specialTabs) seen.delete(special)
     for (const name of categoryOrder) seen.delete(name)
     const categories = [...categoryOrder, ...seen]
     const selected = search.value.trim() ? '' : category
-    tabs.replaceChildren(...categories.map(name => pressed(button(name, () => {
-      category = name
-      search.value = ''
-      window.clearTimeout(debounce)
-      pager.reset()
-      void showDirectory()
-    }, selected === name ? 'current' : ''), selected === name)),
-    pressed(button('待解决问题', () => void showGaps(), category === '待解决问题' ? 'current' : ''),
-      category === '待解决问题'))
+    tabs.replaceChildren(
+      ...categories.map(name => pressed(button(name, () => {
+        category = name
+        search.value = ''
+        window.clearTimeout(debounce)
+        pager.reset()
+        void showDirectory()
+      }, selected === name ? 'current' : ''), selected === name)),
+      issueTabButton('已选中疑问', issueTabCounts?.selectedCount, selected === '已选中疑问', () => void showIssues('selected')),
+      issueTabButton('全部疑问', issueTabCounts?.totalCount, selected === '全部疑问', () => void showIssues('all')),
+    )
   }
 
   async function showDirectory() {
@@ -3490,8 +4486,9 @@ export function renderKnowledge(
       const docNames = needsDocumentNames(rawDirectory) ? await ensureDocNames() : resolvedDocNames
       directory = formatKnowledgeDirectory(rawDirectory, docNames)
       directoryById = new Map(directory.map(page => [page.page_id, page]))
+      directoryIndex = createKnowledgePageIndex(directory)
       category = directory.find(page => page.category === '知识索引')?.category
-        ?? directory.find(page => page.category !== '待解决问题')?.category ?? ''
+        ?? directory.find(page => !specialTabs.has(page.category))?.category ?? ''
       search.disabled = false
       void showDirectory()
     } catch (error) {
@@ -3503,8 +4500,11 @@ export function renderKnowledge(
     revision += 1
     pager.reset()
     preview.hide()
-    if (category === '待解决问题') category = directory.find(page => page.category !== '待解决问题')?.category ?? ''
+    if (specialTabs.has(category)) category = directory.find(page => !specialTabs.has(page.category))?.category ?? ''
     debounce = window.setTimeout(() => void showDirectory(), 240)
   })
-  mountKnowledgeGraphInReading({ target, wrap, content, preview, search, tabs, runId: version, versionLabel, openPage, openCitation: cite, ...{ getPageLabels: () => directory } }); void start()
+  mountKnowledgeGraphInReading({
+    target, wrap, content, preview, search, tabs, runId: version, versionLabel, openPage, openCitation: cite,
+    ...{ getPageLabels: () => directory, openPageDialog },
+  }); void start()
 }

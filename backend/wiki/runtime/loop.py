@@ -409,6 +409,9 @@ class _ContextSize:
 class InquiryStream(Protocol):
     """预览同一轮的普通文本，在无工具回执后核验并交付。"""
 
+    @property
+    def preview_enabled(self) -> bool: ...
+
     def open_round(self) -> None: ...
     async def feed(self, delta: str) -> None: ...
     async def discard_round(self) -> None: ...
@@ -526,12 +529,13 @@ class ToolLoop:
         archive_messages: tuple[JsonObject, ...] | None = None,
         inquiry_observer: InquiryObserver | None = None,
         inquiry_feedback: tuple[JsonObject, ...] = (), retry_turn: bool = False, purpose: str = "工具对话",
+        inquiry_text: InquiryStream | None = None,  # 问答可撤销预览，其他回调仍只收最终文本。
     ) -> tuple[ModelReply, RequestRecord]:
         if self.generic_recovery:
             return await self._ask_recoverable(
                 request, control, on_delta, batch_quota=batch_quota, round_number=round_number,
                 archive_messages=archive_messages, inquiry_observer=inquiry_observer,
-                inquiry_feedback=inquiry_feedback, purpose=purpose,
+                inquiry_feedback=inquiry_feedback, purpose=purpose, inquiry_text=inquiry_text,
             )
         attempt = 0
         previous_request = None
@@ -591,8 +595,9 @@ class ToolLoop:
         self, request: ModelRequest, control: _Control, on_delta: Callable[[str], Awaitable[None]] | None,
         *, batch_quota: BatchQuota | None, round_number: int,
         archive_messages: tuple[JsonObject, ...] | None, inquiry_observer: InquiryObserver | None,
-        inquiry_feedback: tuple[JsonObject, ...], purpose: str,
+        inquiry_feedback: tuple[JsonObject, ...], purpose: str, inquiry_text: InquiryStream | None = None,
     ) -> tuple[ModelReply, RequestRecord]:
+        live = inquiry_text if inquiry_text is not None and inquiry_text.preview_enabled else None
         destination = getattr(self._model, "destination_digest", None)
         if not isinstance(destination, str) or not re.fullmatch(r"[0-9a-f]{64}", destination):
             raise RuntimeFailure("CHANNEL_STOPPED")
@@ -614,7 +619,7 @@ class ToolLoop:
         if inquiry_round is not None and inquiry_round.selected is not None:
             control.checkpoint()
             reply, recovered = inquiry_round.selected
-            if on_delta is not None and not reply.calls and reply.content:
+            if live is None and on_delta is not None and not reply.calls and reply.content:
                 await on_delta(reply.content)
             return reply, recovered
         additional = checkpoint is not None and checkpoint._additional == inquiry_key
@@ -660,6 +665,15 @@ class ToolLoop:
                 return reply, RequestRecord(0, reply.usage, reply.reported_effort, physical)
 
             await self._retry_wait(control, start.ready_after)
+            draft = {"open": True, "streamed": False}  # 仅属于本次尝试的预览状态。
+
+            async def relay(delta: str, draft: dict[str, bool] = draft) -> None:
+                if not draft["open"]:
+                    raise RuntimeFailure("CANCELLED")  # 已结束尝试的迟到片段不得串入后续尝试。
+                assert live is not None
+                draft["streamed"] = draft["streamed"] or bool(delta)
+                await live.feed(delta)
+
             token = current_request.set(physical)
             inquiry_token = current_inquiry.set(
                 None if control.inquiry_conversation is None
@@ -669,7 +683,8 @@ class ToolLoop:
                     restricted("模型输入与组装", messages=send_request.messages, tools=send_request.tools,
                                model=send_request.model, max_tokens=send_request.max_tokens, stream_text=send_request.stream_text)
                 reply, receipt = await self._ask_once(
-                    send_request, control, self._discard_delta if on_delta is not None else None,
+                    send_request, control,
+                    relay if live else self._discard_delta if on_delta is not None else None,
                     batch_quota=batch_quota, round_number=round_number, archive_messages=archive_messages,
                     inquiry_observer=inquiry_observer, inquiry_feedback=inquiry_feedback,
                     mark_inquiry_send=mark_inquiry_send, mark_inquiry_closed=mark_inquiry_closed,
@@ -690,7 +705,9 @@ class ToolLoop:
                 if inquiry_round is not None:
                     inquiry_round.selected = replace(reply, reasoning_content=None, response_id=None), receipt
                     inquiry_round.retryable = False
-                if on_delta is not None and not reply.calls and reply.content:
+                if on_delta is not None and not reply.calls and reply.content and not draft["streamed"]:
+                    if live is not None:
+                        live.open_round()  # 非流回复只补发一次整段，去掉空片段。
                     await on_delta(reply.content)
                 return reply, receipt
             except RetryableTransport as error:
@@ -707,10 +724,17 @@ class ToolLoop:
                                   retryable=True, ready_after=retry_at, cleanup_pending=physical.cleanup_pending)
                 # 额外人工授权只允许一笔，自动名额用尽的轮次在下次受理时重新核对。
                 if index or start.ordinal >= 2 or additional:
+                    if live is not None:
+                        live.open_round()  # 终态替换预览，只清空本侧草稿。
                     raise DeliveryStopped("当前轮补试已用尽，已保存断点。", uncertain=False) from None
+                if live is not None:
+                    draft["open"] = False
+                    await live.discard_round()  # 进入退避等待前撤回失败尝试的草稿。
                 archive_event("当前轮补试", round=round_number, reason=error.code, retry=1)
             except (RuntimeFailure, asyncio.CancelledError) as error:
                 reason = error.code if isinstance(error, RuntimeFailure) else "CANCELLED"
+                if live is not None:
+                    live.open_round()  # 失败、停止不保留草稿，终态替换预览。
                 if inquiry_round is not None and checkpoint is not None:
                     inquiry_round.retryable = reason == "CANCELLED"
                     if inquiry_round.retryable:
@@ -727,6 +751,7 @@ class ToolLoop:
                         raise DeliveryStopped(str(error), uncertain=False) from None
                 raise
             finally:
+                draft["open"] = False
                 current_inquiry.reset(inquiry_token)
                 current_request.reset(token)
         raise AssertionError("模型轮次没有产生终态。")
@@ -1171,7 +1196,7 @@ class ToolLoop:
                         batch_quota=batch_quota, round_number=round_number,
                         archive_messages=tuple(archive_messages) if archive_messages is not None else None,
                         inquiry_observer=inquiry_observer, inquiry_feedback=inquiry_feedback,
-                        retry_turn=files.public_build,
+                        retry_turn=files.public_build, inquiry_text=inquiry_text,
                     )
                 except LocalToolLoop as failure:
                     if self.private_build and role == "resolver" and isinstance(failure, ConfirmedLocalToolLoop):

@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 from ..application.build_ports import ReleaseEvidence
 from ..model_route import ROUTE_LABEL
@@ -28,6 +28,9 @@ from .material_files import (
     SourceManifest, json_bytes, read_source, read_verified, run_directory,
     write_preparation, write_snapshots,
 )
+
+if TYPE_CHECKING:
+    from ..original_names import OriginalName
 
 _SCHEMAS = Path(__file__).resolve().parent
 _REQUIRED_ARTIFACTS = frozenset({"plan.json", "report.json", "pages.json", "wiki/_index.md"})
@@ -343,7 +346,16 @@ class KnowledgeStore:
                 ))
         deleted = frozenset(key for key, row in heads(connection, run_id).items()
                             if row["sha256"] is None and row["action"] == "delete" and row["actor"] == "human")
-        return restore_original_names(replace(base, deleted_page_ids=deleted), self.original_names_table)
+        return restore_original_names(
+            replace(base, deleted_page_ids=deleted), self._original_name_entries(connection, run_id),
+        )
+
+    def _original_name_entries(self, connection: sqlite3.Connection, run_id: str) -> dict[str, "OriginalName"]:
+        if self.original_names_table is None:
+            return {}
+        from ..original_names import _load_table, effective_entries
+
+        return effective_entries(self, connection, run_id, _load_table(self.original_names_table))
 
     def reserve_append(
         self, version_name: str | None, prepare: Callable[[DerivedBase], PreparedRun],
@@ -436,6 +448,14 @@ class KnowledgeStore:
                     else:
                         require_chat_version(connection, base_run_id)
                         manifest, sources = self.published_sources(connection, base_run_id)
+                        names = self._original_name_entries(connection, base_run_id)
+                        sources = tuple(
+                            replace(source, display_name=entry.original_name)
+                            if (entry := names.get(document.doc_id)) is not None
+                            and (entry.name, entry.sha256) == (document.name, document.snapshot.sha256)
+                            else source
+                            for document, source in zip(manifest.documents, sources, strict=True)
+                        )
                     return {entry.doc_id: source for entry, source in zip(manifest.documents, sources, strict=True)}
 
                 prepared = prepare(lookup)

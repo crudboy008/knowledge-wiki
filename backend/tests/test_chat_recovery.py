@@ -1,8 +1,9 @@
 """在正常应用入口注入合成传输，验证问答恢复和旧流隔离。"""
 
+import asyncio
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,7 +18,7 @@ from fastapi.testclient import TestClient
 from backend.tests.release_fixture import prepare_release
 from backend.tests.test_one_entry import create_fixture_app
 from backend.wiki import main
-from backend.wiki.application.chat_service import ChatService
+from backend.wiki.application.chat_service import AnswerEvent, ChatService
 from backend.wiki.application.material_intake import MaterialIntake
 from backend.wiki.domain.materials import BuildSelection, BuiltinSample, SourceInput
 from backend.wiki.infrastructure.knowledge_store import KnowledgeStore
@@ -26,6 +27,7 @@ from backend.wiki.model_route import MODEL, Connection
 
 _CONNECTION = Connection("https://answer.example.invalid/v1/chat/completions", MODEL, "test-key")
 _QUESTION = "合成主体如何登记？"
+_FAILED_WIKI_DRAFT = "首笔未完成正文"
 _READ = {"tool_calls": [{
     "index": 0, "id": "read", "type": "function",
     "function": {"name": "read_lines",
@@ -33,13 +35,29 @@ _READ = {"tool_calls": [{
 }]}
 
 
-def _response(delta: dict[str, Any], *, interrupted: bool = False) -> httpx.Response:
+class _InterruptedStream(httpx.AsyncByteStream):
+    def __init__(self, body: bytes, subscribed: asyncio.Event) -> None:
+        self.body = body
+        self.subscribed = subscribed
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+        await asyncio.wait_for(self.subscribed.wait(), timeout=5)
+
+
+def _response(
+    delta: dict[str, Any], *, interrupted: bool = False, subscribed: asyncio.Event | None = None,
+) -> httpx.Response:
     frames: list[dict[str, object]] = [{"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}]
     if not interrupted:
         reason = "tool_calls" if "tool_calls" in delta else "stop"
         frames.append({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
         frames.append({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 4}})
     sse = "".join(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n" for frame in frames)
+    if subscribed is not None:
+        assert interrupted
+        return httpx.Response(200, stream=_InterruptedStream(sse.encode(), subscribed),
+                              headers={"Content-Type": "text/event-stream"})
     return httpx.Response(200, text=sse + ("" if interrupted else "data: [DONE]\n\n"),
                           headers={"Content-Type": "text/event-stream"})
 
@@ -90,7 +108,7 @@ class ChatRecoveryTest(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
 
-    def _wiki(self, client: TestClient, chat: str) -> tuple[str, dict[str, Any]]:
+    def _wiki(self, client: TestClient, chat: str, *, failed_preview: bool = False) -> tuple[str, dict[str, Any]]:
         posted = client.post(chat + "/turns", headers=self._headers(client, "ask"), json={"question": _QUESTION})
         self.assertEqual(posted.status_code, 202, posted.text)
         path = f"{chat}/turns/1"
@@ -99,7 +117,11 @@ class ChatRecoveryTest(TestCase):
         final = events[-1]
         self.assertEqual(final["kind"], "done", events)
         self.assertEqual(len([event for event in events if event["result"] is not None]), 1)
-        self.assertNotIn("首笔未完成正文", json.dumps(events, ensure_ascii=False))
+        official = [event for event in events if event["kind"] != "preview"]
+        self.assertNotIn(_FAILED_WIKI_DRAFT, json.dumps(official, ensure_ascii=False))
+        if failed_preview:
+            previews = [event["delta"] for event in events if event["kind"] == "preview"]
+            self.assertEqual(previews, [_FAILED_WIKI_DRAFT, None, final["result"]["answer"]])
         return path, final
 
     def test_restarted_service_and_invalid_instance_headers_make_no_sends(self) -> None:
@@ -129,16 +151,26 @@ class ChatRecoveryTest(TestCase):
         self.assertEqual(self.requests, [])
 
     def test_failed_attempts_reuse_input_and_manual_retry_has_one_send(self) -> None:
+        subscribed = asyncio.Event()
+        original_events = ChatService.events
+
+        def subscribe(
+            service: ChatService, chat_id: str, turn_no: int, stream_id: str, after: int,
+        ) -> AsyncGenerator[AnswerEvent | None, None]:
+            stream = original_events(service, chat_id, turn_no, stream_id, after)
+            subscribed.set()
+            return stream
+
         self.replies.extend((
-            _response({"content": "首笔未完成正文"}, interrupted=True),
+            _response({"content": _FAILED_WIKI_DRAFT}, interrupted=True, subscribed=subscribed),
             _response({"content": "知识侧唯一正文"}),
             _response(_READ),
             _response({"content": "原文失败草稿甲"}, interrupted=True),
             _response({"content": "原文失败草稿乙"}, interrupted=True),
             _response({"content": "用户确认后的草稿"}, interrupted=True),
         ))
-        with self._client() as client:
-            path, wiki = self._wiki(client, self._chat(client))
+        with patch.object(ChatService, "events", subscribe), self._client() as client:
+            path, wiki = self._wiki(client, self._chat(client), failed_preview=True)
             self.assertEqual(wiki["result"]["answer"], "知识侧唯一正文")
             self.assertIsNone(wiki["result"]["tokens"])
             first = client.post(path + "/compare", headers=self._headers(client, "raw"))

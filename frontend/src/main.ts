@@ -902,7 +902,6 @@ class Workspace {
             meta?.documents !== undefined && node('span', '', `${meta.documents} 份文档`),
             meta?.pages !== undefined && node('span', '', `${meta.pages} 个知识页面`))),
         node('div', 'libgroup', !current && button('设为当前', () => void this.setCurrent(run.run_id), 'chip'),
-          button('构建过程', () => this.showRun(run.run_id), 'plain'),
           button('基于此版本构建', () => this.builds.upload(run.run_id), 'chip'), rename))
       })
       const prev = button('上一页', () => { page -= 1; draw() }, 'chip')

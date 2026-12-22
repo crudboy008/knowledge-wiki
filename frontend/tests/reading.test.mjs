@@ -363,7 +363,7 @@ const {
   }),
 } = await import(moduleUrl('../src/reading.ts', {
   './api/client': client, './dom': dom, './markdown': markdown, './pager': moduleUrl('../src/pager.ts'),
-  './knowledge-reading': moduleUrl('../src/knowledge-reading.ts', { './dom': dom }),
+  './knowledge-reading': moduleUrl('../src/knowledge-reading.ts', { './dom': dom }), './issue-browser': moduleUrl('../src/issue-browser.ts', { './issue-browser.css': scriptUrl('export {}'), './dom': dom, './knowledge-reading': moduleUrl('../src/knowledge-reading.ts', { './dom': dom }) }),
   './knowledge-graph.css': scriptUrl('export {}'),
   './knowledge-graph': scriptUrl('export function mountKnowledgeGraphInReading() {}'),
 }))
@@ -1001,7 +1001,35 @@ test('构建疑问使用同版登记页定位历史事实，兼容两种相对�
     `- 缺少双括号： [定位事实](../entities/rule.md#${anchor})`,
   ].join('\n')
   context.mock.method(api, 'pages', async () => [issues, rule, earlier, unregistered])
+  context.mock.method(api, 'runDocuments', async () => ({ run_id: version, documents: [{ doc_id: 'd0001', name: '合成制度原文', has_original: false }] }))
   context.mock.method(api, 'gaps', async () => [])
+  let issueFetchCount = 0
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    assert.equal(String(url), `/api/v1/runs/${version}/issues`)
+    issueFetchCount += 1
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        run_id: version,
+        rounds: [{
+          run_id: version,
+          label: '本轮',
+          candidate_count: 2,
+          selected_count: 1,
+          checked_count: 1,
+          items: [{ issue_id: 'iss-1', doc_id: 'd0001', question: '已查清例外', status: 'resolved', selected: true, reason: '已有依据。', needed: null, page_id: rule.page_id, anchor, citations: [] }],
+        }],
+        items: [
+          { issue_id: 'iss-1', doc_id: 'd0001', question: '已查清例外', status: 'resolved', selected: true, reason: '已有依据。', needed: null, page_id: rule.page_id, anchor, citations: [] },
+          { issue_id: 'iss-2', doc_id: 'd0001', question: '未入选补充问题', status: 'unselected', selected: false, reason: null, needed: null, page_id: null, anchor: null, citations: [] },
+        ],
+        warnings: [],
+      }),
+    }
+  }
+  context.after(() => { globalThis.fetch = prevFetch })
   context.mock.method(api, 'chats', async () => [])
   const route = context.mock.method(api, 'page', async (run, page) => {
     assert.equal(run, version)
@@ -1016,11 +1044,25 @@ test('构建疑问使用同版登记页定位历史事实，兼容两种相对�
   const target = new Element('main')
   renderKnowledge(target, { runId: version, label: '合成知识库 V2' }, {}, () => {})
   await settle()
-  click(target, '待解决问题')
+  click(target, '已选中疑问')
   await settle()
-  const group = target.descendants.find(child => child.tag === 'details' && child.textContent === issues.title)
-  assert.ok(group)
-  group.dispatchEvent(new Event('toggle'))
+  await settle()
+  await settle()
+  assert.equal(issueFetchCount, 1)
+  assert.ok(target.textContent.includes('合成制度原文'))
+  click(target, '查看答案所在知识页 ›')
+  await settle()
+  assert.deepEqual(findFact.mock.calls.at(-1).arguments, [`[data-fact="${anchor}"]`])
+  assert.deepEqual(located, ['fact-located'])
+  click(target, '← 返回已选中疑问')
+  click(target, '全部疑问 2')
+  await settle()
+  assert.equal(issueFetchCount, 1)
+  assert.ok(!target.textContent.includes('会话发现'))
+  click(target, '合成制度原文')
+  click(target, '查看原文档疑问页 ›')
+  // 展开文档后进入原文档疑问页继续校验事实定位
+  // 等待原文档疑问页加载完成
   await settle()
 
   const labels = target.descendants.filter(child => child.className === 'inline-reference').map(child => child.textContent)
@@ -1029,11 +1071,13 @@ test('构建疑问使用同版登记页定位历史事实，兼容两种相对�
   click(target, '现行条款 · 定位事实', 'inline-reference')
   await settle()
   assert.deepEqual(findFact.mock.calls.at(-1).arguments, [`[data-fact="${anchor}"]`])
-  assert.deepEqual(located, ['fact-located'])
-  click(target, '← 返回构建发现')
+  assert.deepEqual(located, ['fact-located', 'fact-located'])
+  click(target, '返回上一页')
   click(target, '历史条款 · 定位事实', 'inline-reference')
   await settle()
   assert.deepEqual(findFact.mock.calls.at(-1).arguments, [`[data-fact="${missing}"]`])
   assert.match(target.textContent, /当前知识页没有登记的事实位置。/)
-  assert.deepEqual(route.mock.calls.map(call => call.arguments), [[version, issues.page_id], [version, rule.page_id], [version, earlier.page_id]])
+  click(target, '← 返回全部疑问')
+  assert.ok(target.textContent.includes('合成制度原文'))
+  assert.deepEqual(route.mock.calls.map(call => call.arguments), [[version, rule.page_id], [version, issues.page_id], [version, rule.page_id], [version, earlier.page_id]])
 })

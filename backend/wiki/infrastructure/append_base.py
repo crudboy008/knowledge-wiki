@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ..original_names import OriginalName
     from .page_manifest import PageEntry
 
 from pydantic import TypeAdapter
@@ -51,18 +52,13 @@ class DerivedBase:
                 frozenset(scope.skipped))
 
 
-def restore_original_names(base: DerivedBase, table_path: Path | None) -> DerivedBase:
+def restore_original_names(base: DerivedBase, entries: dict[str, "OriginalName"]) -> DerivedBase:
     """把可信的旧登记名映射固化在新任务内，旧版输入及知识页继续按原摘要查证。"""
-    if table_path is None:
-        return base
-    from ..original_names import _load_table
-
-    table = _load_table(table_path)
-    if table is None or table[0] != base.run_id:
+    if not entries:
         return base
     names = {}
     for source in base.manifest.documents:
-        entry = table[1].get(source.doc_id)
+        entry = entries.get(source.doc_id)
         if entry is None:
             continue
         if (entry.name, entry.sha256) != (source.name, source.snapshot.sha256):

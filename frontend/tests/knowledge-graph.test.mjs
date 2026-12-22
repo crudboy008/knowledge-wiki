@@ -622,3 +622,886 @@ test('独立演示虚构数据与真实页面完全隔离', () => {
   assert.ok(!readingSource.includes('knowledge-graph-demo'), '真实页面 reading.ts 不得引用演示虚构数据')
   assert.ok(coreSource.includes('/api/v1/runs/${encodeURIComponent(runId)}/graph'), '真实页面须对接后端图谱契约')
 })
+
+test('wiki-focus-record 契约严格按唯一 page_id 找实体、按原 edge.id 找关系且找不到不猜测', () => {
+  assert.deepEqual(kg.parseWikiFocusRecordDetail({ kind: 'entity', pageId: ' p-ent-1 ' }), {
+    kind: 'entity',
+    pageId: 'p-ent-1',
+  })
+  assert.deepEqual(kg.parseWikiFocusRecordDetail({ kind: 'relation', edgeId: ' rel-1 ' }), {
+    kind: 'relation',
+    edgeId: 'rel-1',
+  })
+  assert.equal(kg.parseWikiFocusRecordDetail({ kind: 'entity', pageId: '   ' }), null)
+  assert.equal(kg.parseWikiFocusRecordDetail({ kind: 'relation', edgeId: '' }), null)
+  assert.equal(kg.parseWikiFocusRecordDetail({ kind: 'unknown', id: 'x' }), null)
+  assert.equal(kg.parseWikiFocusRecordDetail(null), null)
+
+  const graph = kg.normalizeKnowledgeGraph({
+    nodes: [
+      { id: 'ent-1', title: '借款人', kind: 'entity', page_id: 'p-unique' },
+      { id: 'page-same', title: '借款人知识页', kind: 'page', page_id: 'p-unique' },
+      { id: 'ent-dup-1', title: '重名实体A', kind: 'entity', page_id: 'p-dup' },
+      { id: 'ent-dup-2', title: '重名实体B', kind: 'entity', page_id: 'p-dup' },
+      { id: 'ent-2', title: '贷款行', kind: 'entity', page_id: 'p-bank' },
+      { id: 'm-only', title: '利率上限', kind: 'metric', page_id: 'p-metric-only' },
+    ],
+    edges: [
+      { id: 'rel-a-b-1', source: 'ent-1', target: 'ent-2', kind: 'relation', label: '申请贷款', citation_ids: ['d0001-c0001'] },
+      { id: 'rel-a-b-2', source: 'ent-1', target: 'ent-2', kind: 'relation', label: '提供抵押', citation_ids: ['d0001-c0002', 'd0002-c0003'] },
+      { id: 'rel-b-a-1', source: 'ent-2', target: 'ent-1', kind: 'relation', label: '发放贷款', citation_ids: ['d0001-c0004'] },
+      { id: 'link-1', source: 'ent-1', target: 'page-same', kind: 'link', label: '知识页链接' },
+    ],
+  })
+
+  // 实体按唯一 page_id 匹配（即使同 page_id 存在 page 节点也能唯一命中 entity）
+  assert.equal(kg.findUniqueEntityNodeByPageId(graph, 'p-unique')?.id, 'ent-1')
+  // 同 page_id 存在多个 entity、仅存在 metric 或缺失时，均返回 null 不猜测
+  assert.equal(kg.findUniqueEntityNodeByPageId(graph, 'p-dup'), null)
+  assert.equal(kg.findUniqueEntityNodeByPageId(graph, 'p-metric-only'), null)
+  assert.equal(kg.findUniqueEntityNodeByPageId(graph, 'p-missing'), null)
+
+  // 关系按原 edge.id 精确定位，不猜测非关系边或缺失 id
+  assert.equal(kg.findRelationEdgeById(graph, 'rel-a-b-2')?.id, 'rel-a-b-2')
+  assert.equal(kg.findRelationEdgeById(graph, 'link-1'), null)
+  assert.equal(kg.findRelationEdgeById(graph, 'rel-missing'), null)
+
+  // 关系详情展示源→关系→目标、同向多条明细和各自引证，及反向关系
+  const relDetail = kg.buildRelationDetailModel(graph, 'rel-a-b-2')
+  assert.ok(relDetail)
+  assert.equal(relDetail.sourceNode.id, 'ent-1')
+  assert.equal(relDetail.targetNode.id, 'ent-2')
+  assert.equal(relDetail.focusEdge.id, 'rel-a-b-2')
+  assert.deepEqual(
+    relDetail.sameDirectionEdges.map((e) => e.id),
+    ['rel-a-b-2', 'rel-a-b-1'],
+  )
+  assert.deepEqual(relDetail.sameDirectionEdges[0].citation_ids, ['d0001-c0002', 'd0002-c0003'])
+  assert.deepEqual(relDetail.sameDirectionEdges[1].citation_ids, ['d0001-c0001'])
+  assert.deepEqual(
+    relDetail.reverseDirectionEdges.map((e) => e.id),
+    ['rel-b-a-1'],
+  )
+})
+
+test('未连线节点临时展开直接相关边筛选不污染原筛选对象，且支持无边节点', () => {
+  const graph = buildFixtureGraph()
+  const baseFilters = kg.createDefaultEnabledEdges()
+  assert.equal(baseFilters.link, false)
+
+  // 节点 P 仅通过 link 边与 A 相连，默认筛选下处于未连线清单
+  const temp = kg.computeTemporaryUnlinkedEdgeFilter(graph, 'P', baseFilters)
+  assert.equal(temp.hasDirectEdges, true)
+  assert.deepEqual(temp.temporarilyEnabledKinds, ['link'])
+  assert.equal(temp.enabledEdges.link, true)
+  assert.equal(baseFilters.link, false, '不得原地修改全库原筛选状态')
+
+  // 临时开启 link 后进入 1 层局部可看到直连节点 A 与灰色虚线知识页链接
+  const localSub = kg.extractLocalSubgraph(graph, 'P', 1, temp.enabledEdges)
+  assert.deepEqual(localSub.nodes.map((n) => n.id).sort(), ['A', 'P'])
+  assert.deepEqual(localSub.edges.map((e) => e.id), ['e-link'])
+
+  // 完全孤立节点返回 hasDirectEdges = false
+  const isoTemp = kg.computeTemporaryUnlinkedEdgeFilter(
+    { nodes: [{ id: 'solo', title: '孤立节点', kind: 'entity', page_id: 'p-solo' }], edges: [] },
+    'solo',
+    baseFilters,
+  )
+  assert.equal(isoTemp.hasDirectEdges, false)
+  assert.deepEqual(isoTemp.temporarilyEnabledKinds, [])
+})
+
+test('全局与局部详情共用面板，openPageDialog 优先弹窗且保留 wiki-focus-metric 入口', () => {
+  const coreSource = readFileSync(new URL('../src/knowledge-graph.ts', import.meta.url), 'utf8')
+  assert.match(coreSource, /openPageDialog\?:\s*\(\(id:\s*string\)\s*=>\s*unknown\)\s*\|\s*undefined/)
+  assert.match(coreSource, /wrap\.addEventListener\('wiki-focus-metric',\s*onFocusMetric\)/)
+  assert.match(coreSource, /wrap\.addEventListener\('wiki-focus-record',\s*onFocusRecord\)/)
+  assert.ok(
+    !coreSource.includes("if (state.mode !== 'full' || !state.selectedId)"),
+    '局部视图也必须允许展示右侧详情面板以查看知识页与原文',
+  )
+})
+
+function withMockDom(fn) {
+  class MockClassList {
+    constructor(el) {
+      this._el = el
+      this._set = new Set()
+    }
+    _syncFromString(str) {
+      this._set = new Set(String(str || '').split(/\s+/).filter(Boolean))
+    }
+    _toString() {
+      return Array.from(this._set).join(' ')
+    }
+    add(...tokens) {
+      for (const t of tokens) if (t) this._set.add(t)
+      this._el._className = this._toString()
+    }
+    remove(...tokens) {
+      for (const t of tokens) this._set.delete(t)
+      this._el._className = this._toString()
+    }
+    contains(token) {
+      return this._set.has(token)
+    }
+    toggle(token, force) {
+      const next = force === undefined ? !this._set.has(token) : Boolean(force)
+      if (next) this._set.add(token)
+      else this._set.delete(token)
+      this._el._className = this._toString()
+      return next
+    }
+  }
+
+  class MockElement {
+    constructor(tagName, ownerDocument) {
+      this.tagName = String(tagName).toUpperCase()
+      this.ownerDocument = ownerDocument
+      this.parentElement = null
+      this.children = []
+      this._attrs = new Map()
+      this._listeners = new Map()
+      this._className = ''
+      this.classList = new MockClassList(this)
+      this._textContent = ''
+      this.hidden = false
+      this.tabIndex = 0
+      this.type = ''
+      this.value = ''
+      this.placeholder = ''
+      this.title = ''
+      this.disabled = false
+      this.src = ''
+      this.alt = ''
+      this.decoding = ''
+      this._rootConnected = false
+      this.style = {
+        _props: new Map(),
+        setProperty(k, v) {
+          this._props.set(k, String(v))
+        },
+        getPropertyValue(k) {
+          return this._props.get(k) ?? ''
+        },
+      }
+    }
+    get className() {
+      return this._className
+    }
+    set className(val) {
+      this._className = String(val ?? '')
+      this.classList._syncFromString(this._className)
+    }
+    get childNodes() {
+      return this.children
+    }
+    get childElementCount() {
+      return this.children.length
+    }
+    get firstElementChild() {
+      return this.children[0] ?? null
+    }
+    get lastElementChild() {
+      return this.children[this.children.length - 1] ?? null
+    }
+    get nextSibling() {
+      if (!this.parentElement) return null
+      const idx = this.parentElement.children.indexOf(this)
+      return idx >= 0 ? (this.parentElement.children[idx + 1] ?? null) : null
+    }
+    get isConnected() {
+      let cur = this
+      while (cur) {
+        if (cur._rootConnected) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    get textContent() {
+      if (this.children.length === 0) return this._textContent
+      return this._textContent + this.children.map((c) => c.textContent).join('')
+    }
+    set textContent(val) {
+      for (const c of this.children) c.parentElement = null
+      this.children = []
+      this._textContent = String(val ?? '')
+    }
+    get innerHTML() {
+      return ''
+    }
+    set innerHTML(val) {
+      for (const c of this.children) c.parentElement = null
+      this.children = []
+      this._textContent = String(val ?? '')
+    }
+    _attach(node) {
+      if (!node || typeof node !== 'object') return
+      if (node.parentElement) node.remove()
+      node.parentElement = this
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue
+        this._attach(n)
+        this.children.push(n)
+      }
+    }
+    prepend(...nodes) {
+      for (let i = nodes.length - 1; i >= 0; i -= 1) {
+        const n = nodes[i]
+        if (!n) continue
+        this._attach(n)
+        this.children.unshift(n)
+      }
+    }
+    insertBefore(node, ref) {
+      this._attach(node)
+      const idx = ref ? this.children.indexOf(ref) : -1
+      if (idx < 0) this.children.push(node)
+      else this.children.splice(idx, 0, node)
+      return node
+    }
+    remove() {
+      if (!this.parentElement) return
+      const idx = this.parentElement.children.indexOf(this)
+      if (idx >= 0) this.parentElement.children.splice(idx, 1)
+      this.parentElement = null
+    }
+    contains(other) {
+      let cur = other
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+    setAttribute(k, v) {
+      const str = String(v)
+      if (k === 'class') this.className = str
+      else this._attrs.set(k, str)
+    }
+    getAttribute(k) {
+      if (k === 'class') return this._className
+      return this._attrs.has(k) ? this._attrs.get(k) : null
+    }
+    removeAttribute(k) {
+      if (k === 'class') this.className = ''
+      else this._attrs.delete(k)
+    }
+    addEventListener(type, listener) {
+      let list = this._listeners.get(type)
+      if (!list) {
+        list = []
+        this._listeners.set(type, list)
+      }
+      if (!list.includes(listener)) list.push(listener)
+    }
+    removeEventListener(type, listener) {
+      const list = this._listeners.get(type)
+      if (!list) return
+      const idx = list.indexOf(listener)
+      if (idx >= 0) list.splice(idx, 1)
+    }
+    dispatchEvent(event) {
+      const ev = event ?? { type: '' }
+      const list = [...(this._listeners.get(ev.type) ?? [])]
+      for (const listener of list) listener.call(this, ev)
+      return true
+    }
+    click() {
+      this.dispatchEvent({
+        type: 'click',
+        target: this,
+        currentTarget: this,
+        stopPropagation: () => {},
+        preventDefault: () => {},
+      })
+    }
+    focus() {
+      this.ownerDocument.activeElement = this
+    }
+    blur() {
+      if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null
+    }
+    getBoundingClientRect() {
+      if (this.classList.contains('kg-canvas-wrap')) {
+        return { left: 0, top: 0, right: 1000, bottom: 600, width: 1000, height: 600 }
+      }
+      return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+    }
+    _matchesSingle(part, scopeEl) {
+      const trimmed = part.trim()
+      if (!trimmed) return false
+      if (trimmed.startsWith(':scope >')) {
+        if (this.parentElement !== scopeEl) return false
+        return this._matchesSingle(trimmed.slice(':scope >'.length), scopeEl)
+      }
+      const notRe = /:not\(([^)]+)\)/g
+      let m
+      let rest = trimmed
+      while ((m = notRe.exec(trimmed)) !== null) {
+        if (this._matchesSingle(m[1], scopeEl)) return false
+      }
+      rest = rest.replace(notRe, '')
+      const attrRe = /\[([^=\]]+)(?:="([^"]*)")?\]/g
+      while ((m = attrRe.exec(rest)) !== null) {
+        const val = this.getAttribute(m[1])
+        if (val === null) return false
+        if (m[2] !== undefined && val !== m[2]) return false
+      }
+      rest = rest.replace(attrRe, '')
+      const classes = []
+      rest = rest.replace(/\.([a-zA-Z0-9_-]+)/g, (_, cls) => {
+        classes.push(cls)
+        return ''
+      })
+      const tag = rest.trim().toUpperCase()
+      if (tag && this.tagName !== tag) return false
+      for (const cls of classes) if (!this.classList.contains(cls)) return false
+      return true
+    }
+    matches(selector, scopeEl = null) {
+      return selector.split(',').some((part) => this._matchesSingle(part, scopeEl))
+    }
+    closest(selector) {
+      let cur = this
+      while (cur) {
+        if (cur.matches(selector)) return cur
+        cur = cur.parentElement
+      }
+      return null
+    }
+    querySelectorAll(selector) {
+      const out = []
+      const walk = (el) => {
+        for (const child of el.children) {
+          if (child.matches(selector, this)) out.push(child)
+          walk(child)
+        }
+      }
+      walk(this)
+      return out
+    }
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] ?? null
+    }
+  }
+
+  class MockInputElement extends MockElement {}
+  class MockTextAreaElement extends MockElement {}
+
+  const docListeners = new Map()
+  const mockDoc = {
+    activeElement: null,
+    createElement(tag) {
+      if (String(tag).toLowerCase() === 'input') return new MockInputElement(tag, mockDoc)
+      if (String(tag).toLowerCase() === 'textarea') return new MockTextAreaElement(tag, mockDoc)
+      return new MockElement(tag, mockDoc)
+    },
+    createElementNS(_ns, tag) {
+      return new MockElement(tag, mockDoc)
+    },
+    addEventListener(type, listener) {
+      let list = docListeners.get(type)
+      if (!list) {
+        list = []
+        docListeners.set(type, list)
+      }
+      if (!list.includes(listener)) list.push(listener)
+    },
+    removeEventListener(type, listener) {
+      const list = docListeners.get(type)
+      if (!list) return
+      const idx = list.indexOf(listener)
+      if (idx >= 0) list.splice(idx, 1)
+    },
+  }
+
+  const prev = {
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLInputElement: globalThis.HTMLInputElement,
+    HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    fetch: globalThis.fetch,
+    CustomEvent: globalThis.CustomEvent,
+  }
+  const rafQueue = []
+  globalThis.document = mockDoc
+  globalThis.HTMLElement = MockElement
+  globalThis.HTMLInputElement = MockInputElement
+  globalThis.HTMLTextAreaElement = MockTextAreaElement
+  globalThis.requestAnimationFrame = (cb) => {
+    rafQueue.push(cb)
+    return rafQueue.length
+  }
+  if (typeof globalThis.CustomEvent !== 'function') {
+    globalThis.CustomEvent = class MockCustomEvent {
+      constructor(type, init = {}) {
+        this.type = type
+        this.detail = init.detail
+        this.bubbles = Boolean(init.bubbles)
+      }
+    }
+  }
+
+  const restore = () => {
+    globalThis.document = prev.document
+    globalThis.HTMLElement = prev.HTMLElement
+    globalThis.HTMLInputElement = prev.HTMLInputElement
+    globalThis.HTMLTextAreaElement = prev.HTMLTextAreaElement
+    globalThis.requestAnimationFrame = prev.requestAnimationFrame
+    globalThis.fetch = prev.fetch
+    globalThis.CustomEvent = prev.CustomEvent
+  }
+
+  const env = {
+    doc: mockDoc,
+    flushRaf: () => {
+      while (rafQueue.length > 0) {
+        const cb = rafQueue.shift()
+        cb?.()
+      }
+    },
+    createConnectedRoot: () => {
+      const el = mockDoc.createElement('div')
+      el._rootConnected = true
+      return el
+    },
+  }
+
+  const result = fn(env)
+  if (result && typeof result.then === 'function') {
+    return result.finally(restore)
+  }
+  restore()
+  return result
+}
+
+function parseViewportTransform(transformStr) {
+  const m = /translate\(([-0-9.]+),\s*([-0-9.]+)\)\s*scale\(([-0-9.]+)\)/.exec(transformStr ?? '')
+  assert.ok(m, `无效 viewport transform：${transformStr}`)
+  return { x: Number(m[1]), y: Number(m[2]), scale: Number(m[3]) }
+}
+
+test('06 异步来源文档重挂时保留全库原筛选和平移缩放，返回全库完整恢复', async () => {
+  await withMockDom(async ({ doc, createConnectedRoot, flushRaf }) => {
+    const graphPayload = {
+      nodes: [
+        { id: 'A', title: '核心主体', kind: 'entity', page_id: 'p-a' },
+        { id: 'B', title: '关联主体', kind: 'entity', page_id: 'p-b' },
+        { id: 'M1', title: '指标甲', kind: 'metric', page_id: 'p-m', citation_ids: ['d0001-c0001'], metric: { value: '10%' } },
+        { id: 'P', title: '仅页间链接节点', kind: 'page', page_id: 'p-link' },
+      ],
+      edges: [
+        { id: 'rel-1', source: 'A', target: 'B', kind: 'relation', label: '控股' },
+        { id: 'link-1', source: 'A', target: 'P', kind: 'link', label: '页间链接' },
+      ],
+    }
+
+    let resolveDocs
+    const docsDeferred = new Promise((resolve) => {
+      resolveDocs = resolve
+    })
+
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.endsWith('/graph')) {
+        return { ok: true, status: 200, json: async () => graphPayload }
+      }
+      if (u.endsWith('/documents')) {
+        return await docsDeferred
+      }
+      return { ok: false, status: 404, json: async () => ({}) }
+    }
+
+    const target = createConnectedRoot()
+    const wrap = doc.createElement('div')
+    const search = doc.createElement('input')
+    const tabs = doc.createElement('nav')
+    const content = doc.createElement('div')
+    wrap.append(search, tabs, content)
+    target.append(wrap)
+
+    kg.mountKnowledgeGraphInReading({
+      target,
+      wrap,
+      content,
+      preview: { hide: () => {} },
+      search,
+      tabs,
+      runId: 'run-async-remount',
+      openPage: () => {},
+      openCitation: () => {},
+    })
+
+    const graphTabBtn = wrap.querySelectorAll('.kg-reading-tab').find((b) => b.textContent === '知识图谱')
+    assert.ok(graphTabBtn)
+    graphTabBtn.click()
+    await new Promise((r) => setTimeout(r, 0))
+    flushRaf()
+
+    const findFilterBtn = (label) =>
+      wrap.querySelectorAll('.kg-filter-pill').find((b) => b.textContent.includes(label))
+    const getViewport = () => wrap.querySelector('.kg-viewport')
+
+    // 全库初始 link=false，手动放大并平移，记录原位置与缩放
+    assert.equal(findFilterBtn('知识页链接')?.getAttribute('aria-pressed'), 'false')
+    const zoomInBtn = wrap.querySelectorAll('.kg-ctrl-btn').find((b) => b.textContent === '+')
+    const panRightBtn = wrap.querySelectorAll('.kg-ctrl-btn').find((b) => b.textContent === '→')
+    assert.ok(zoomInBtn && panRightBtn)
+    zoomInBtn.click()
+    zoomInBtn.click()
+    zoomInBtn.click()
+    panRightBtn.click()
+    const beforeLocal = parseViewportTransform(getViewport()?.getAttribute('transform'))
+    assert.ok(beforeLocal.scale > 1.3, `期望放大后 scale > 1.3，实际 ${beforeLocal.scale}`)
+
+    // 从未连线下拉选择 P 进入 1 层局部，临时开启知识页链接
+    const unlinkedSelect = wrap.querySelector('.kg-unlinked-select')
+    assert.ok(unlinkedSelect)
+    unlinkedSelect.value = 'P'
+    unlinkedSelect.dispatchEvent({ type: 'change', target: unlinkedSelect })
+    assert.equal(findFilterBtn('知识页链接')?.getAttribute('aria-pressed'), 'true')
+
+    // 延迟的 /documents 返回并触发异步重挂
+    resolveDocs({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        run_id: 'run-async-remount',
+        documents: [{ doc_id: 'd0001', name: '实施细则.pdf' }],
+      }),
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    flushRaf()
+
+    // 重挂后仍在局部且临时开启的知识页链接保持有效
+    assert.equal(findFilterBtn('知识页链接')?.getAttribute('aria-pressed'), 'true')
+
+    // 返回全库云图：必须恢复 link=false 与原平移缩放
+    const fullBtn = wrap.querySelectorAll('.kg-seg-btn').find((b) => b.textContent === '全库云图')
+    assert.ok(fullBtn)
+    fullBtn.click()
+    flushRaf()
+
+    assert.equal(findFilterBtn('知识页链接')?.getAttribute('aria-pressed'), 'false', '返回全库后 link 筛选须恢复为 false')
+    const afterFull = parseViewportTransform(getViewport()?.getAttribute('transform'))
+    assert.equal(afterFull.scale, beforeLocal.scale, '返回全库后缩放须精确恢复')
+    assert.equal(afterFull.x, beforeLocal.x, '返回全库后 x 平移须精确恢复')
+    assert.equal(afterFull.y, beforeLocal.y, '返回全库后 y 平移须精确恢复')
+  })
+})
+
+test('已在局部模式时列表定位关系，异步重挂保留选中关系且返回全库恢复原关系筛选', () => {
+  withMockDom(({ doc, createConnectedRoot }) => {
+    const graph = buildFixtureGraph()
+    const container = createConnectedRoot()
+    const ctrl = kg.createKnowledgeGraphView({ container, graph })
+
+    // 全库关闭业务关系并调整缩放
+    ctrl.setEdgeFilter('relation', false)
+    const zoomInBtn = container.querySelectorAll('.kg-ctrl-btn').find((b) => b.textContent === '+')
+    zoomInBtn?.click()
+    zoomInBtn?.click()
+    const preLocalTransform = parseViewportTransform(container.querySelector('.kg-viewport')?.getAttribute('transform'))
+
+    // 先进入局部模式，再触发列表定位业务关系 e1
+    ctrl.enterLocal(1, 'A')
+    assert.equal(ctrl.getState().mode, 'local')
+    assert.equal(ctrl.getState().enabledEdges.relation, false)
+    assert.equal(ctrl.focusRelation('e1'), true)
+    assert.equal(ctrl.getState().selectedEdgeId, 'e1')
+    assert.equal(ctrl.getState().enabledEdges.relation, true)
+
+    // 模拟异步重挂传递快照，再验证返回全库恢复 relation=false 与原缩放
+    const snapshot = ctrl.getViewSnapshot()
+    assert.equal(snapshot.state.selectedEdgeId, 'e1')
+    assert.equal(snapshot.hasTemporaryLocalFilter, true)
+    assert.equal(snapshot.savedFullEnabledEdges?.relation, false)
+    ctrl.destroy()
+
+    const remounted = kg.createKnowledgeGraphView({ container, graph, initialSnapshot: snapshot })
+    assert.equal(remounted.getState().selectedEdgeId, 'e1')
+    assert.equal(remounted.getState().mode, 'local')
+
+    remounted.returnToFull()
+    assert.equal(remounted.getState().mode, 'full')
+    assert.equal(remounted.getState().enabledEdges.relation, false, '返回全库后须恢复原先关闭的业务关系筛选')
+    assert.equal(remounted.getState().selectedEdgeId, null)
+    const restoredTransform = parseViewportTransform(container.querySelector('.kg-viewport')?.getAttribute('transform'))
+    assert.equal(restoredTransform.scale, preLocalTransform.scale)
+    assert.equal(restoredTransform.x, preLocalTransform.x)
+    assert.equal(restoredTransform.y, preLocalTransform.y)
+    remounted.destroy()
+  })
+})
+
+test('03/04 加载失败后点重试加载保留最新有效定位，切出列表与切库重挂后自动失效', async () => {
+  await withMockDom(async ({ doc, createConnectedRoot }) => {
+    const graphPayload = buildFixtureGraph()
+
+    // 场景1：首次失败后收到更新定位再点重试加载，只执行最新有效定位
+    let graphCalls = 0
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.endsWith('/graph')) {
+        graphCalls += 1
+        if (graphCalls <= 2) {
+          return { ok: false, status: 500, json: async () => ({ detail: '服务繁忙' }) }
+        }
+        return { ok: true, status: 200, json: async () => graphPayload }
+      }
+      return { ok: true, status: 200, json: async () => ({ run_id: 'run-retry', documents: [] }) }
+    }
+
+    const target = createConnectedRoot()
+    const wrap = doc.createElement('div')
+    const search = doc.createElement('input')
+    const tabs = doc.createElement('nav')
+    const content = doc.createElement('div')
+    wrap.append(search, tabs, content)
+    target.append(wrap)
+
+    kg.mountKnowledgeGraphInReading({
+      target,
+      wrap,
+      content,
+      preview: { hide: () => {} },
+      search,
+      tabs,
+      runId: 'run-retry',
+      openPage: () => {},
+      openCitation: () => {},
+    })
+
+    // 第一次派发实体定位（失败），再派发更新的关系定位（也失败），最后派发无效载体（不覆盖）
+    wrap.dispatchEvent(new CustomEvent('wiki-focus-record', { detail: { kind: 'entity', pageId: 'p-1' }, bubbles: true }))
+    await new Promise((r) => setTimeout(r, 0))
+    wrap.dispatchEvent(new CustomEvent('wiki-focus-record', { detail: { kind: 'relation', edgeId: 'e1' }, bubbles: true }))
+    await new Promise((r) => setTimeout(r, 0))
+    wrap.dispatchEvent(new CustomEvent('wiki-focus-record', { detail: { kind: 'entity', pageId: '   ' }, bubbles: true }))
+
+    const retryBtn = wrap.querySelectorAll('.kg-btn').find((b) => b.textContent === '重试加载')
+    assert.ok(retryBtn, '加载失败后应呈现重试加载按钮')
+    retryBtn.click()
+    await new Promise((r) => setTimeout(r, 0))
+
+    // 重试成功后应准确落到最新的 e1 关系详情卡片
+    const focusedCard = wrap.querySelector('.kg-relation-detail-card[data-edge-id="e1"]')
+    assert.ok(focusedCard, '重试加载成功后应保留并应用最新有效关系定位 e1')
+
+    // 场景2：失败后切出回列表再重新点“知识图谱”标签，旧待定位请求必须失效
+    let failOnce = true
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.endsWith('/graph')) {
+        if (failOnce) {
+          failOnce = false
+          return { ok: false, status: 500, json: async () => ({ detail: '暂时失败' }) }
+        }
+        return { ok: true, status: 200, json: async () => graphPayload }
+      }
+      return { ok: true, status: 200, json: async () => ({ run_id: 'run-exit', documents: [] }) }
+    }
+
+    const target2 = createConnectedRoot()
+    const wrap2 = doc.createElement('div')
+    const search2 = doc.createElement('input')
+    const tabs2 = doc.createElement('nav')
+    const content2 = doc.createElement('div')
+    wrap2.append(search2, tabs2, content2)
+    target2.append(wrap2)
+
+    kg.mountKnowledgeGraphInReading({
+      target: target2,
+      wrap: wrap2,
+      content: content2,
+      preview: { hide: () => {} },
+      search: search2,
+      tabs: tabs2,
+      runId: 'run-exit',
+      openPage: () => {},
+      openCitation: () => {},
+    })
+
+    wrap2.dispatchEvent(new CustomEvent('wiki-focus-record', { detail: { kind: 'relation', edgeId: 'e1' }, bubbles: true }))
+    await new Promise((r) => setTimeout(r, 0))
+    const backToListBtn = wrap2.querySelectorAll('.kg-btn').find((b) => b.textContent === '返回知识列表')
+    assert.ok(backToListBtn)
+    backToListBtn.click()
+
+    const graphTab2 = wrap2.querySelectorAll('.kg-reading-tab').find((b) => b.textContent === '知识图谱')
+    assert.ok(graphTab2)
+    graphTab2.click()
+    await new Promise((r) => setTimeout(r, 0))
+
+    assert.equal(
+      wrap2.querySelector('.kg-relation-detail-card[data-edge-id="e1"]'),
+      null,
+      '切出到知识列表后再进入图谱，旧的失败定位请求必须已失效',
+    )
+
+    // 场景3：切库（在途请求未返回时重挂新 runId），旧 run 的响应与定位必须失效
+    let resolveRunOld
+    const oldRunDeferred = new Promise((resolve) => {
+      resolveRunOld = resolve
+    })
+    globalThis.fetch = async (url) => {
+      const u = String(url)
+      if (u.includes('/run-old/graph')) return await oldRunDeferred
+      if (u.includes('/run-new/graph')) return { ok: true, status: 200, json: async () => graphPayload }
+      return { ok: true, status: 200, json: async () => ({ run_id: 'run-new', documents: [] }) }
+    }
+
+    const target3 = createConnectedRoot()
+    const wrap3 = doc.createElement('div')
+    const search3 = doc.createElement('input')
+    const tabs3 = doc.createElement('nav')
+    const content3 = doc.createElement('div')
+    wrap3.append(search3, tabs3, content3)
+    target3.append(wrap3)
+
+    kg.mountKnowledgeGraphInReading({
+      target: target3,
+      wrap: wrap3,
+      content: content3,
+      preview: { hide: () => {} },
+      search: search3,
+      tabs: tabs3,
+      runId: 'run-old',
+      openPage: () => {},
+      openCitation: () => {},
+    })
+    wrap3.dispatchEvent(new CustomEvent('wiki-focus-record', { detail: { kind: 'relation', edgeId: 'e1' }, bubbles: true }))
+
+    // 切换知识库：重新挂载新版本
+    kg.mountKnowledgeGraphInReading({
+      target: target3,
+      wrap: wrap3,
+      content: content3,
+      preview: { hide: () => {} },
+      search: search3,
+      tabs: tabs3,
+      runId: 'run-new',
+      openPage: () => {},
+      openCitation: () => {},
+    })
+    resolveRunOld({ ok: true, status: 200, json: async () => graphPayload })
+    await new Promise((r) => setTimeout(r, 0))
+
+    assert.equal(
+      wrap3.querySelector('.kg-relation-detail-card[data-edge-id="e1"]'),
+      null,
+      '切库后旧 run 的在途定位不得生效',
+    )
+  })
+})
+
+test('⑥ 实体按同版 page_id 定位局部图：区分同名实体、展示直接邻居并支持无边实体', () => {
+  withMockDom(({ createConnectedRoot }) => {
+    const graph = kg.normalizeKnowledgeGraph({
+      nodes: [
+        { id: 'ent-hd-1', title: '华东分行', kind: 'entity', page_id: 'p-hd-1', citation_ids: ['d1-c1'] },
+        { id: 'ent-hd-2', title: '华东分行', kind: 'entity', page_id: 'p-hd-2', citation_ids: ['d1-c2'] },
+        { id: 'ent-nbr', title: '授信客户甲', kind: 'entity', page_id: 'p-nbr' },
+        { id: 'ent-solo', title: '独立无边实体', kind: 'entity', page_id: 'p-solo', citation_ids: ['d1-c3'] },
+        { id: 'page-lnk', title: '制度说明页', kind: 'page', page_id: 'p-doc' },
+      ],
+      edges: [
+        { id: 'rel-hd2', source: 'ent-hd-2', target: 'ent-nbr', kind: 'relation', label: '发放贷款' },
+        { id: 'lnk-hd1', source: 'ent-hd-1', target: 'page-lnk', kind: 'link', label: '知识页链接' },
+      ],
+    })
+    const container = createConnectedRoot()
+    const ctrl = kg.createKnowledgeGraphView({ container, graph })
+
+    // 同名实体按各自 page_id 精准定位到 ent-hd-2 并显示直接邻居 ent-nbr
+    assert.equal(ctrl.focusEntityByPageId('p-hd-2'), true)
+    assert.equal(ctrl.getState().mode, 'local')
+    assert.equal(ctrl.getState().focusId, 'ent-hd-2')
+    assert.equal(ctrl.getState().selectedId, 'ent-hd-2')
+    const hd2NodeIds = container.querySelectorAll('.kg-node').map((el) => el.getAttribute('data-node-id')).sort()
+    assert.deepEqual(hd2NodeIds, ['ent-hd-2', 'ent-nbr'])
+
+    // 无边实体进入局部视图后仍显示中心节点、右侧详情与明确提示
+    assert.equal(ctrl.focusEntityByPageId('p-solo'), true)
+    assert.equal(ctrl.getState().mode, 'local')
+    assert.equal(ctrl.getState().focusId, 'ent-solo')
+    const soloNodeIds = container.querySelectorAll('.kg-node').map((el) => el.getAttribute('data-node-id'))
+    assert.deepEqual(soloNodeIds, ['ent-solo'])
+    assert.ok(container.querySelector('.kg-detail-title')?.textContent.includes('独立无边实体'))
+    assert.ok(container.querySelector('.kg-status-banner')?.textContent.includes('暂无直接连线'))
+
+    // 返回全库后，仅靠默认关闭的 link 相连的同名实体 p-hd-1 定位时临时展开直接邻居，返回全库恢复 link=false
+    ctrl.returnToFull()
+    assert.equal(ctrl.getState().enabledEdges.link, false)
+    assert.equal(ctrl.focusEntityByPageId('p-hd-1'), true)
+    assert.equal(ctrl.getState().focusId, 'ent-hd-1')
+    assert.equal(ctrl.getState().enabledEdges.link, true)
+    const hd1NodeIds = container.querySelectorAll('.kg-node').map((el) => el.getAttribute('data-node-id')).sort()
+    assert.deepEqual(hd1NodeIds, ['ent-hd-1', 'page-lnk'])
+    ctrl.returnToFull()
+    assert.equal(ctrl.getState().enabledEdges.link, false)
+    ctrl.destroy()
+  })
+})
+
+test('⑦ 关系按原始有向 edgeId 定位：同向多条合并时突出具体所选边与两端，保留内容引证与详情', () => {
+  withMockDom(({ createConnectedRoot }) => {
+    const graph = kg.normalizeKnowledgeGraph({
+      nodes: [
+        { id: 'ent-a', title: '借款人甲', kind: 'entity', page_id: 'p-a' },
+        { id: 'ent-b', title: '商业银行乙', kind: 'entity', page_id: 'p-b' },
+        { id: 'ent-c', title: '保证人丙', kind: 'entity', page_id: 'p-c' },
+      ],
+      edges: [
+        { id: 'rel-ab-1', source: 'ent-a', target: 'ent-b', kind: 'relation', label: '申请贷款', page_id: 'p-r1', citation_ids: ['d1-c1'] },
+        { id: 'rel-ab-2', source: 'ent-a', target: 'ent-b', kind: 'relation', label: '提供房产抵押', page_id: 'p-r2', citation_ids: ['d1-c2', 'd2-c3'], valid_from: '2026-01-01', valid_to: '2028-12-31' },
+        { id: 'rel-ba-1', source: 'ent-b', target: 'ent-a', kind: 'relation', label: '发放贷款', citation_ids: ['d1-c4'] },
+        { id: 'rel-ac-1', source: 'ent-a', target: 'ent-c', kind: 'relation', label: '委托担保' },
+      ],
+    })
+    const openedCites = []
+    const openedPages = []
+    const container = createConnectedRoot()
+    const ctrl = kg.createKnowledgeGraphView({
+      container,
+      graph,
+      onOpenCitation: (cid) => openedCites.push(cid),
+      onOpenPageDialog: (pid) => openedPages.push(pid),
+    })
+
+    assert.equal(ctrl.focusRelation('rel-ab-2'), true)
+    assert.equal(ctrl.getState().mode, 'local')
+    assert.equal(ctrl.getState().selectedEdgeId, 'rel-ab-2')
+
+    // 画布突出具体所选边（合并线上呈现具体所选关系名与条数）与两端节点
+    const selectedEdgeEl = container.querySelector('.kg-edge.is-selected-edge[data-edge-id="rel-ab-2"]')
+    assert.ok(selectedEdgeEl, '画布上合并边应标记 is-selected-edge 且指向具体 rel-ab-2')
+    const selectedEdgeLabel = container.querySelector('.kg-edge-label.is-selected-edge[data-selected-edge-id="rel-ab-2"]')
+    assert.ok(selectedEdgeLabel, '合并边标签应突出展示所选具体关系')
+    assert.ok(selectedEdgeLabel.textContent.includes('提供房产抵押'))
+    assert.ok(selectedEdgeLabel.textContent.includes('共2条'))
+    const endpoints = container.querySelectorAll('.kg-node.is-edge-endpoint').map((el) => el.getAttribute('data-node-id')).sort()
+    assert.deepEqual(endpoints, ['ent-a', 'ent-b'], '所选关系两端节点均应高亮')
+
+    // 右侧关系详情保留具体关系内容、起止元信息、知识页与各自原文引证
+    assert.equal(container.querySelector('.kg-chain-rel-pill')?.textContent, '提供房产抵押')
+    const focusedCard = container.querySelector('.kg-relation-detail-card.is-focused[data-edge-id="rel-ab-2"]')
+    assert.ok(focusedCard, '同向多条关系中具体所选边应处于当前定位高亮态')
+    assert.ok(focusedCard.textContent.includes('2026-01-01'))
+    const citeChips = focusedCard.querySelectorAll('.kg-cite-chip')
+    const pageChip = citeChips.find((b) => b.textContent === '查看知识页')
+    const citeChip1 = citeChips.find((b) => b.textContent === '查看原文 #1')
+    const citeChip2 = citeChips.find((b) => b.textContent === '查看原文 #2')
+    assert.ok(pageChip && citeChip1 && citeChip2)
+    pageChip.click()
+    citeChip1.click()
+    citeChip2.click()
+    assert.deepEqual(openedPages, ['p-r2'])
+    assert.deepEqual(openedCites, ['d1-c2', 'd2-c3'])
+    ctrl.destroy()
+  })
+})

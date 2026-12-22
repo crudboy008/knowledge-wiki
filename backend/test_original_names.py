@@ -1,5 +1,6 @@
 """专用桌面原名显示使用真实读取入口和合成发布包验收。"""
 
+import json
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -13,7 +14,7 @@ from starlette.responses import Response
 from .wiki.api.material_routes import _selection
 from .wiki.application.build_ports import ReleaseEvidence
 from .wiki.application.material_intake import MaterialIntake
-from .wiki.domain.materials import BuildSelection, SourceInput, digest
+from .wiki.domain.materials import BuildError, BuildSelection, SourceInput, digest
 from .wiki.infrastructure.build_repository import BuildRepository
 from .wiki.infrastructure.knowledge_store import KnowledgeStore
 from .wiki.infrastructure.library_repository import LibraryRepository
@@ -36,10 +37,18 @@ class OriginalNamesTests(unittest.IsolatedAsyncioTestCase):
         self.private = PrivateWebRoot(Path(temp.name))
         self.table = self.private.audit / "original-names.json"
 
-    def _release(self, store: KnowledgeStore, key: str, library_id: str = "default"):
+    def _release(self, store: KnowledgeStore, key: str, library_id: str = "default",
+                 *, selection: BuildSelection | None = None, trace_selection: BuildSelection | None = None):
         intake = MaterialIntake(store, {})
-        pick = BuildSelection(True, files=(SourceInput("d0001.md", _INPUT),), library_id=library_id)
+        pick = selection or BuildSelection(True, files=(SourceInput("d0001.md", _INPUT),), library_id=library_id)
         run = intake.start(intake.accept(pick, key).run.run_id)
+        traced = trace_selection or pick
+        BuildRepository(store).records(run.run_id)(
+            "构建请求", {"archive_version": 2, "confirmed": True, "sample_id": None,
+                     "base_run_id": traced.base_run_id, "keep_ids": traced.keep_ids,
+                     "version_name": None, "resume_run_id": None, "resume_stage": None,
+                     "files": [source.display_name for source in traced.files], "selection": "selection.json"},
+        )
         batches = tuple(batch.batch_id for batch in run.batches)
         fragments = frozenset(fragment.fragment_id for batch in run.batches for fragment in batch.fragments)
         agents = ("extractor", "resolver", "analyzer", "organizer")
@@ -52,17 +61,23 @@ class OriginalNamesTests(unittest.IsolatedAsyncioTestCase):
                   "issues": [], "failures": [], "checks": ["合成检查"]}
         files = {"plan.json": json_bytes(plan), "report.json": json_bytes(report)}
         cid = run.documents[0].citations[0].cid
+        name = run.documents[0].source.display_name
+        question_title = _TITLE.replace("d0001.md", name)
+        fragment = next(part for batch in run.batches for part in batch.fragments if part.doc_id == "d0001")
+        batch_id = next(batch.batch_id for batch in run.batches if fragment in batch.fragments)
         pages = []
         for page_id, path, title, category, source, links, evidence, body in (
-            ("_schema", "wiki/_schema.md", "规范", "说明", None, [], [], "# 规范\n"),
-            ("_index", "wiki/_index.md", "索引", "说明", None, ["questions-d0001"], [],
-             f"# 索引\n- {_TITLE} [[questions-d0001]]\n"),
-            ("skill", "wiki/SKILL.md", "指南", "说明", None, [], [], "# 指南\n"),
-            ("escalations", "wiki/escalations.md", "风险", "说明", None, [], [], "# 风险\n- d0001（资料编号，登记名称 d0001.md）\n- d0002（资料编号，登记名称 d0001.md）\n"),
-            ("questions-d0001", "wiki/open_questions/questions-d0001.md", _TITLE, "构建疑问", "d0001", [],
-             [{"cid": cid, "start": 5, "end": 5}],
-             f'---\ndescription: "{_TITLE}"\n---\n'
-             f"# {_TITLE}\n- 示例 [{cid}] [source: d0001.md | as-of: 2026-12-22]\n"
+            ("_schema", "wiki/_schema.md", "规范", "知识规范", None, [], [], "# 规范\n"),
+            ("_index", "wiki/_index.md", "索引", "知识索引", None, ["questions-d0001"], [],
+             f"# 索引\n- {question_title} [[questions-d0001]]\n"),
+            ("skill", "wiki/SKILL.md", "指南", "阅读指南", None, [], [], "# 指南\n"),
+            ("escalations", "wiki/escalations.md", "风险", "风险清单", None, [], [], "# 风险\n- d0001（资料编号，登记名称 d0001.md）\n- d0002（资料编号，登记名称 d0001.md）\n"),
+            ("questions-d0001", "wiki/open_questions/questions-d0001.md", question_title, "构建疑问", "d0001", [],
+             [{"cid": cid, "start": 6, "end": 10}],
+             f'---\nname: questions-d0001\ndescription: "{question_title}"\n---\n'
+             f"# {question_title}\n- 示例 [{cid}] [source: {name} | as-of: 2026-12-22]\n"
+             f"## 合成疑问\n- 疑问编号：合成一\n- 发现于提取，资料 d0001，批次 {batch_id}，片段 {fragment.fragment_id}。\n"
+             f"- 发现证据：[{cid}]\n- 待核事项或待补材料：合成材料\n- 未处理：待核实\n"
              "未加工文字 d0001.md。\n[查看](https://example.test/d0001.md)\n"
              + chr(96) * 3 + "\n[source: d0001.md]\n" + chr(96) * 3 + "\n"),
         ):
@@ -75,8 +90,9 @@ class OriginalNamesTests(unittest.IsolatedAsyncioTestCase):
             item = root / name
             item.parent.mkdir(parents=True, exist_ok=True)
             item.write_bytes(content)
-        store.publish(run.run_id, ReleaseEvidence(run.run_id, fragments, fragments, batches,
-                                                 {name: digest(value) for name, value in files.items()}))
+        proof = ReleaseEvidence(run.run_id, fragments, fragments, batches,
+                                {name: digest(value) for name, value in files.items()})
+        BuildRepository(store).publish(run.run_id, proof)
         return run.run_id, cid
 
     def _get(self, client: TestClient, path: str):
@@ -185,6 +201,97 @@ class OriginalNamesTests(unittest.IsolatedAsyncioTestCase):
                     baseline = client.get(path)
                     self.assertEqual(projected.content, baseline.content)
                     self.assertEqual(projected.headers, baseline.headers)
+        for path, content in originals.items():
+            self.assertEqual(path.read_bytes(), content, path.name)
+
+    def test_legacy_rebuild_restores_ordered_sources_and_freezes_future_intake(self) -> None:
+        other_name = "相同正文的另一原文件.md"
+        new_name = "d0001.md"  # 与旧件的登记名和正文相同，仍按新上传件处理。
+        with self.private.hold(PROJECT_DIR):
+            store = KnowledgeStore(self.private.data)
+            try:
+                first, _ = self._release(store, "first", selection=BuildSelection(
+                    True, files=(SourceInput("d0001.md", _INPUT), SourceInput("d0002.md", _INPUT)),
+                ))
+                rebuilt, cid = self._release(store, "historical-rebuild", selection=BuildSelection(
+                    True, base_run_id=first, keep_ids=("d0002", "d0001"),
+                    files=(SourceInput(new_name, _INPUT),),
+                ))
+                other_library = LibraryRepository(store).create("另一合成资料库", "")
+                other_run, _ = self._release(store, "other-library", other_library.library_id, trace_selection=BuildSelection(
+                    True, base_run_id=first, keep_ids=("d0001",),
+                ))
+                LibraryRepository(store).update("default", {"current_run_id": rebuilt})
+                roots = (store.path(first), store.path(rebuilt))
+                originals = {path: path.read_bytes() for root in roots for path in root.rglob("*") if path.is_file()}
+            finally:
+                store.close()
+        self._write_table(
+            {"run_id": first, "doc_id": "d0001", "name": "d0001.md", "sha256": digest(_INPUT),
+             "original_name": _ORIGINAL},
+            {"run_id": first, "doc_id": "d0002", "name": "d0002.md", "sha256": digest(_INPUT),
+             "original_name": other_name},
+        )
+
+        expected = [("d0001", other_name), ("d0002", _ORIGINAL), ("d0003", new_name)]
+        prefix = f"/api/v1/runs/{rebuilt}"
+        title = _TITLE.replace("d0001.md", other_name)
+        with patch(f"{__package__}.wiki.main.application_connection", return_value=None):
+            with TestClient(create_app(private_web=self.private), base_url="http://127.0.0.1") as client:
+                for suffix in ("/documents", "/overview", ""):
+                    with self.subTest(route=suffix):
+                        listing = self._get(client, prefix + suffix)["documents"]
+                        self.assertEqual([(row["doc_id"], row["name"]) for row in listing], expected)
+                with self.subTest(view="legacy-derived-pages"):
+                    self.assertIn(title, self._get(client, prefix + "/pages/_index")["markdown"])
+                    graph = self._get(client, prefix + "/graph")
+                    self.assertIn(("questions-d0001", title), [(row["id"], row["title"]) for row in graph["nodes"]])
+                    page = self._get(client, prefix + "/pages/questions-d0001")
+                    self.assertIn(f"[source: {other_name} |", page["markdown"])
+                    self.assertEqual(page["citations"], [cid])
+                source = self._get(client, prefix + "/documents/d0001")
+                evidence = self._get(client, prefix + f"/citations/{cid}")
+                self.assertEqual((source["doc_id"], evidence["doc_id"], evidence["cid"]), ("d0001", "d0001", cid))
+                other = self._get(client, f"/api/v1/runs/{other_run}/documents")["documents"]
+                self.assertEqual(other[0]["name"], "d0001.md")
+
+        with self.private.hold(PROJECT_DIR):
+            store = KnowledgeStore(self.private.data, original_names_table=self.table)
+            try:
+                intake = MaterialIntake(store, {})
+                with self.assertRaises(BuildError) as rejected:
+                    intake.accept(BuildSelection(
+                        True, base_run_id=rebuilt, keep_ids=("d0001",), library_id=other_library.library_id,
+                    ), "cross-library")
+                self.assertEqual(rejected.exception.code, "STATE_CHANGED")
+                rebuild = intake.accept(BuildSelection(
+                    True, base_run_id=rebuilt, keep_ids=("d0001", "d0002", "d0003"),
+                ), "new-rebuild").run
+                store.terminate_dispatch(rebuild.run_id)
+                appended_name = "追加原文件.md"
+                appended_body = "合成的独立追加正文。".encode()
+                append = intake.accept(BuildSelection(
+                    True, base_run_id=rebuilt, operation="append",
+                    files=(SourceInput(appended_name, appended_body),),
+                ), "new-append").run
+                self.table.unlink()
+                intake.start(append.run_id)
+                with store.transaction() as connection:
+                    _, saved = store._sources(connection, append.run_id)
+                self.assertEqual(
+                    [(source.display_name, source.zh_bytes) for source in saved],
+                    [(name, _INPUT) for _, name in expected] + [(appended_name, appended_body)],
+                )
+                for candidate, rows in ((rebuild, expected), (append, [*expected, ("d0004", appended_name)])):
+                    with self.subTest(run=candidate.run_id):
+                        snapshot = json.loads((store.path(candidate.run_id) / "selection.json").read_bytes())
+                        self.assertEqual([(doc["doc_id"], doc["name"]) for doc in snapshot], rows)
+                        shas = [digest(_INPUT)] * len(expected)
+                        if candidate == append:
+                            shas.append(digest(appended_body))
+                        self.assertEqual([doc["sha256"] for doc in snapshot], shas)
+            finally:
+                store.close()
         for path, content in originals.items():
             self.assertEqual(path.read_bytes(), content, path.name)
 

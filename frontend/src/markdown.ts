@@ -9,6 +9,8 @@ export type Reference = {
   resolve: (marker: string) => {
     label: string, title: string, pageLink?: boolean, open: () => void, preview?: (control: HTMLElement) => void
   } | null
+  /** 未登记内部知识页编号只展示不可点击中文，绝不虚构跳转或关系。 */
+  plainText?: (marker: string) => string | null
 }
 
 const factMarker = /^<a id="(fact-[a-f0-9]{32})"><\/a>[ \t]*(?:\r?\n)*$/
@@ -16,30 +18,35 @@ const factMarker = /^<a id="(fact-[a-f0-9]{32})"><\/a>[ \t]*(?:\r?\n)*$/
 // 中文句读分隔普通网址与正文。查询参数和片段里的句读及方括号仍属于网址。
 const currentUrl = /\\?\b(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|www\.)(?=[^\s<>。！？；，、])[^\s<>。！？；，、?#]*(?:[?#][^\s<>]*)?/
 const legacyUrl = /\\?\b(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|www\.)[^\s<>]+/
-const literalPart = /\\(?:\[{2,}[^\[\]\n]*\]{2,}|\[{2,}|.)|[\\`<>&\[\]]/
+const literalPart = /\\(?:[\[［]{2,}[^\[\]［］\n]*[\]］]{2,}|[\[［]{2,}|.)|[\\`<>&\[\]]/
 
 function protectKnowledgeLine(text: string, reference: Reference, mark: (text: string, interactive: boolean) => string, plainUrl: RegExp) {
   const registered = new Set<string>()
   const prose = text.replace(reference.pattern, marker => {
-    if (!reference.resolve(marker)) return marker
+    if (!reference.resolve(marker) && !reference.plainText?.(marker)) return marker
     registered.add(marker)
     return ''
   })
   // 历史同版事实定位含 Markdown 链接写法，需在普通 Markdown 链接分词前整段保留。
-  if (!/[<>\\`\[\]]/.test(prose) && !plainUrl.test(text) && ![...registered].some(marker => marker.includes(']('))) return
+  if (!/[<>\\`\[\]]/.test(prose) && !(registered.size > 0 && /["']/.test(prose))
+    && !plainUrl.test(text) && ![...registered].some(marker => marker.includes(']('))) return
 
-  // 优先保留完整网址和反斜杠转义序列，只从未经解码的正文登记可点击标记。
-  const parts = new RegExp(`${plainUrl.source}|${reference.pattern.source}|${literalPart.source}`, 'g')
+  // 优先保留完整网址、行内代码和反斜杠转义序列，只从未经解码的正文登记标记。
+  const parts = new RegExp(`${plainUrl.source}|\`[^\`\\n]+\`|${reference.pattern.source}|${literalPart.source}`, 'g')
   return text.replace(parts, (part: string, index: number) => {
-    if (!part.startsWith('[') && plainUrl.test(part)) {
+    if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
+      return mark(part, false)
+    }
+    if (!part.startsWith('[') && !part.startsWith('［') && plainUrl.test(part)) {
       // 将网址整体作为文字。末尾的强调定界符交给原有排版识别。
       const end = part.search(/[*_~]*$/)
       return mark(part.slice(0, end), false) + part.slice(end)
     }
     const before = text[index - 1]
     const after = text[index + part.length]
+    const isDoubleBracket = /^[\[［]\s*[\[［]/.test(part)
     const interactive = registered.has(part) && before !== '!' && after !== '('
-      && (part.startsWith('[[') || (before !== '[' && after !== ']'))
+      && (isDoubleBracket || (before !== '[' && after !== ']'))
     return mark(part, interactive)
   })
 }
@@ -86,6 +93,11 @@ export function markdown(value: string, reference?: Reference, knowledgePage = f
       }
       // 仅登记原始 Markdown 文本中的字面标记，实体解码与转义产生的文本无权生成入口。
       if (token.type !== 'text' || token.tokens || token.text !== token.raw) return
+      if (!knowledgePage && plainUrl.test(token.raw)) {
+        const parts = new RegExp(`${plainUrl.source}|${reference.pattern.source}`, 'g')
+        token.text = token.raw.replace(parts, part => (!part.startsWith('[') && !part.startsWith('［') && plainUrl.test(part)) ? part : mark(part, true))
+        return
+      }
       token.text = token.raw.replace(reference.pattern, marker => mark(marker, true))
     } : null,
   })
@@ -115,6 +127,7 @@ export function markdown(value: string, reference?: Reference, knowledgePage = f
       const marker = sourceMarkers[Number(match[1])]
       if (marker === undefined) continue
       const target = marker.interactive && !inCode ? reference.resolve(marker.text) : null
+      const plain = !target && marker.interactive && !inCode ? (reference.plainText?.(marker.text) ?? null) : null
       parts.append(entry.data.slice(offset, match.index))
       if (marker.fact && !inCode) {
         const point = node('span', 'fact-location')
@@ -137,6 +150,8 @@ export function markdown(value: string, reference?: Reference, knowledgePage = f
         else control.title = target.title
         control.setAttribute('aria-label', target.title)
         parts.append(control)
+      } else if (plain !== null) {
+        parts.append(plain)
       } else parts.append(marker.text)
       offset = match.index + match[0].length
     }

@@ -684,6 +684,8 @@ export type GraphNode = {
   kind: "entity" | "metric" | "document" | "page"
   /** 跳转知识详情时使用的同版知识页编号 */
   page_id: string
+  /** 实体知识页首 metadata.type 登记值，缺失时省略 */
+  entity_type?: string
   /** 指标采用本指标行的引用，其他节点采用所在页面引用 */
   citation_ids?: Array<string>
   metric?: GraphMetric
@@ -961,6 +963,58 @@ export type AnswerEvent = {
   delta: string | null
   /** 仅终态返回本侧完整结果 */
   result: Answer | null
+}
+
+/** 已发布版本的疑问轮次与当前疑问一览 */
+export type RunIssues = {
+  /** 已发布版本编号 */
+  run_id: string
+  /** 从早到晚的已发布轮次，含当前轮 */
+  rounds: Array<IssueRound>
+  /** 当前版本全部疑问去重后的最新有效状态 */
+  items: Array<IssueItem>
+  /** 历史缺失或无法还原时的提示 */
+  warnings: Array<string>
+}
+
+/** 该版本所对应的一轮集中解疑 */
+export type IssueRound = {
+  /** 该轮可打开的已发布版本编号 */
+  run_id: string
+  /** 中文轮次名称 */
+  label: string
+  /** 冻结候选条数，未知为空 */
+  candidate_count: number | null
+  /** 实际入选条数，未知为空 */
+  selected_count: number | null
+  /** 得出处置结论的条数，未知为空 */
+  checked_count: number | null
+  /** 仅本轮有入选依据的问题快照 */
+  items: Array<IssueItem>
+}
+
+/** 疑问在某一已发布版本中的处置快照 */
+export type IssueItem = {
+  /** 疑问编号 */
+  issue_id: string
+  /** 发现来源资料编号，无法还原时为空字符串 */
+  doc_id: string
+  /** 疑问原文 */
+  question: string
+  /** 已解决、材料不足、未入选、核查新增、资料不足以还原、仍待查证 */
+  status: "resolved" | "unresolvable" | "unselected" | "added" | "unknown" | "still_open"
+  /** 是否在本轮确实入选 */
+  selected: boolean
+  /** 发布视图中的处置依据或未处理说明 */
+  reason: string | null
+  /** 处置后仍待补齐或登记时的待核事项 */
+  needed: string | null
+  /** 已核实存在的同版知识页编号 */
+  page_id: string | null
+  /** 已核实存在于该页的 fact- 锚名 */
+  anchor: string | null
+  /** 同版可定位的处置证据编号 */
+  citations: Array<string>
 }
 
 /** 追溯资料 */

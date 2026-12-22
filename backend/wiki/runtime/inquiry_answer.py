@@ -52,6 +52,10 @@ class InquiryText:
         self._frames: list[str] = []  # 只暂存本轮普通文本，用于核对完整回执。
         self.result: ParsedAnswer | None = None  # 仅最终回执交付完成时设置。
 
+    @property
+    def preview_enabled(self) -> bool:
+        return self._preview is not None
+
     def open_round(self) -> None:
         self._frames.clear()
 

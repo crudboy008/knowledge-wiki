@@ -242,8 +242,72 @@ const resumeUsageSummary = (
 }
 
 const resolverProgressRe =
-  /^解疑进度：已查\s*(\d+)\s*\/\s*(\d+)\s*项，待查名额\s*(\d+)\s*项，未处理\s*(\d+)\s*项（全清单\s*(\d+)\s*项）(?:。(.*)|[，；](.*)。?|（(.*)）。?)$/
+  /^解疑进度：已查\s*(\d+)\s*\/\s*(\d+)\s*项，待查名额\s*(\d+)\s*项，未处理\s*(\d+)\s*项（全清单\s*(\d+)\s*项）(?:。(.*)|[，；](.*)。?|（(.*)）。?)?$/
 const unselectedRe = /(?:未入选(?:名额|项)?[：:\s]*(\d+)|(\d+)\s*项未入选)/
+const isoDateTimeRe =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:(Z)|([+-])(\d{2}):?(\d{2}))?$/i
+const issueStatusPrefixRe =
+  /^(?:[【\[]\s*(已解决|当前材料不足|材料不足|待复核|未处理|未入选|未进入处理范围|核查新增)\s*[】\]]\s*(?:[:：\-—|·]\s*)?|(已解决|当前材料不足|材料不足|待复核|未处理|未入选|未进入处理范围|核查新增)(?:$|\s*[:：\-—|·]\s*|\s+))/
+const resolverCheckSummaryRe =
+  /^集中解疑完成时已解决\s*(\d+)\s*项、材料不足\s*(\d+)\s*项、未处理\s*(\d+)\s*项[。.]?$/
+
+type OverviewTone = 'ok' | 'active' | 'warn' | 'reused' | 'neutral' | 'muted'
+type IssueBucket = 'resolved' | 'insufficient' | 'pending' | 'unselected' | 'analyzer_added' | 'review' | 'other'
+type ResolverBreakdown = {
+  resolved: number
+  insufficient: number
+}
+
+const setDataAttr = (el: HTMLElement, prop: string, attrName: string, value: string) => {
+  if (el.dataset) el.dataset[prop] = value
+  setAttr(el, attrName, value)
+}
+
+const formatLocalDateTime = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  const match = trimmed.match(isoDateTimeRe)
+  if (!match) return null
+  const yearStr = match[1]
+  const monthStr = match[2]
+  const dayStr = match[3]
+  const hourStr = match[4]
+  const minuteStr = match[5]
+  const secondStr = match[6]
+  if (!yearStr || !monthStr || !dayStr || !hourStr || !minuteStr || !secondStr) return null
+  const year = Number(yearStr)
+  const month = Number(monthStr)
+  const day = Number(dayStr)
+  const hour = Number(hourStr)
+  const minute = Number(minuteStr)
+  const second = Number(secondStr)
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return null
+  const maxDay = new Date(year, month, 0).getDate()
+  if (day < 1 || day > maxDay) return null
+  const frac = match[7]
+  const zFlag = match[8]
+  const tzSign = match[9]
+  const tzHourStr = match[10]
+  const tzMinStr = match[11]
+  let date: Date
+  if (zFlag || tzSign) {
+    if (tzSign) {
+      const tzH = Number(tzHourStr)
+      const tzM = Number(tzMinStr)
+      if (!Number.isInteger(tzH) || !Number.isInteger(tzM) || tzH > 23 || tzM > 59) return null
+    }
+    const msPart = frac ? `.${frac.slice(0, 3).padEnd(3, '0')}` : ''
+    const tzPart = zFlag ? 'Z' : `${tzSign}${tzHourStr}:${tzMinStr}`
+    date = new Date(`${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minuteStr}:${secondStr}${msPart}${tzPart}`)
+  } else {
+    const ms = frac ? Number(frac.slice(0, 3).padEnd(3, '0')) : 0
+    date = new Date(year, month - 1, day, hour, minute, second, ms)
+  }
+  if (Number.isNaN(date.getTime())) return null
+  const pad2 = (n: number) => String(n).padStart(2, '0')
+  const pad4 = (n: number) => String(n).padStart(4, '0')
+  return `${pad4(date.getFullYear())}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
+}
 
 const parseResolverProgress = (ev: RunEvent): ResolverProgress | null => {
   const text = typeof ev.message === 'string' ? ev.message.trim() : ''
@@ -288,29 +352,229 @@ const batchStage = (ev: RunEvent): 'extractor' | 'analyzer' | null => {
   return null
 }
 
-export function runOverview(detail: RunDetail): HTMLElement {
-  let latestProgress: ResolverProgress | null = null
-  let latestEventAt = ''
-  let latestEventSeq = -Infinity
-  const extractorBatches = new Set<string>()
-  const analyzerBatches = new Set<string>()
+const isOrganizerEvent = (ev: RunEvent): boolean => {
+  const agent = typeof ev.agent === 'string' ? ev.agent.trim().toLowerCase() : ''
+  const phase = typeof ev.phase === 'string' ? ev.phase.trim().toLowerCase() : ''
+  return agent === 'organizer' || phase === '整理' || phase === '全库整理' || phase === '全局整理' || phase === '知识整理'
+}
 
-  for (const ev of detail.events) {
+const collectPlannedBatches = (plan: RunDetail['plan'], role: 'extractor' | 'analyzer'): Set<string> => {
+  const ids = new Set<string>()
+  if (!plan || !Array.isArray(plan.steps)) return ids
+  for (const step of plan.steps) {
+    if (step && step.agent === role && Array.isArray(step.inputs)) {
+      for (const input of step.inputs) {
+        if (typeof input === 'string') {
+          const id = input.trim()
+          if (id) ids.add(id)
+        }
+      }
+    }
+  }
+  return ids
+}
+
+const sameBatchSet = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
+  if (a.size !== b.size) return false
+  for (const id of a) if (!b.has(id)) return false
+  return true
+}
+
+const allInBatchSet = (subset: ReadonlySet<string>, superset: ReadonlySet<string>): boolean => {
+  for (const id of subset) if (!superset.has(id)) return false
+  return true
+}
+
+const classifyReportIssueLine = (raw: unknown): IssueBucket => {
+  if (typeof raw !== 'string') return 'other'
+  const trimmed = raw.trim()
+  if (!trimmed) return 'other'
+  const parts = trimmed.split(' · ').map(part => part.trim())
+  if (parts.some(part => part === '核查新增')) return 'analyzer_added'
+  const head = parts[0] ?? ''
+  const match = head.match(issueStatusPrefixRe)
+  const hit = match?.[1] ?? match?.[2]
+  if (hit === '已解决') return 'resolved'
+  if (hit === '当前材料不足' || hit === '材料不足') return 'insufficient'
+  if (hit === '未入选' || hit === '未进入处理范围') return 'unselected'
+  if (hit === '未处理') return 'pending'
+  if (hit === '核查新增') return 'analyzer_added'
+  if (hit === '待复核') return 'review'
+  return 'other'
+}
+
+type ChecksBreakdownResult =
+  | { kind: 'matched'; breakdown: ResolverBreakdown }
+  | { kind: 'conflict' }
+  | { kind: 'absent' }
+
+const parseResolverCheckBreakdown = (
+  report: RunDetail['report'],
+  progress: ResolverProgress,
+): ChecksBreakdownResult => {
+  if (!report || !Array.isArray(report.checks) || report.checks.length === 0) return { kind: 'absent' }
+  let found: { resolved: number; insufficient: number; openIssues: number } | null = null
+  for (const entry of report.checks) {
+    if (typeof entry !== 'string') continue
+    const match = entry.trim().match(resolverCheckSummaryRe)
+    if (!match) continue
+    const resolvedRaw = match[1]
+    const insufficientRaw = match[2]
+    const openRaw = match[3]
+    if (resolvedRaw === undefined || insufficientRaw === undefined || openRaw === undefined) {
+      return { kind: 'conflict' }
+    }
+    const resolved = Number(resolvedRaw)
+    const insufficient = Number(insufficientRaw)
+    const openIssues = Number(openRaw)
+    if (
+      !Number.isSafeInteger(resolved) ||
+      !Number.isSafeInteger(insufficient) ||
+      !Number.isSafeInteger(openIssues) ||
+      resolved < 0 ||
+      insufficient < 0 ||
+      openIssues < 0
+    ) {
+      return { kind: 'conflict' }
+    }
+    if (found) {
+      if (found.resolved !== resolved || found.insufficient !== insufficient || found.openIssues !== openIssues) {
+        return { kind: 'conflict' }
+      }
+    } else {
+      found = { resolved, insufficient, openIssues }
+    }
+  }
+  if (!found) return { kind: 'absent' }
+  const { resolved, insufficient, openIssues } = found
+  if (resolved + insufficient !== progress.checked) return { kind: 'conflict' }
+  if (openIssues !== progress.pending) return { kind: 'conflict' }
+  if (resolved + insufficient + openIssues !== progress.total) return { kind: 'conflict' }
+  if (progress.unselected !== null && openIssues !== progress.unselected) return { kind: 'conflict' }
+  return { kind: 'matched', breakdown: { resolved, insufficient } }
+}
+
+const verifyResolverBreakdown = (
+  detail: RunDetail,
+  progress: ResolverProgress,
+  isResumedRun: boolean,
+  resolverDone: boolean,
+): ResolverBreakdown | null => {
+  if (!resolverDone) return null
+  const fromChecks = parseResolverCheckBreakdown(detail.report, progress)
+  if (fromChecks.kind === 'matched') return fromChecks.breakdown
+  if (fromChecks.kind === 'conflict') return null
+
+  if (progress.checked <= 0 || isResumedRun) return null
+  const op = detail.run.operation
+  if (op !== undefined && op !== 'build') return null
+  const report = detail.report
+  if (!report || !Array.isArray(report.issues) || report.issues.length === 0) return null
+  if (report.append || report.withdrawal) return null
+
+  let resolved = 0
+  let insufficient = 0
+  let pending = 0
+  let unselected = 0
+  let analyzerAdded = 0
+  let review = 0
+  let other = 0
+
+  for (const line of report.issues) {
+    const bucket = classifyReportIssueLine(line)
+    if (bucket === 'resolved') resolved += 1
+    else if (bucket === 'insufficient') insufficient += 1
+    else if (bucket === 'pending') pending += 1
+    else if (bucket === 'unselected') unselected += 1
+    else if (bucket === 'analyzer_added') analyzerAdded += 1
+    else if (bucket === 'review') review += 1
+    else other += 1
+  }
+
+  if (analyzerAdded > 0 || review > 0 || other > 0) return null
+  if (resolved + insufficient !== progress.checked) return null
+
+  const remainingRows = pending + unselected
+  const fullRoundMatches =
+    progress.checked + progress.pending === progress.total &&
+    remainingRows === progress.pending
+  if (remainingRows !== 0 && !fullRoundMatches) return null
+
+  return { resolved, insufficient }
+}
+
+const buildStageItem = (
+  key: 'extractor' | 'resolver' | 'analyzer' | 'organizer',
+  label: string,
+  tone: OverviewTone,
+  ...valueParts: Array<Node | string | false>
+): HTMLElement => {
+  const valueEl = node('span', 'build-overview-stage-value', ...valueParts)
+  const item = node('div', 'build-overview-stage',
+    node('span', 'build-overview-stage-label', label),
+    valueEl)
+  setAttr(item, 'role', 'listitem')
+  setDataAttr(item, 'overviewStage', 'data-overview-stage', key)
+  setDataAttr(item, 'overviewTone', 'data-overview-tone', tone)
+  return item
+}
+
+const buildResolverMetric = (
+  key: string,
+  label: string,
+  numText: string,
+  unit = '项',
+): HTMLElement => {
+  const item = node('span', 'build-overview-metric',
+    node('span', 'build-overview-metric-label', label),
+    ' ',
+    node('strong', 'build-overview-metric-num', numText),
+    ' ',
+    node('span', 'build-overview-metric-unit', unit))
+  setDataAttr(item, 'overviewMetric', 'data-overview-metric', key)
+  return item
+}
+
+export function runOverview(detail: RunDetail): HTMLElement {
+  const events = Array.isArray(detail.events) ? detail.events : []
+  let latestProgress: ResolverProgress | null = null
+  let latestEventAtRaw = ''
+  let latestEventSeq = -Infinity
+  let latestPhase = ''
+  let latestPhaseSeq = -Infinity
+  let hasOrganizerEvent = false
+  const extractorSucceeded = new Set<string>()
+  const analyzerSucceeded = new Set<string>()
+  const extractorTouched = new Set<string>()
+  const analyzerTouched = new Set<string>()
+
+  for (const ev of events) {
     const at = typeof ev.at === 'string' ? ev.at.trim() : ''
     if (at && ev.seq >= latestEventSeq) {
       latestEventSeq = ev.seq
-      latestEventAt = at
+      latestEventAtRaw = at
     }
+    const phase = typeof ev.phase === 'string' ? ev.phase.trim() : ''
+    if (phase && ev.seq >= latestPhaseSeq) {
+      latestPhaseSeq = ev.seq
+      latestPhase = phase
+    }
+    if (isOrganizerEvent(ev)) hasOrganizerEvent = true
     const parsed = parseResolverProgress(ev)
     if (parsed && (!latestProgress || parsed.seq >= latestProgress.seq)) {
       latestProgress = parsed
     }
-    if (ev.batch_state === 'succeeded' && typeof ev.batch === 'string') {
+    if (typeof ev.batch === 'string' && ev.batch_state !== undefined) {
       const batchId = ev.batch.trim()
       if (batchId) {
         const stage = batchStage(ev)
-        if (stage === 'extractor') extractorBatches.add(batchId)
-        else if (stage === 'analyzer') analyzerBatches.add(batchId)
+        if (stage === 'extractor') {
+          extractorTouched.add(batchId)
+          if (ev.batch_state === 'succeeded') extractorSucceeded.add(batchId)
+        } else if (stage === 'analyzer') {
+          analyzerTouched.add(batchId)
+          if (ev.batch_state === 'succeeded') analyzerSucceeded.add(batchId)
+        }
       }
     }
   }
@@ -320,46 +584,285 @@ export function runOverview(detail: RunDetail): HTMLElement {
   if (typeof reusedRaw === 'number' && Number.isFinite(reusedRaw) && reusedRaw > 0) {
     reusedCount = Math.floor(reusedRaw)
   } else if (Array.isArray(reusedRaw)) {
-    const reusedIds = new Set<string>()
+    const allReusedIds = new Set<string>()
+    const nonOverlappingReusedIds = new Set<string>()
     for (const item of reusedRaw) {
       if (typeof item === 'string') {
         const id = item.trim()
-        if (id && !extractorBatches.has(id) && !analyzerBatches.has(id)) reusedIds.add(id)
+        if (id) {
+          allReusedIds.add(id)
+          if (!extractorSucceeded.has(id)) nonOverlappingReusedIds.add(id)
+        }
       }
     }
-    reusedCount = reusedIds.size
+    reusedCount =
+      detail.resume_stage === 'resolver' && allReusedIds.size > 0 && sameBatchSet(allReusedIds, extractorSucceeded)
+        ? allReusedIds.size
+        : nonOverlappingReusedIds.size
   }
 
-  const hasBatchCounts = extractorBatches.size > 0 || analyzerBatches.size > 0 || reusedCount > 0
-  const panel = node('section', 'panel')
-  if (!latestProgress && !hasBatchCounts) {
+  const hasEvidence = Boolean(
+    latestProgress ||
+    extractorSucceeded.size > 0 ||
+    analyzerSucceeded.size > 0 ||
+    reusedCount > 0 ||
+    hasOrganizerEvent,
+  )
+  const panel = node('section', 'panel build-overview')
+  if (!hasEvidence) {
     panel.hidden = true
     setAttr(panel, 'hidden', '')
     return panel
   }
 
-  const updatedAt = latestEventAt || (detail.run.finished_at ? detail.run.finished_at.trim() : '')
-  panel.append(node('div', 'row',
-    node('h2', '', '执行概览'),
-    updatedAt !== '' && node('span', 'muted', `更新时间 ${updatedAt}`)))
+  const runStatus = detail.run.status
+  const activePhase = (typeof detail.run.phase === 'string' && detail.run.phase.trim()) || latestPhase
+  const isActiveStatus = runStatus === 'running' || runStatus === 'queued'
+  const isTerminalProblem = runStatus === 'failed' || runStatus === 'incomplete' || runStatus === 'cancelled'
+  const isResumedRun = reusedCount > 0 || Boolean(detail.resume_run_id) || Boolean(detail.resume_stage)
 
-  if (latestProgress) {
-    panel.append(node('div', 'row',
-      node('span', 'tag', `解疑已查 ${integer.format(latestProgress.checked)} / ${integer.format(latestProgress.target)} 项`),
-      node('span', 'chip', `待查名额 ${integer.format(latestProgress.quota)} 项`),
-      node('span', 'chip', `未处理 ${integer.format(latestProgress.pending)} 项`),
-      node('span', 'chip', `全清单 ${integer.format(latestProgress.total)} 项`),
-      latestProgress.unselected !== null && node('span', 'chip', `未入选 ${integer.format(latestProgress.unselected)} 项`)))
+  const runUnchecked = Array.isArray(detail.run.unchecked) ? detail.run.unchecked : undefined
+  const reportUnchecked = Array.isArray(detail.report?.unchecked) ? detail.report.unchecked : undefined
+  const hasUnchecked = (runUnchecked?.length ?? 0) > 0 || (reportUnchecked?.length ?? 0) > 0
+  const hasPendingChecks = typeof detail.pending_checks === 'number' && Number.isFinite(detail.pending_checks) && detail.pending_checks > 0
+  const report = detail.report
+  const hasReportFailures = Boolean(report && Array.isArray(report.failures) && report.failures.length > 0)
+  const hasPartialCoverage = Boolean(
+    report &&
+    isKnownCount(report.expected) &&
+    isKnownCount(report.covered) &&
+    report.covered < report.expected,
+  )
+  const hasReportFullCoverage = Boolean(
+    report &&
+    isKnownCount(report.expected) &&
+    isKnownCount(report.covered) &&
+    report.expected > 0 &&
+    report.covered === report.expected &&
+    !hasReportFailures,
+  )
+
+  const hasUnfinishedExtractor = [...extractorTouched].some(id => !extractorSucceeded.has(id))
+  const hasUnfinishedAnalyzer = [...analyzerTouched].some(id => !analyzerSucceeded.has(id))
+  const plannedExtractorIds = collectPlannedBatches(detail.plan, 'extractor')
+  const plannedAnalyzerIds = collectPlannedBatches(detail.plan, 'analyzer')
+  const allExtractorInPlan = plannedExtractorIds.size > 0 && allInBatchSet(extractorSucceeded, plannedExtractorIds)
+  const allAnalyzerInPlan = plannedAnalyzerIds.size > 0 && allInBatchSet(analyzerSucceeded, plannedAnalyzerIds)
+
+  const isInheritedOperation = Boolean(
+    (detail.run.operation !== undefined && detail.run.operation !== 'build') ||
+    report?.append ||
+    report?.withdrawal,
+  )
+
+  const isFullyPublishedUnreused = Boolean(
+    runStatus === 'ready' &&
+    !isResumedRun &&
+    !isInheritedOperation &&
+    !hasUnchecked &&
+    !hasPendingChecks &&
+    hasReportFullCoverage &&
+    detail.plan !== null &&
+    !hasUnfinishedExtractor &&
+    !hasUnfinishedAnalyzer &&
+    extractorSucceeded.size > 0 &&
+    analyzerSucceeded.size > 0,
+  )
+
+  const batchesMatchEachOther = sameBatchSet(extractorSucceeded, analyzerSucceeded)
+  const extractorFullTotal = isFullyPublishedUnreused
+    ? (allExtractorInPlan && extractorSucceeded.size === plannedExtractorIds.size
+      ? plannedExtractorIds.size
+      : (plannedExtractorIds.size === 0 && batchesMatchEachOther ? extractorSucceeded.size : null))
+    : null
+  const analyzerFullTotal = isFullyPublishedUnreused
+    ? (allAnalyzerInPlan && analyzerSucceeded.size === plannedAnalyzerIds.size
+      ? plannedAnalyzerIds.size
+      : (plannedAnalyzerIds.size === 0 && batchesMatchEachOther ? analyzerSucceeded.size : null))
+    : null
+
+  // 1. 文档提取
+  const allExtractorReusedInResolverResume =
+    detail.resume_stage === 'resolver' &&
+    reusedCount > 0 &&
+    reusedCount === extractorSucceeded.size
+  let extractorStage: HTMLElement
+  if ((reusedCount > 0 && extractorSucceeded.size === 0) || allExtractorReusedInResolverResume) {
+    extractorStage = buildStageItem('extractor', '文档提取', 'reused',
+      node('span', 'build-overview-unit', '复用'), ' ',
+      node('span', 'build-overview-num', integer.format(reusedCount)), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (reusedCount > 0 && extractorSucceeded.size > 0) {
+    extractorStage = buildStageItem('extractor', '文档提取', 'reused',
+      node('span', 'build-overview-unit', '本段'), ' ',
+      node('span', 'build-overview-num', integer.format(extractorSucceeded.size)), ' ',
+      node('span', 'build-overview-unit', '批 · 复用'), ' ',
+      node('span', 'build-overview-num', integer.format(reusedCount)), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (extractorFullTotal !== null) {
+    extractorStage = buildStageItem('extractor', '文档提取', 'ok',
+      node('span', 'build-overview-mark', '✓'), ' ',
+      node('span', 'build-overview-num', `${integer.format(extractorSucceeded.size)}/${integer.format(extractorFullTotal)}`), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (!isResumedRun && extractorSucceeded.size > 0 && allExtractorInPlan && plannedExtractorIds.size > extractorSucceeded.size) {
+    extractorStage = buildStageItem('extractor', '文档提取', runStatus === 'running' ? 'active' : 'warn',
+      node('span', 'build-overview-unit', '已完成'), ' ',
+      node('span', 'build-overview-num', `${integer.format(extractorSucceeded.size)}/${integer.format(plannedExtractorIds.size)}`), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (extractorSucceeded.size > 0) {
+    const tone: OverviewTone = runStatus === 'running' && activePhase === '提取'
+      ? 'active'
+      : (hasUnfinishedExtractor || isTerminalProblem) ? 'warn' : 'neutral'
+    extractorStage = buildStageItem('extractor', '文档提取', tone,
+      node('span', 'build-overview-unit', '已完成'), ' ',
+      node('span', 'build-overview-num', integer.format(extractorSucceeded.size)), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (runStatus === 'running' && activePhase === '提取') {
+    extractorStage = buildStageItem('extractor', '文档提取', 'active', node('span', 'build-overview-text', '进行中'))
+  } else if (runStatus === 'queued') {
+    extractorStage = buildStageItem('extractor', '文档提取', 'muted', node('span', 'build-overview-text', '待开始'))
+  } else if (extractorTouched.size > 0) {
+    extractorStage = buildStageItem('extractor', '文档提取', 'warn', node('span', 'build-overview-text', '未完成'))
+  } else {
+    extractorStage = buildStageItem('extractor', '文档提取', 'muted', node('span', 'build-overview-text', '未记录'))
   }
 
-  if (hasBatchCounts) {
-    panel.append(node('div', 'row',
-      extractorBatches.size > 0 && node('span', 'chip', `提取已完成 ${integer.format(extractorBatches.size)} 批`),
-      analyzerBatches.size > 0 && node('span', 'chip', `核查已完成 ${integer.format(analyzerBatches.size)} 批`),
-      reusedCount > 0 && node('span', 'chip', `复用批次 ${integer.format(reusedCount)} 批`)))
-    if (reusedCount > 0 && (extractorBatches.size > 0 || analyzerBatches.size > 0)) {
-      panel.append(node('p', 'muted', '复用批次与本段已完成批次分开统计，避免重复计算。'))
+  // 2. 集中解疑
+  const resolverCountsDone = Boolean(
+    latestProgress &&
+    latestProgress.quota === 0 &&
+    latestProgress.checked === latestProgress.target &&
+    latestProgress.checked >= 0,
+  )
+  const resolverDone = Boolean(
+    resolverCountsDone &&
+    !(runStatus === 'running' && activePhase === '解疑'),
+  )
+  let resolverStage: HTMLElement
+  if (latestProgress && resolverDone) {
+    resolverStage = buildStageItem('resolver', '集中解疑', 'ok',
+      node('span', 'build-overview-mark', '✓'), ' ',
+      node('span', 'build-overview-num', `${integer.format(latestProgress.checked)}/${integer.format(latestProgress.target)}`), ' ',
+      node('span', 'build-overview-unit', '项'))
+  } else if (latestProgress) {
+    resolverStage = buildStageItem('resolver', '集中解疑', isActiveStatus ? 'active' : 'warn',
+      node('span', 'build-overview-unit', '已查'), ' ',
+      node('span', 'build-overview-num', `${integer.format(latestProgress.checked)}/${integer.format(latestProgress.target)}`), ' ',
+      node('span', 'build-overview-unit', '项'))
+  } else if (runStatus === 'running' && activePhase === '解疑') {
+    resolverStage = buildStageItem('resolver', '集中解疑', 'active', node('span', 'build-overview-text', '进行中'))
+  } else if (isActiveStatus) {
+    resolverStage = buildStageItem('resolver', '集中解疑', 'muted', node('span', 'build-overview-text', '待开始'))
+  } else {
+    resolverStage = buildStageItem('resolver', '集中解疑', 'muted', node('span', 'build-overview-text', '未记录'))
+  }
+
+  // 3. 内容核查
+  let analyzerStage: HTMLElement
+  if (analyzerFullTotal !== null) {
+    analyzerStage = buildStageItem('analyzer', '内容核查', 'ok',
+      node('span', 'build-overview-mark', '✓'), ' ',
+      node('span', 'build-overview-num', `${integer.format(analyzerSucceeded.size)}/${integer.format(analyzerFullTotal)}`), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (!isResumedRun && analyzerSucceeded.size > 0 && allAnalyzerInPlan && plannedAnalyzerIds.size > analyzerSucceeded.size) {
+    analyzerStage = buildStageItem('analyzer', '内容核查', runStatus === 'running' ? 'active' : 'warn',
+      node('span', 'build-overview-unit', '已完成'), ' ',
+      node('span', 'build-overview-num', `${integer.format(analyzerSucceeded.size)}/${integer.format(plannedAnalyzerIds.size)}`), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (analyzerSucceeded.size > 0) {
+    const tone: OverviewTone = runStatus === 'running' && activePhase === '核查'
+      ? 'active'
+      : (hasUnchecked || hasPartialCoverage || hasUnfinishedAnalyzer || isTerminalProblem) ? 'warn' : 'neutral'
+    analyzerStage = buildStageItem('analyzer', '内容核查', tone,
+      node('span', 'build-overview-unit', '已完成'), ' ',
+      node('span', 'build-overview-num', integer.format(analyzerSucceeded.size)), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (runStatus === 'running' && activePhase === '核查') {
+    analyzerStage = buildStageItem('analyzer', '内容核查', 'active', node('span', 'build-overview-text', '进行中'))
+  } else if (isActiveStatus) {
+    analyzerStage = buildStageItem('analyzer', '内容核查', 'muted', node('span', 'build-overview-text', '待开始'))
+  } else if (hasPendingChecks) {
+    analyzerStage = buildStageItem('analyzer', '内容核查', 'warn',
+      node('span', 'build-overview-unit', '待核查'), ' ',
+      node('span', 'build-overview-num', integer.format(detail.pending_checks ?? 0)), ' ',
+      node('span', 'build-overview-unit', '批'))
+  } else if (analyzerTouched.size > 0) {
+    analyzerStage = buildStageItem('analyzer', '内容核查', 'warn', node('span', 'build-overview-text', '未完成'))
+  } else {
+    analyzerStage = buildStageItem('analyzer', '内容核查', 'muted', node('span', 'build-overview-text', '未记录'))
+  }
+
+  // 4. 知识整理
+  let organizerStage: HTMLElement
+  if (runStatus === 'ready' && hasOrganizerEvent) {
+    organizerStage = buildStageItem('organizer', '知识整理', 'ok',
+      node('span', 'build-overview-mark', '✓'), ' ',
+      node('span', 'build-overview-text', '已完成'))
+  } else if (runStatus === 'running' && (activePhase === '整理' || activePhase === '发布检查' || hasOrganizerEvent)) {
+    organizerStage = buildStageItem('organizer', '知识整理', 'active', node('span', 'build-overview-text', '进行中'))
+  } else if (isActiveStatus) {
+    organizerStage = buildStageItem('organizer', '知识整理', 'muted', node('span', 'build-overview-text', '待开始'))
+  } else if (hasOrganizerEvent) {
+    organizerStage = buildStageItem('organizer', '知识整理', 'warn', node('span', 'build-overview-text', '未完成'))
+  } else {
+    organizerStage = buildStageItem('organizer', '知识整理', 'muted', node('span', 'build-overview-text', '未记录'))
+  }
+
+  // 标题与本地更新时间（禁止 ISO 原文；非法时间不展示）
+  const updatedAtFormatted =
+    (latestEventAtRaw ? formatLocalDateTime(latestEventAtRaw) : null) ??
+    formatLocalDateTime(detail.run.finished_at)
+
+  panel.append(node('div', 'build-overview-head',
+    node('h2', 'build-overview-title', '执行概览'),
+    updatedAtFormatted !== null && node('span', 'build-overview-updated', `更新时间 ${updatedAtFormatted}`)))
+
+  const stageGrid = node('div', 'build-overview-stages',
+    extractorStage, resolverStage, analyzerStage, organizerStage)
+  setAttr(stageGrid, 'role', 'list')
+  panel.append(stageGrid)
+
+  if (!allExtractorReusedInResolverResume && reusedCount > 0 && (extractorSucceeded.size > 0 || analyzerSucceeded.size > 0)) {
+    panel.append(node('p', 'build-overview-note', '复用批次与本段已完成批次分开统计，避免重复计算。'))
+  }
+
+  if (latestProgress) {
+    const metrics: HTMLElement[] = [
+      buildResolverMetric('candidates', '候选疑问', integer.format(latestProgress.total)),
+    ]
+    if (resolverDone) {
+      const breakdown = verifyResolverBreakdown(detail, latestProgress, isResumedRun, resolverDone)
+      if (breakdown) {
+        metrics.push(
+          buildResolverMetric('resolved', '已解决', integer.format(breakdown.resolved)),
+          buildResolverMetric('insufficient', '材料不足', integer.format(breakdown.insufficient)),
+        )
+      } else {
+        metrics.push(
+          buildResolverMetric('checked', '已查', `${integer.format(latestProgress.checked)}/${integer.format(latestProgress.target)}`),
+        )
+      }
+      const unselectedCount = latestProgress.unselected !== null
+        ? (latestProgress.checked + latestProgress.unselected === latestProgress.total ? latestProgress.unselected : null)
+        : (latestProgress.checked + latestProgress.pending === latestProgress.total ? latestProgress.pending : null)
+      if (unselectedCount !== null) {
+        metrics.push(buildResolverMetric('unselected', '未入选', integer.format(unselectedCount)))
+      } else {
+        metrics.push(buildResolverMetric('pending', '未处理', integer.format(latestProgress.pending)))
+      }
+    } else {
+      metrics.push(
+        buildResolverMetric('checked', '已查', `${integer.format(latestProgress.checked)}/${integer.format(latestProgress.target)}`),
+        buildResolverMetric('quota', '待查名额', integer.format(latestProgress.quota)),
+        buildResolverMetric('pending', '未处理', integer.format(latestProgress.pending)),
+      )
+      if (latestProgress.unselected !== null && latestProgress.unselected !== latestProgress.pending) {
+        metrics.push(buildResolverMetric('unselected', '未入选', integer.format(latestProgress.unselected)))
+      }
     }
+    panel.append(node('div', 'build-overview-resolver',
+      node('span', 'build-overview-resolver-label', '本轮集中解疑'),
+      node('div', 'build-overview-metrics', ...metrics)))
   }
 
   return panel

@@ -1,5 +1,7 @@
 import type { Doc } from './api/contracts'
 import { button, node } from './dom'
+import * as domLinks from './dom'
+import type { KnowledgePageIndex } from './dom'
 import { Pager } from './pager'
 
 const ISSUE_STATUSES = ['已解决', '当前材料不足', '待复核', '未处理', '未入选', '核查新增'] as const
@@ -18,7 +20,7 @@ const INLINE_ARCHIVED_MD_RE =
 const INLINE_PREFIX_AT_RE = /(?<![0-9a-zA-Z_])(?:\d{8}[0-9a-f]+-@[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-|\d{8}[0-9a-f]+doc-)+/gi
 const INLINE_PREFIX_DOC_RE = /(?<![0-9a-zA-Z_])\d{8}[0-9a-f]+doc-/gi
 const INLINE_STACKED_EXT_RE = /(?:\.(?:html|pdf|md))+\.md(?![0-9a-zA-Z_])/gi
-const BRACKET_REF_RE = /[\[［]\s*[\[［]\s*([^\[\]［］]+?)\s*[\]］]\s*[\]］]/g
+const BRACKET_REF_RE = /[\[［]\s*[\[［]\s*([^\[\]［］\n]+?)\s*[\]］]\s*[\]］]/g
 const INLINE_METRICS_RE = /(?<![0-9a-zA-Z_])metrics-(d\d+)(?:-c\d+)?(?![0-9a-zA-Z_])/gi
 const INLINE_DOC_REF_RE = /(?<![0-9a-zA-Z_-])(d\d{3,})(?:-c\d+)?(?![0-9a-zA-Z_])/g
 const INLINE_BATCHES_RE = /(?<![0-9a-zA-Z_])batches(?![0-9a-zA-Z_])/gi
@@ -43,6 +45,56 @@ function stripArchiveNames(text: string): string {
     .replace(INLINE_PREFIX_AT_RE, '')
     .replace(INLINE_PREFIX_DOC_RE, '')
     .replace(INLINE_STACKED_EXT_RE, '')
+}
+
+function bmToHalfwidth(value: string): string {
+  if (typeof domLinks.toHalfwidthAscii === 'function') return domLinks.toHalfwidthAscii(value)
+  return value.replace(/\u3000/g, ' ').replace(/[\uff01-\uff5e]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0)).replace(/\u2212/g, '-')
+}
+
+function bmParseLinkInner(inner: string): { target: string; alias: string } {
+  if (typeof domLinks.parseKnowledgeLinkInner === 'function') return domLinks.parseKnowledgeLinkInner(inner)
+  const pipeIdx = inner.search(/[|｜]/)
+  return {
+    target: (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim(),
+    alias: pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : '',
+  }
+}
+
+function bmIsSafeAlias(value: string, rawTarget?: string): boolean {
+  if (typeof domLinks.isSafeChineseKnowledgeAlias === 'function') return domLinks.isSafeChineseKnowledgeAlias(value, rawTarget)
+  const trimmed = value.trim()
+  return Boolean(trimmed && /[\u4e00-\u9fff]/.test(trimmed))
+}
+
+function buildKnowledgePageIndex(
+  pages?: readonly PageRef[],
+  pageById?: ReadonlyMap<string, string>,
+): KnowledgePageIndex<PageRef> {
+  const entries: PageRef[] = pages
+    ? [...pages]
+    : pageById
+      ? Array.from(pageById.entries(), ([page_id, title]) => ({ page_id, title }))
+      : []
+  if (typeof domLinks.createKnowledgePageIndex === 'function') {
+    return domLinks.createKnowledgePageIndex(entries)
+  }
+  const exact = new Map<string, PageRef | null>()
+  for (const entry of entries) {
+    const key = entry.page_id.trim().toLowerCase()
+    if (!key) continue
+    const prev = exact.get(key)
+    if (prev === undefined) exact.set(key, entry)
+    else if (prev !== null && prev.page_id !== entry.page_id) exact.set(key, null)
+  }
+  return {
+    size: exact.size,
+    resolve: targetRef => {
+      const hit = exact.get(bmToHalfwidth(targetRef).trim().toLowerCase())
+      if (hit === undefined) return { status: 'missing' }
+      return hit ? { status: 'found', page: hit } : { status: 'ambiguous' }
+    },
+  }
 }
 
 function buildPageTitleMap(pages?: readonly PageRef[]): Map<string, string> {
@@ -81,25 +133,36 @@ function resolveBracketRef(
   rawRef: string,
   docById: ReadonlyMap<string, Doc>,
   pageById?: ReadonlyMap<string, string>,
+  pageIndex?: KnowledgePageIndex<PageRef>,
 ): string {
   const inner = rawRef.trim()
   if (!inner) return ''
-  const metricsMatch = inner.match(/^metrics-(d\d+)(?:-c\d+)?$/i)
+  const { target: rawTarget, alias } = bmParseLinkInner(inner)
+  if (!rawTarget) return bmIsSafeAlias(alias) ? alias : ''
+  const halfTarget = bmToHalfwidth(rawTarget).replace(/\s*([-_/:.#])\s*/g, '$1').trim()
+  const target = (halfTarget.split('#')[0] ?? '').trim()
+  const metricsMatch = target.match(/^(?:pages\/)?metrics-(d\d+)(?:-c\d+)?(?:\.md)?$/i)
   if (metricsMatch) return resolveMetricsLabel((metricsMatch[1] ?? '').toLowerCase(), docById)
-  const pageTitle = pageById?.get(inner.toLowerCase())
-  if (pageTitle) return cleanPageTitle(pageTitle, docById)
-  const docMatch = inner.match(/^(d\d{3,})(?:-c\d+)?$/i)
+  const index = pageIndex ?? buildKnowledgePageIndex(undefined, pageById)
+  const lookup = index.resolve(rawTarget)
+  if (lookup.status === 'found') return cleanPageTitle(lookup.page.title, docById)
+  if (lookup.status === 'ambiguous') return bmIsSafeAlias(alias, rawTarget) ? alias : '相关知识页'
+  const resolvedDoc = resolveIssueDoc(target, docById)
+  if (resolvedDoc) return cleanDocName(resolvedDoc.name)
+  const docMatch = target.match(/^(d\d{3,})(?:-c\d+)?$/i)
   if (docMatch) {
     const doc = docById.get((docMatch[1] ?? '').toLowerCase())
     return doc ? cleanDocName(doc.name) : '相关资料'
   }
-  if (/^batches$/i.test(inner)) return '资料批次'
-  const batchMatch = inner.match(/^b(?=\d{3,}$)0*(\d+)$/i)
+  if (/^batches$/i.test(target)) return '资料批次'
+  const batchMatch = target.match(/^b(?=\d{3,}$)0*(\d+)$/i)
   if (batchMatch) return `第${Number(batchMatch[1])}批`
-  const stripped = cleanDocName(inner)
-  if (stripped !== inner && !ASCII_SLUG_RE.test(stripped)) return stripped
-  if (/^metrics-/i.test(inner)) return '相关资料指标'
-  if (ASCII_SLUG_RE.test(inner)) return '相关知识页'
+  if (alias && bmIsSafeAlias(alias, rawTarget)) return alias
+  const stripped = cleanDocName(rawTarget)
+  if (stripped !== rawTarget && !ASCII_SLUG_RE.test(stripped)) return stripped
+  if (/^metrics-/i.test(target)) return '相关资料指标'
+  if (bmIsSafeAlias(rawTarget)) return rawTarget
+  if (ASCII_SLUG_RE.test(target) || /^[a-z0-9._/:#\s-]+$/i.test(target)) return '相关知识页'
   return stripped
 }
 
@@ -107,10 +170,12 @@ export function localizeIssueText(
   text: string,
   docById: ReadonlyMap<string, Doc>,
   pageById?: ReadonlyMap<string, string>,
+  pageIndex?: KnowledgePageIndex<PageRef>,
 ): string {
   if (!text) return text
+  const index = pageIndex ?? buildKnowledgePageIndex(undefined, pageById)
   return stripArchiveNames(
-    text.replace(BRACKET_REF_RE, (_m, ref: string) => resolveBracketRef(ref, docById, pageById)),
+    text.replace(BRACKET_REF_RE, (_m, ref: string) => resolveBracketRef(ref, docById, pageById, index)),
   )
     .replace(INLINE_METRICS_RE, (_m, docId: string) => resolveMetricsLabel(docId.toLowerCase(), docById))
     .replace(INLINE_DOC_REF_RE, (_m, docId: string) => {
@@ -122,7 +187,7 @@ export function localizeIssueText(
 }
 
 const DISPLAY_CJK_RE = /[\u4e00-\u9fff]/
-const DISPLAY_BRACKET_REF_RE = /(?:\[\[|［［)\s*([^\]］]+?)\s*(?:\]\]|］］)/g
+const DISPLAY_BRACKET_REF_RE = /[\[［]\s*[\[［]\s*([^\[\]［］\n]+?)\s*[\]］]\s*[\]］]/g
 const DISPLAY_INLINE_ID_RE = /(^|[^a-z0-9-])(metrics-)?(d\d+)(?:-c\d+)?(?=$|[^a-z0-9-])/gi
 
 function escapeDisplayRegExp(text: string): string {
@@ -182,9 +247,11 @@ function collectGroundedDisplayReplacements(
   raw: string,
   docById: ReadonlyMap<string, Doc>,
   pageById?: ReadonlyMap<string, string>,
+  pageIndex?: KnowledgePageIndex<PageRef>,
 ): Map<string, string> {
   const replacements = new Map<string, string>()
   if (!raw) return replacements
+  const index = pageIndex ?? buildKnowledgePageIndex(undefined, pageById)
 
   const registerMetricsDoc = (docId: string): void => {
     const doc = findDocById(docId, docById)
@@ -203,24 +270,29 @@ function collectGroundedDisplayReplacements(
   while ((match = bracketRe.exec(raw)) !== null) {
     const inner = (match[1] ?? '').trim()
     if (!inner) continue
-    const metricsMatch = inner.match(/^metrics-(d\d+)(?:-c\d+)?$/i)
+    const { target: rawTarget } = bmParseLinkInner(inner)
+    if (!rawTarget) continue
+    const halfTarget = bmToHalfwidth(rawTarget).replace(/\s*([-_/:.#])\s*/g, '$1').trim()
+    const targetRef = (halfTarget.split('#')[0] ?? '').trim()
+    const metricsMatch = targetRef.match(/^(?:pages\/)?metrics-(d\d+)(?:-c\d+)?(?:\.md)?$/i)
     if (metricsMatch) {
       registerMetricsDoc((metricsMatch[1] ?? '').toLowerCase())
       continue
     }
-    const pageTitle = pageById?.get(inner.toLowerCase())
-    if (pageTitle) {
-      const cleaned = cleanPageTitle(pageTitle, docById).trim()
+    const lookup = index.resolve(rawTarget)
+    if (lookup.status === 'found') {
+      const cleaned = cleanPageTitle(lookup.page.title, docById).trim()
       if (cleaned && DISPLAY_CJK_RE.test(cleaned)) {
         const target =
-          /^metrics-/i.test(inner) || cleaned.endsWith('·指标')
+          /^metrics-/i.test(targetRef) || cleaned.endsWith('·指标')
             ? wrapMetricsTitle(cleaned)
             : wrapEntityTitle(cleaned)
         addDisplayReplacement(replacements, cleaned, target)
       }
       continue
     }
-    const docMatch = inner.match(/^(d\d{3,})(?:-c\d+)?$/i)
+    if (lookup.status === 'ambiguous') continue
+    const docMatch = targetRef.match(/^(d\d{3,})(?:-c\d+)?$/i)
     if (docMatch) {
       const doc = findDocById((docMatch[1] ?? '').toLowerCase(), docById)
       if (doc) {
@@ -229,8 +301,8 @@ function collectGroundedDisplayReplacements(
       }
       continue
     }
-    if (/^batches$/i.test(inner) || /^b(?=\d{3,}$)0*(\d+)$/i.test(inner)) continue
-    const stripped = cleanDocName(inner).trim()
+    if (/^batches$/i.test(targetRef) || /^b(?=\d{3,}$)0*(\d+)$/i.test(targetRef)) continue
+    const stripped = cleanDocName(rawTarget).trim()
     if (!stripped) continue
     let matchedDoc = false
     docById.forEach((doc) => {
@@ -240,7 +312,7 @@ function collectGroundedDisplayReplacements(
       }
     })
     if (matchedDoc) continue
-    if (stripped !== inner && !ASCII_SLUG_RE.test(stripped)) {
+    if (stripped !== rawTarget && !ASCII_SLUG_RE.test(stripped)) {
       addDisplayReplacement(replacements, stripped, wrapDocTitle(stripped))
       continue
     }
@@ -298,9 +370,10 @@ export function formatIssueDisplayText(
   raw: string,
   docById: ReadonlyMap<string, Doc>,
   pageById?: ReadonlyMap<string, string>,
+  pageIndex?: KnowledgePageIndex<PageRef>,
 ): string {
   if (!text || !raw) return text
-  return applyDisplayReplacements(text, collectGroundedDisplayReplacements(raw, docById, pageById))
+  return applyDisplayReplacements(text, collectGroundedDisplayReplacements(raw, docById, pageById, pageIndex))
 }
 
 export function formatCheckDisplayText(raw: string, documents: readonly Doc[], pages?: readonly PageRef[]): string {
@@ -309,14 +382,17 @@ export function formatCheckDisplayText(raw: string, documents: readonly Doc[], p
   const docById = new Map<string, Doc>()
   for (const doc of documents) docById.set(doc.doc_id, { ...doc, name: cleanDocName(doc.name) })
   const pageById = buildPageTitleMap(pages)
-  const withRefs = formatIssueDisplayText(baseSummary, raw, docById, pageById)
+  const pageIndex = buildKnowledgePageIndex(pages)
+  const withRefs = formatIssueDisplayText(baseSummary, raw, docById, pageById, pageIndex)
   return formatArchivedDocsList(withRefs, documents)
 }
 
 export function formatCheckText(raw: string, documents: readonly Doc[], pages?: readonly PageRef[]): string {
   const docById = new Map<string, Doc>()
   for (const doc of documents) docById.set(doc.doc_id, { ...doc, name: cleanDocName(doc.name) })
-  return localizeIssueText(raw, docById, buildPageTitleMap(pages))
+  const pageById = buildPageTitleMap(pages)
+  const pageIndex = buildKnowledgePageIndex(pages)
+  return localizeIssueText(raw, docById, pageById, pageIndex)
 }
 
 export function checkListItem(raw: string, documents: readonly Doc[], pages?: readonly PageRef[]): HTMLElement {
@@ -531,24 +607,35 @@ export function classifyUnmatchedRef(ref: string): string {
   return SOURCE_REF_PENDING_LABEL
 }
 
-export function sanitizeIssueText(text: string, docById: ReadonlyMap<string, Doc>): string {
+export function sanitizeIssueText(
+  text: string,
+  docById: ReadonlyMap<string, Doc>,
+  pageIndex?: KnowledgePageIndex<PageRef>,
+): string {
   let result = text.trim()
   if (!result) return ''
 
   result = result.replace(
-    /([。？！?!])\s*(?:(?:目标|来源|参考|见|参见|详见)\s*[:：]?\s*)?(?:\[\[[^\[\]]+\]\](?:\s*[,，、;；·]?\s*)?)+$/g,
+    /([。？！?!])\s*(?:(?:目标|来源|参考|见|参见|详见)\s*[:：]?\s*)?(?:[\[［]\s*[\[［][^\[\]［］\n]+[\]］]\s*[\]］](?:\s*[,，、;；·]?\s*)?)+$/g,
     '$1',
   )
   result = result.replace(
-    /(?:\s*·\s*|\s+)(?:目标|来源)\s*[:：]?\s*(?:\[\[[^\[\]]+\]\](?:\s*[,，、;；·]?\s*)?)+$/g,
+    /(?:\s*·\s*|\s+)(?:目标|来源)\s*[:：]?\s*(?:[\[［]\s*[\[［][^\[\]［］\n]+[\]］]\s*[\]］](?:\s*[,，、;；·]?\s*)?)+$/g,
     '',
   )
 
-  result = result.replace(/\[\[([^\[\]]+)\]\]/g, (_full, inner: string | undefined) => {
+  result = result.replace(BRACKET_REF_RE, (_full, inner: string | undefined) => {
     const ref = (inner ?? '').trim()
     if (!ref) return ''
-    const doc = resolveIssueDoc(ref, docById)
+    const { target, alias } = bmParseLinkInner(ref)
+    const doc = resolveIssueDoc(bmToHalfwidth(target), docById)
     if (doc) return doc.name.trim() || SOURCE_REF_PENDING_LABEL
+    if (pageIndex && target) {
+      const lookup = pageIndex.resolve(target)
+      if (lookup.status === 'found') return cleanPageTitle(lookup.page.title, docById)
+      if (lookup.status === 'ambiguous') return bmIsSafeAlias(alias, target) ? alias : '相关知识页'
+    }
+    if (alias && bmIsSafeAlias(alias, target)) return alias
     return classifyUnmatchedRef(ref)
   })
 
@@ -612,12 +699,16 @@ export function sanitizeIssueText(text: string, docById: ReadonlyMap<string, Doc
 
 type ParsedIssueCore = Omit<ParsedIssue, 'searchText' | 'display'>
 
-function toIssueDisplayModel(item: ParsedIssueCore, docById: ReadonlyMap<string, Doc>): IssueDisplayModel {
+function toIssueDisplayModel(
+  item: ParsedIssueCore,
+  docById: ReadonlyMap<string, Doc>,
+  pageIndex?: KnowledgePageIndex<PageRef>,
+): IssueDisplayModel {
   const detailLabel: '尚缺信息' | '核查结论' =
     item.status === '当前材料不足' || item.status === '待复核' || item.status === '未处理' ? '尚缺信息' : '核查结论'
 
-  const headline = sanitizeIssueText(item.headline, docById) || '待核查问题（详情见原始记录）'
-  const sanitizedDetail = sanitizeIssueText(item.detail, docById)
+  const headline = sanitizeIssueText(item.headline, docById, pageIndex) || '待核查问题（详情见原始记录）'
+  const sanitizedDetail = sanitizeIssueText(item.detail, docById, pageIndex)
   const cleanedDetail = detailLabel === '尚缺信息' ? extractMissingClause(sanitizedDetail) : sanitizedDetail
   const metricsPageRefs = extractMetricsPageRefs(item.raw, docById)
   const detailText =
@@ -657,7 +748,15 @@ function toIssueDisplayModel(item: ParsedIssueCore, docById: ReadonlyMap<string,
     }
   }
   for (const ref of item.unmatchedRefs) {
-    pushSource(classifyUnmatchedRef(ref), false)
+    const { target, alias } = bmParseLinkInner(ref)
+    const lookup = pageIndex && target ? pageIndex.resolve(target) : null
+    if (lookup?.status === 'found') {
+      pushSource(cleanPageTitle(lookup.page.title, docById), false)
+    } else if (alias && bmIsSafeAlias(alias, target)) {
+      pushSource(alias, false)
+    } else {
+      pushSource(classifyUnmatchedRef(ref), false)
+    }
   }
   if (sources.length === 0) {
     pushSource(MISSING_SOURCE_LABEL, false)
@@ -714,18 +813,24 @@ function isTargetSegment(text: string): boolean {
   return /^(?:目标[\s:：]*)?(?:[\[［]\s*[\[［][^\[\]［］]+[\]］]\s*[\]］](?:[\s,，、;/]+)?)+$/.test(text.trim())
 }
 
-function parseIssue(raw: string, docById: ReadonlyMap<string, Doc>, pageById?: ReadonlyMap<string, string>): ParsedIssue {
+function parseIssue(
+  raw: string,
+  docById: ReadonlyMap<string, Doc>,
+  pageById?: ReadonlyMap<string, string>,
+  pageIndex?: KnowledgePageIndex<PageRef>,
+): ParsedIssue {
   const trimmed = raw.trim()
   const docs: Doc[] = []
   const seenDocs = new Set<string>()
   const unmatchedRefs: string[] = []
   const seenUnmatched = new Set<string>()
-  const refRe = /[\[［]\s*[\[［]\s*([^\[\]［］]+?)\s*[\]］]\s*[\]］]/g
+  const refRe = /[\[［]\s*[\[［]\s*([^\[\]［］\n]+?)\s*[\]］]\s*[\]］]/g
   let match = refRe.exec(raw)
   while (match !== null) {
     const ref = (match[1] ?? '').trim()
     if (ref) {
-      const doc = resolveIssueDoc(ref, docById)
+      const { target } = bmParseLinkInner(ref)
+      const doc = resolveIssueDoc(bmToHalfwidth(target), docById)
       if (doc) {
         if (!seenDocs.has(doc.doc_id)) {
           seenDocs.add(doc.doc_id)
@@ -791,18 +896,20 @@ function parseIssue(raw: string, docById: ReadonlyMap<string, Doc>, pageById?: R
   }
 
   if (status === '未处理' && detail === OUT_OF_SCOPE_DETAIL) status = '未入选'
+  const effectiveIndex = pageIndex ?? buildKnowledgePageIndex(undefined, pageById)
   const display = toIssueDisplayModel(
     {
       raw,
       status,
       code,
-      headline: localizeIssueText(stripTrailingHeadlineRef(headline), docById, pageById),
-      detail: localizeIssueText(detail, docById, pageById),
+      headline: localizeIssueText(stripTrailingHeadlineRef(headline), docById, pageById, effectiveIndex),
+      detail: localizeIssueText(detail, docById, pageById, effectiveIndex),
       docs,
       unmatchedRefs,
       reliable,
     },
     docById,
+    effectiveIndex,
   )
   const searchText = [
     raw,
@@ -822,7 +929,8 @@ export function buildIssueDisplayModels(items: readonly string[], documents: rea
   const docById = new Map<string, Doc>()
   for (const doc of documents) docById.set(doc.doc_id, doc)
   const pageById = buildPageTitleMap(pages)
-  return items.map((raw) => parseIssue(raw, docById, pageById).display)
+  const pageIndex = buildKnowledgePageIndex(pages)
+  return items.map((raw) => parseIssue(raw, docById, pageById, pageIndex).display)
 }
 
 export function issuePanel(
@@ -845,10 +953,11 @@ const formatOriginalSourceLabel = (pageRef: { readonly docId: string; readonly l
   return `《${rawName}》（${pageRef.docId}） · 指标页第${pageRef.line}行`
 }
   const pageById = buildPageTitleMap(pages)
+  const pageIndex = buildKnowledgePageIndex(pages)
   const docById = new Map<string, Doc>()
   for (const doc of documents) docById.set(doc.doc_id, doc)
 
-  const parsed = items.map((raw) => parseIssue(raw, docById, pageById))
+  const parsed = items.map((raw) => parseIssue(raw, docById, pageById, pageIndex))
   const statusCounts = new Map<IssueStatus, number>()
   for (const status of ISSUE_STATUSES) statusCounts.set(status, 0)
   statusCounts.set('其他', 0)
@@ -974,7 +1083,7 @@ const formatOriginalSourceLabel = (pageRef: { readonly docId: string; readonly l
           : 'flex-shrink:0;white-space:nowrap;padding:4px 10px;border-radius:6px;font-size:14px;font-weight:700;background:#f2efe8;color:#64625b;border:none'
     statusBadge.setAttribute('style', statusStyle)
 
-    const headlineEl = node('div', 'issue-headline', formatIssueDisplayText(display.headline, item.raw, docById, pageById))
+    const headlineEl = node('div', 'issue-headline', formatIssueDisplayText(display.headline, item.raw, docById, pageById, pageIndex))
     headlineEl.setAttribute('style', 'flex:1;min-width:0;font-size:18px;font-weight:700;line-height:1.45;color:#23201b;word-break:break-word')
 
     const header = node('div', 'issue-header', statusBadge, headlineEl)
@@ -983,7 +1092,7 @@ const formatOriginalSourceLabel = (pageRef: { readonly docId: string; readonly l
     const detailLabelEl = node('span', 'issue-detail-label', display.detailLabel)
     detailLabelEl.setAttribute('style', 'flex-shrink:0;white-space:nowrap;font-size:15px;font-weight:700;color:#64625b')
 
-    const detailTextEl = node('p', 'issue-detail-text', formatIssueDisplayText(display.detailText, item.raw, docById, pageById))
+    const detailTextEl = node('p', 'issue-detail-text', formatIssueDisplayText(display.detailText, item.raw, docById, pageById, pageIndex))
     detailTextEl.setAttribute('style', 'margin:0;flex:1;min-width:0;font-size:15px;line-height:1.65;color:#2b2925;word-break:break-word')
 
     const bodyRow = node('div', 'issue-resolution', detailLabelEl, detailTextEl)

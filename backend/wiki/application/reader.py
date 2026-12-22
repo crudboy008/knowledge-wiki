@@ -7,6 +7,7 @@ from itertools import chain
 from typing import Literal, NotRequired, Protocol, TypedDict, runtime_checkable
 
 from ..domain.materials import BuildError
+from .issue_reader import RunIssues, read_issues
 from .knowledge_graph import KnowledgeGraph, build_graph
 
 Language = Literal["zh", "en"]  # 中文标准文本或经过校译的英文定位文本。
@@ -156,3 +157,7 @@ class ReadingService:
 
     def graph(self, run_id: str) -> KnowledgeGraph:
         return build_graph(self._reader.read_pages(run_id))
+
+    def issues(self, run_id: str) -> RunIssues:
+        """已发布版本各轮集中解疑与当前疑问状态，只读已复验的发布内容。"""
+        return read_issues(self._reader, run_id)

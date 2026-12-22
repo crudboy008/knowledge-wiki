@@ -66,9 +66,32 @@ export interface GraphViewState {
   mode: 'full' | 'local'
   hops: 1 | 2
   selectedId: string | null
+  selectedEdgeId?: string | null | undefined
   focusId: string | null
   searchQuery: string
   enabledEdges: EnabledEdgeKinds
+}
+
+export type WikiFocusRecordDetail =
+  | { kind: 'entity'; pageId: string }
+  | { kind: 'relation'; edgeId: string }
+
+export interface RelationDetailModel {
+  focusEdge: GraphEdge
+  sourceNode: GraphNode
+  targetNode: GraphNode
+  sameDirectionEdges: GraphEdge[]
+  reverseDirectionEdges: GraphEdge[]
+}
+
+export interface SourceDocumentDisplayInfo {
+  nodeId: string
+  docId: string | null
+  rawName: string
+  cleanName: string
+  displayName: string
+  duplicateIndex: number | null
+  duplicateCount: number
 }
 
 export interface LocalSubgraphResult {
@@ -126,6 +149,22 @@ export interface CoCitedMetricItem {
   sharedCitationIds: string[]
 }
 
+export interface GraphViewTransform {
+  x: number
+  y: number
+  scale: number
+}
+
+export interface GraphViewSnapshot {
+  state: GraphViewState
+  viewTransform: GraphViewTransform
+  savedFullTransform: GraphViewTransform | null
+  savedFullEnabledEdges: EnabledEdgeKinds | null
+  hasTemporaryLocalFilter: boolean
+  temporaryLocalNotice: string | null
+  manualStatusNotice: string | null
+}
+
 export interface KnowledgeGraphViewOptions {
   container: HTMLElement
   graph: KnowledgeGraphPayload
@@ -133,14 +172,21 @@ export interface KnowledgeGraphViewOptions {
   pageLabels?: readonly GraphPageLabelEntry[] | undefined
   watermarkUrl?: string | undefined
   initialState?: Partial<GraphViewState> | undefined
+  initialSnapshot?: GraphViewSnapshot | undefined
   onOpenPage?: ((pageId: string, anchor?: string) => unknown) | undefined
+  onOpenPageDialog?: ((pageId: string) => unknown) | undefined
   onOpenCitation?: ((citationId: string) => unknown) | undefined
   onStateChange?: ((state: GraphViewState) => void) | undefined
 }
 
 export interface KnowledgeGraphController {
   getState: () => GraphViewState
+  getViewSnapshot: () => GraphViewSnapshot
   selectNode: (nodeId: string | null) => void
+  selectEdge: (edgeId: string | null) => void
+  focusEntityByPageId: (pageId: string) => boolean
+  focusRelation: (edgeId: string) => boolean
+  showStatusNotice: (message: string | null) => void
   enterLocal: (hops?: 1 | 2, focusId?: string) => void
   returnToFull: () => void
   setHops: (hops: 1 | 2) => void
@@ -160,6 +206,7 @@ export interface ReadingGraphMountOptions {
   versionLabel?: string | undefined
   getPageLabels?: (() => readonly { page_id: string; title: string }[]) | undefined
   openPage: (id: string, anchor?: string) => unknown
+  openPageDialog?: ((id: string) => unknown) | undefined
   openCitation: (cid: string) => unknown
 }
 
@@ -332,8 +379,8 @@ export function computeFocusCenteredLayout(
   })
 
   const nCount = neighbors.length
-  const baseRx = Math.min(width * 0.29, Math.max(width * 0.22, 145 + nCount * 11))
-  const baseRy = Math.min(height * 0.27, Math.max(height * 0.21, 118 + nCount * 8))
+  const baseRx = Math.min(width * (nCount > 8 ? 0.34 : 0.29), Math.max(width * 0.22, 145 + nCount * 12))
+  const baseRy = Math.min(height * (nCount > 8 ? 0.32 : 0.27), Math.max(height * 0.21, 118 + nCount * 9))
   const startAngle =
     nCount === 4 ? -Math.PI / 4 : -Math.PI / 2 + (nCount % 2 === 0 ? Math.PI / nCount : 0)
 
@@ -341,7 +388,8 @@ export function computeFocusCenteredLayout(
     const nid = neighbors[i]
     if (!nid) continue
     const angle = startAngle + (i * Math.PI * 2) / nCount
-    const ringScale = nCount > 7 && i % 2 === 1 ? 1.18 : 1
+    // 邻接节点密集时采用内外错层排布，降低标签与连线遮挡
+    const ringScale = nCount > 8 ? (i % 2 === 1 ? 1.24 : 0.94) : nCount > 7 && i % 2 === 1 ? 1.18 : 1
     result.set(nid, {
       x: cx + Math.cos(angle) * baseRx * ringScale,
       y: cy + Math.sin(angle) * baseRy * ringScale,
@@ -362,10 +410,10 @@ export function computeFocusCenteredLayout(
 
   const bgCount = backgroundIds.length
   if (bgCount > 0) {
-    const outerRxMin = Math.max(baseRx * (nCount > 7 ? 1.34 : 1.38), width * 0.41)
-    const outerRyMin = Math.max(baseRy * (nCount > 7 ? 1.34 : 1.38), height * 0.39)
-    const outerRxMax = Math.min(width * 0.47, Math.max(outerRxMin + 24, width * 0.46))
-    const outerRyMax = Math.min(height * 0.46, Math.max(outerRyMin + 18, height * 0.45))
+    const outerRxMin = Math.max(baseRx * (nCount > 8 ? 1.44 : nCount > 7 ? 1.36 : 1.38), width * 0.43)
+    const outerRyMin = Math.max(baseRy * (nCount > 8 ? 1.42 : nCount > 7 ? 1.36 : 1.38), height * 0.41)
+    const outerRxMax = Math.min(width * 0.49, Math.max(outerRxMin + 28, width * 0.48))
+    const outerRyMax = Math.min(height * 0.48, Math.max(outerRyMin + 22, height * 0.47))
 
     for (let i = 0; i < bgCount; i++) {
       const bid = backgroundIds[i]
@@ -494,6 +542,129 @@ export const SOURCE_EDGE_ID_PREFIX = 'source-edge:'
 
 export function isSourceDocumentNode(node: GraphNode): boolean {
   return node.id.startsWith(SOURCE_DOCUMENT_NODE_ID_PREFIX)
+}
+
+export function extractSourceDocumentId(node: GraphNode): string | null {
+  if (!isSourceDocumentNode(node)) return null
+  const docId = node.id.slice(SOURCE_DOCUMENT_NODE_ID_PREFIX.length).trim()
+  return docId || null
+}
+
+// 去除来源文档名称中的技术前缀（日期哈希、批次号、文档编号等），保留真实文件名
+const SOURCE_TECH_PREFIX_PATTERNS: readonly RegExp[] = [
+  /^\d{8}[0-9a-f]+doc-/i,
+  /^\d{8}[0-9a-f]+-@[a-z][a-z0-9_]*-[a-z][a-z0-9_]*-/i,
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[\s_:\-：·./]+/i,
+  /^(?:(?:b|d|c|p|doc|document|batch|chunk|seg|part|file|item|src|raw)[-_]?\d+(?:[-_](?:c|p|s|chunk|seg|part)[-_]?\d+)*)[\s_:\-：·./]+/i,
+  /^(?:(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{8,}|\d{10,})[\s_:\-：·./]+/i,
+  /^(?:[a-z]{1,2}\d{3,6}|[A-Z]\d{3,6})[\s_:\-：·./]+/,
+]
+
+export function stripTechnicalSourcePrefix(rawName: string): string {
+  const trimmed = rawName.trim()
+  if (!trimmed) return ''
+  // 若包含路径分隔符，先取文件名本身
+  let current = trimmed.replace(/^.*[\\/]/, '').trim() || trimmed
+  for (let pass = 0; pass < 4; pass += 1) {
+    let changed = false
+    for (const pattern of SOURCE_TECH_PREFIX_PATTERNS) {
+      const next = current.replace(pattern, '').trim()
+      if (next && next !== current) {
+        current = next
+        changed = true
+      }
+    }
+    if (!changed) break
+  }
+  return current || trimmed
+}
+
+export function buildSourceDocumentDisplayMap(
+  nodes: readonly GraphNode[],
+): Map<string, SourceDocumentDisplayInfo> {
+  const result = new Map<string, SourceDocumentDisplayInfo>()
+  const groups = new Map<string, Array<{ node: GraphNode; docId: string | null; rawName: string; cleanName: string }>>()
+
+  for (const node of nodes) {
+    if (!isSourceDocumentNode(node)) continue
+    const rawName = node.title.trim()
+    const cleanName = stripTechnicalSourcePrefix(rawName) || rawName
+    const docId = extractSourceDocumentId(node)
+    const bucket = groups.get(cleanName)
+    const entry = { node, docId, rawName, cleanName }
+    if (bucket) bucket.push(entry)
+    else groups.set(cleanName, [entry])
+  }
+
+  for (const bucket of groups.values()) {
+    bucket.sort((a, b) => {
+      const ka = a.docId ?? a.node.id
+      const kb = b.docId ?? b.node.id
+      return ka.localeCompare(kb, 'en', { numeric: true }) || a.node.id.localeCompare(b.node.id)
+    })
+    const duplicateCount = bucket.length
+    bucket.forEach((entry, idx) => {
+      const duplicateIndex = duplicateCount > 1 ? idx + 1 : null
+      const displayName =
+        duplicateIndex !== null ? `${entry.cleanName}（同名 ${duplicateIndex}）` : entry.cleanName
+      result.set(entry.node.id, {
+        nodeId: entry.node.id,
+        docId: entry.docId,
+        rawName: entry.rawName,
+        cleanName: entry.cleanName,
+        displayName,
+        duplicateIndex,
+        duplicateCount,
+      })
+    })
+  }
+
+  return result
+}
+
+// 精确计算节点与文档的引证交集，防止多文档指标混用其他文档引证或补入非本节点引证
+export function resolveNodeDocumentCitations(
+  node: GraphNode,
+  docNode: GraphNode,
+  edge?: GraphEdge,
+): string[] {
+  const normalizeUnique = (list?: readonly string[]): string[] => {
+    if (!list || list.length === 0) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const raw of list) {
+      const cid = raw.trim()
+      if (!cid || seen.has(cid)) continue
+      seen.add(cid)
+      out.push(cid)
+    }
+    return out
+  }
+
+  const nodeCids = normalizeUnique(node.citation_ids)
+  // 节点本身无引证时严格返回空集，绝不从来源边反补不存在于节点的引证
+  if (nodeCids.length === 0) return []
+
+  const docCids = normalizeUnique(docNode.citation_ids)
+  const edgeCids = normalizeUnique(edge?.citation_ids)
+  const sourceDocId = extractSourceDocumentId(docNode)
+
+  let candidates = nodeCids
+  if (sourceDocId) {
+    candidates = candidates.filter((cid) => parseCitationDocId(cid) === sourceDocId)
+  } else {
+    // 非 source-doc 节点按文档自身引证与节点引证严格求交集
+    if (docCids.length === 0) return []
+  }
+  if (docCids.length > 0) {
+    const docSet = new Set(docCids)
+    candidates = candidates.filter((cid) => docSet.has(cid))
+  }
+  if (edgeCids.length > 0) {
+    const edgeSet = new Set(edgeCids)
+    candidates = candidates.filter((cid) => edgeSet.has(cid))
+  }
+  return candidates
 }
 
 export function isSourceEdge(edge: GraphEdge): boolean {
@@ -690,6 +861,7 @@ export function buildRenderableEdges(edges: readonly GraphEdge[]): RenderableGra
 
 export function collectMetricDocumentSources(
   relations: ReadonlyArray<{ edge: GraphEdge; neighbor: GraphNode }>,
+  focusNode?: GraphNode,
 ): MetricDocumentSourceSummary[] {
   const byDocNodeId = new Map<
     string,
@@ -702,7 +874,19 @@ export function collectMetricDocumentSources(
       entry = { docNode: item.neighbor, citationIds: [], seen: new Set<string>() }
       byDocNodeId.set(item.neighbor.id, entry)
     }
-    for (const cid of item.edge.citation_ids ?? []) {
+    const sourceDocId = extractSourceDocumentId(item.neighbor)
+    const allowedCids = focusNode
+      ? resolveNodeDocumentCitations(focusNode, item.neighbor, item.edge)
+      : (item.edge.citation_ids ?? []).filter((rawCid) => {
+          const cid = rawCid.trim()
+          if (!cid) return false
+          if (sourceDocId && parseCitationDocId(cid) !== sourceDocId) return false
+          if (item.neighbor.citation_ids && item.neighbor.citation_ids.length > 0) {
+            return item.neighbor.citation_ids.some((docCid) => docCid.trim() === cid)
+          }
+          return true
+        })
+    for (const cid of allowedCids) {
       const trimmed = cid.trim()
       if (!trimmed || entry.seen.has(trimmed)) continue
       entry.seen.add(trimmed)
@@ -813,27 +997,58 @@ export function augmentFullViewWithCoCited(
 
 export function buildDisambiguatedNodeLabels(nodes: GraphNode[], selectedId: string | null): Map<string, string> {
   const unit = (ch: string) => (/[\u0000-\u00ff]/.test(ch) ? 0.56 : 1)
-  const prelim = nodes.map((n) => {
-    const base = n.title.trim().replace(/^(?:[a-z]{1,2}\d{3,6}|[A-Z]\d{3,6}|doc[_-]?\d{2,6})[\s_:\-：·./]+/, '').trim() || n.title.trim()
-    const max = selectedId === n.id ? 12 : 9.5
-    let acc = 0, out = '', trunc = false
-    for (const ch of base) {
-      if (acc + unit(ch) > max) { out = `${out.trimEnd()}…`; trunc = true; break }
-      acc += unit(ch); out += ch
+  const sourceDisplayMap = buildSourceDocumentDisplayMap(nodes)
+  const truncateByUnits = (text: string, maxUnits: number): { out: string; trunc: boolean } => {
+    let acc = 0
+    let out = ''
+    let trunc = false
+    for (const ch of text) {
+      if (acc + unit(ch) > maxUnits) {
+        out = `${out.trimEnd()}…`
+        trunc = true
+        break
+      }
+      acc += unit(ch)
+      out += ch
     }
-    return { id: n.id, base, max, out, trunc }
+    return { out, trunc }
+  }
+  const prelim = nodes.map((n) => {
+    // 来源名及带技术前缀的标题先去技术前缀再截断
+    const sourceInfo = sourceDisplayMap.get(n.id)
+    const base = sourceInfo?.cleanName || stripTechnicalSourcePrefix(n.title) || n.title.trim()
+    const dupSuffix = sourceInfo?.duplicateIndex != null ? `（#${sourceInfo.duplicateIndex}）` : ''
+    const max = selectedId === n.id ? 12 : 9.5
+    const effectiveMax = dupSuffix ? Math.max(4.5, max - 2.6) : max
+    const { out, trunc } = truncateByUnits(base, effectiveMax)
+    return { id: n.id, base, max, dupSuffix, out: dupSuffix ? `${out}${dupSuffix}` : out, trunc }
   })
   const counts = new Map<string, number>()
   for (const p of prelim) counts.set(p.out, (counts.get(p.out) ?? 0) + 1)
   const res = new Map<string, string>()
   for (const p of prelim) {
-    if (!p.trunc || (counts.get(p.out) ?? 0) <= 1) { res.set(p.id, p.out); continue }
+    if (p.dupSuffix || !p.trunc || (counts.get(p.out) ?? 0) <= 1) {
+      res.set(p.id, p.out)
+      continue
+    }
     const chars = Array.from(p.base)
     const hMax = Math.max(2.2, (p.max - 0.8) * 0.36)
     const tMax = Math.max(3, p.max - 0.8 - hMax)
-    let h = '', hu = 0, t = '', tu = 0
-    for (const ch of chars) { if (hu + unit(ch) > hMax) break; hu += unit(ch); h += ch }
-    for (let i = chars.length - 1; i >= 0; i--) { const ch = chars[i]; if (ch === undefined || tu + unit(ch) > tMax) break; tu += unit(ch); t = ch + t }
+    let h = ''
+    let hu = 0
+    let t = ''
+    let tu = 0
+    for (const ch of chars) {
+      if (hu + unit(ch) > hMax) break
+      hu += unit(ch)
+      h += ch
+    }
+    for (let i = chars.length - 1; i >= 0; i--) {
+      const ch = chars[i]
+      if (ch === undefined || tu + unit(ch) > tMax) break
+      tu += unit(ch)
+      t = ch + t
+    }
     res.set(p.id, `${h.trimEnd()}…${t.trimStart()}`)
   }
   return res
@@ -1030,6 +1245,7 @@ export function createInitialGraphState(overrides?: Partial<GraphViewState>): Gr
     mode: 'full',
     hops: 1,
     selectedId: null,
+    selectedEdgeId: null,
     focusId: null,
     searchQuery: '',
     enabledEdges: createDefaultEnabledEdges(),
@@ -1039,6 +1255,7 @@ export function createInitialGraphState(overrides?: Partial<GraphViewState>): Gr
     mode: overrides.mode ?? base.mode,
     hops: overrides.hops ?? base.hops,
     selectedId: overrides.selectedId !== undefined ? overrides.selectedId : base.selectedId,
+    selectedEdgeId: overrides.selectedEdgeId !== undefined ? overrides.selectedEdgeId : base.selectedEdgeId,
     focusId: overrides.focusId !== undefined ? overrides.focusId : base.focusId,
     searchQuery: overrides.searchQuery ?? base.searchQuery,
     enabledEdges: overrides.enabledEdges ? { ...overrides.enabledEdges } : base.enabledEdges,
@@ -1083,7 +1300,113 @@ export function pickDefaultFocusNodeId(graph: KnowledgeGraphPayload, enabledEdge
 }
 
 export function selectNodeState(state: GraphViewState, nodeId: string | null): GraphViewState {
-  return { ...state, selectedId: nodeId }
+  return { ...state, selectedId: nodeId, selectedEdgeId: null }
+}
+
+export function selectEdgeState(state: GraphViewState, edgeId: string | null): GraphViewState {
+  return { ...state, selectedId: null, selectedEdgeId: edgeId }
+}
+
+// 严格解析列表派发的 wiki-focus-record 事件载体
+export function parseWikiFocusRecordDetail(raw: unknown): WikiFocusRecordDetail | null {
+  if (!isRecord(raw)) return null
+  if (raw['kind'] === 'entity' && typeof raw['pageId'] === 'string') {
+    const pageId = raw['pageId'].trim()
+    return pageId ? { kind: 'entity', pageId } : null
+  }
+  if (raw['kind'] === 'relation' && typeof raw['edgeId'] === 'string') {
+    const edgeId = raw['edgeId'].trim()
+    return edgeId ? { kind: 'relation', edgeId } : null
+  }
+  return null
+}
+
+// 按唯一 page_id 严格查找实体节点；缺失或多条重名时不猜测
+export function findUniqueEntityNodeByPageId(
+  graph: KnowledgeGraphPayload,
+  pageId: string,
+): GraphNode | null {
+  const pid = pageId.trim()
+  if (!pid) return null
+  const matches = graph.nodes.filter((node) => node.kind === 'entity' && node.page_id.trim() === pid)
+  return matches.length === 1 ? (matches[0] ?? null) : null
+}
+
+// 按原 edge.id 精确定位业务关系边；找不到不猜测
+export function findRelationEdgeById(
+  graph: KnowledgeGraphPayload,
+  edgeId: string,
+): GraphEdge | null {
+  const eid = edgeId.trim()
+  if (!eid) return null
+  return graph.edges.find((edge) => edge.id === eid && edge.kind === 'relation') ?? null
+}
+
+// 构建关系详情模型：包含当前定位边、同向多条业务关系与反向业务关系
+export function buildRelationDetailModel(
+  graph: KnowledgeGraphPayload,
+  edgeId: string,
+): RelationDetailModel | null {
+  const eid = edgeId.trim()
+  if (!eid) return null
+  const focusEdge = graph.edges.find((edge) => edge.id === eid) ?? null
+  if (!focusEdge) return null
+  const nodeMap = new Map(graph.nodes.map((node) => [node.id, node]))
+  const sourceNode = nodeMap.get(focusEdge.source)
+  const targetNode = nodeMap.get(focusEdge.target)
+  if (!sourceNode || !targetNode) return null
+
+  const sameDirectionEdges: GraphEdge[] = [focusEdge]
+  const reverseDirectionEdges: GraphEdge[] = []
+
+  if (focusEdge.kind === 'relation') {
+    for (const edge of graph.edges) {
+      if (edge.kind !== 'relation' || edge.id === focusEdge.id) continue
+      if (edge.source === focusEdge.source && edge.target === focusEdge.target) {
+        sameDirectionEdges.push(edge)
+      } else if (edge.source === focusEdge.target && edge.target === focusEdge.source) {
+        reverseDirectionEdges.push(edge)
+      }
+    }
+  }
+
+  return {
+    focusEdge,
+    sourceNode,
+    targetNode,
+    sameDirectionEdges,
+    reverseDirectionEdges,
+  }
+}
+
+// 未连线节点进入一层局部时，临时补开与该节点直接相连的边类型（如知识页链接）
+export function computeTemporaryUnlinkedEdgeFilter(
+  graph: KnowledgeGraphPayload,
+  nodeId: string,
+  currentEnabled: EnabledEdgeKinds,
+): {
+  enabledEdges: EnabledEdgeKinds
+  hasDirectEdges: boolean
+  temporarilyEnabledKinds: GraphEdgeKind[]
+} {
+  const enabledEdges: EnabledEdgeKinds = { ...currentEnabled }
+  const temporarilyEnabledKinds: GraphEdgeKind[] = []
+  const addedKinds = new Set<GraphEdgeKind>()
+  let hasDirectEdges = false
+
+  for (const edge of graph.edges) {
+    if (edge.source !== nodeId && edge.target !== nodeId) continue
+    hasDirectEdges = true
+    if (!enabledEdges[edge.kind]) {
+      enabledEdges[edge.kind] = true
+      if (!addedKinds.has(edge.kind)) {
+        addedKinds.add(edge.kind)
+        temporarilyEnabledKinds.push(edge.kind)
+      }
+    }
+  }
+
+  return { enabledEdges, hasDirectEdges, temporarilyEnabledKinds }
 }
 
 export function enterLocalModeState(
@@ -1099,7 +1422,7 @@ export function enterLocalModeState(
     (state.focusId && validIds.has(state.focusId) ? state.focusId : null) ??
     pickDefaultFocusNodeId(graph, state.enabledEdges)
   if (!candidate) {
-    return { ...state, mode: 'full', focusId: null, selectedId: null }
+    return { ...state, mode: 'full', focusId: null, selectedId: null, selectedEdgeId: null }
   }
   return {
     ...state,
@@ -1107,6 +1430,7 @@ export function enterLocalModeState(
     hops: hops ?? state.hops,
     focusId: candidate,
     selectedId: candidate,
+    selectedEdgeId: null,
   }
 }
 
@@ -1297,7 +1621,15 @@ export function buildNodeDetailModel(
     for (const edge of graph.edges) {
       if (edge.kind !== 'source') continue
       if (edge.source !== nodeId && edge.target !== nodeId) continue
-      for (const cid of edge.citation_ids ?? []) {
+      const peerId = edge.source === nodeId ? edge.target : edge.source
+      const peerNode = nodeMap.get(peerId)
+      const exactCids = peerNode
+        ? resolveNodeDocumentCitations(peerNode, node, edge)
+        : (edge.citation_ids ?? []).filter((cid) => {
+            const docId = extractSourceDocumentId(node)
+            return !docId || parseCitationDocId(cid) === docId
+          })
+      for (const cid of exactCids) {
         citationSet.add(cid)
       }
     }
@@ -1711,8 +2043,8 @@ export function computeLocalGraphLayout(
     pt.y = spanY > 1 ? padY + ((pt.y - minY) / spanY) * availH : height / 2
   }
 
-  const minSpacing = 74
-  const passes = count > 80 ? 5 : 10
+  const minSpacing = count > 20 ? 92 : count > 10 ? 82 : 74
+  const passes = count > 80 ? 6 : 12
   for (let pass = 0; pass < passes; pass += 1) {
     for (let i = 0; i < pts.length; i += 1) {
       const a = pts[i]
@@ -2454,23 +2786,68 @@ export function computeLabelPlacements(options: {
 }
 
 export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): KnowledgeGraphController {
-  const { container, onOpenPage, onOpenCitation, onStateChange } = options
+  const { container, onOpenPage, onOpenPageDialog, onOpenCitation, onStateChange } = options
   const pageTitleMap = buildPageTitleMap(options.pageLabels)
   const runId = options.runId?.trim() ?? ''
   const graph = applyPageLabelsToGraph(normalizeKnowledgeGraph(options.graph), options.pageLabels)
   const watermarkUrl = options.watermarkUrl ?? '/assets/wiki.png'
+  const sourceDisplayMap = buildSourceDocumentDisplayMap(graph.nodes)
+  const getNodeDisplayTitle = (node: GraphNode): string =>
+    sourceDisplayMap.get(node.id)?.displayName ?? node.title
+  const canOpenKnowledgePage = Boolean(onOpenPageDialog || onOpenPage)
+  const openKnowledgePage = (pageId: string, anchor?: string): void => {
+    // 优先通过弹窗阅读知识页，关闭弹窗后保持图谱画布不丢失
+    if (onOpenPageDialog && !anchor) {
+      void onOpenPageDialog(pageId)
+      return
+    }
+    if (onOpenPage) {
+      void onOpenPage(pageId, anchor)
+      return
+    }
+    if (onOpenPageDialog) {
+      void onOpenPageDialog(pageId)
+    }
+  }
 
-  let state = createInitialGraphState(options.initialState)
-  const hasExplicitSelection = options.initialState !== undefined && 'selectedId' in options.initialState
-  if (!hasExplicitSelection && state.mode === 'full' && !state.selectedId) {
-    const defaultFocusId = selectDefaultFocalNodeId(graph, state.enabledEdges)
-    if (defaultFocusId) {
-      state = { ...state, selectedId: defaultFocusId }
+  const initialSnapshot = options.initialSnapshot
+  const graphNodeMap = new Map(graph.nodes.map((n) => [n.id, n]))
+  const graphEdgeIdSet = new Set(graph.edges.map((e) => e.id))
+
+  let state: GraphViewState
+  if (initialSnapshot) {
+    const snapState = initialSnapshot.state
+    const validSelectedId =
+      snapState.selectedId && graphNodeMap.has(snapState.selectedId) ? snapState.selectedId : null
+    const validFocusId =
+      snapState.focusId && graphNodeMap.has(snapState.focusId) ? snapState.focusId : null
+    const validSelectedEdgeId =
+      snapState.selectedEdgeId && graphEdgeIdSet.has(snapState.selectedEdgeId)
+        ? snapState.selectedEdgeId
+        : null
+    state = {
+      mode: snapState.mode === 'local' && validFocusId ? 'local' : 'full',
+      hops: snapState.hops,
+      selectedId: validSelectedId,
+      selectedEdgeId: validSelectedEdgeId,
+      focusId: validFocusId,
+      searchQuery: snapState.searchQuery,
+      enabledEdges: { ...snapState.enabledEdges },
+    }
+  } else {
+    state = createInitialGraphState(options.initialState)
+    const hasExplicitSelection =
+      options.initialState !== undefined &&
+      ('selectedId' in options.initialState || 'selectedEdgeId' in options.initialState)
+    if (!hasExplicitSelection && state.mode === 'full' && !state.selectedId && !state.selectedEdgeId) {
+      const defaultFocusId = selectDefaultFocalNodeId(graph, state.enabledEdges)
+      if (defaultFocusId) {
+        state = { ...state, selectedId: defaultFocusId }
+      }
     }
   }
   const fullPositions = computeFullGraphLayout(graph, BASE_WIDTH, BASE_HEIGHT)
   const overviewLabelIds = selectOverviewLabelIds(graph)
-  const graphNodeMap = new Map(graph.nodes.map((n) => [n.id, n]))
   const citationSnippetCache = new Map<string, FormattedCitationSnippet | null>()
   let citationRequestSeq = 0
   let activeCitationAbort: AbortController | null = null
@@ -2480,11 +2857,23 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
   let cachedFullLayoutKey = ''
   let cachedFullPositions = fullPositions
   let pendingFullRefit = false
+  let suppressNextRefit = Boolean(initialSnapshot)
+  let hasManualTransformOrRestore = Boolean(initialSnapshot)
   let currentUnlinkedIds = new Set<string>()
   let lastUnlinkedSig = ''
   let activePositions = fullPositions
-  let viewTransform = { x: 0, y: 0, scale: 1 }
-  let savedFullTransform: { x: number; y: number; scale: number } | null = null
+  let viewTransform: GraphViewTransform = initialSnapshot
+    ? { ...initialSnapshot.viewTransform }
+    : { x: 0, y: 0, scale: 1 }
+  let savedFullTransform: GraphViewTransform | null = initialSnapshot?.savedFullTransform
+    ? { ...initialSnapshot.savedFullTransform }
+    : null
+  let savedFullEnabledEdges: EnabledEdgeKinds | null = initialSnapshot?.savedFullEnabledEdges
+    ? { ...initialSnapshot.savedFullEnabledEdges }
+    : null
+  let hasTemporaryLocalFilter = initialSnapshot?.hasTemporaryLocalFilter ?? false
+  let temporaryLocalNotice: string | null = initialSnapshot?.temporaryLocalNotice ?? null
+  let manualStatusNotice: string | null = initialSnapshot?.manualStatusNotice ?? null
   let searchHighlightedIndex = -1
   let isPanning = false
   let panPointerId: number | null = null
@@ -2527,6 +2916,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
   searchInput.type = 'search'
   searchInput.placeholder = '搜索实体、指标、制度或页面…'
   searchInput.setAttribute('aria-label', '搜索图谱节点')
+  if (state.searchQuery) searchInput.value = state.searchQuery
   const searchClearBtn = createEl('button', 'kg-search-clear', '×')
   searchClearBtn.type = 'button'
   searchClearBtn.title = '清空搜索'
@@ -2683,21 +3073,47 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
   canvasWrap.classList.add('kg-canvas-stage')
   canvasWrap.append(watermarkBox, statusBanner, svg, legend, controls, emptyOverlay)
 
+  function captureFullModeSnapshotIfNeeded(): void {
+    if (state.mode === 'full') {
+      savedFullTransform = { ...viewTransform }
+      if (!savedFullEnabledEdges) {
+        savedFullEnabledEdges = { ...state.enabledEdges }
+      }
+    }
+  }
+
   const unlinkedWrap = createEl('div', 'kg-unlinked-wrap')
   const unlinkedSelect = document.createElement('select')
   unlinkedSelect.className = 'kg-unlinked-select'
   unlinkedSelect.setAttribute('aria-label', '未连线节点清单')
-  unlinkedSelect.title = '按名称选择未连线节点查看详情'
+  unlinkedSelect.title = '选择未连线节点进入一层局部关系查看'
   unlinkedSelect.addEventListener('change', () => {
     const pickedId = unlinkedSelect.value
     if (!pickedId) return
-    if (state.mode === 'local') {
-      state = enterLocalModeState(state, graph, state.hops, pickedId)
-      renderAll(true)
-    } else {
-      state = selectNodeState(state, pickedId)
-      renderAll(false)
+    manualStatusNotice = null
+    // 离开全库云图前记录原位置缩放与原关系筛选，返回全库时完整恢复
+    captureFullModeSnapshotIfNeeded()
+    if (!savedFullEnabledEdges) {
+      savedFullEnabledEdges = { ...state.enabledEdges }
     }
+    const baseFilters = savedFullEnabledEdges
+    const { enabledEdges, hasDirectEdges, temporarilyEnabledKinds } =
+      computeTemporaryUnlinkedEdgeFilter(graph, pickedId, baseFilters)
+    hasTemporaryLocalFilter = true
+    temporaryLocalNotice = temporarilyEnabledKinds.includes('link')
+      ? '已临时展开直接关联（灰色虚线为知识页链接，返回全库恢复原筛选）'
+      : !hasDirectEdges
+        ? '该节点暂无直接连线，可在右侧查看详情与原文依据'
+        : temporarilyEnabledKinds.length > 0
+          ? '已临时展开直接关联（返回全库恢复原筛选）'
+          : null
+    state = enterLocalModeState(
+      { ...state, enabledEdges, selectedEdgeId: null },
+      graph,
+      1,
+      pickedId,
+    )
+    renderAll(true)
   })
   unlinkedWrap.append(unlinkedSelect)
   unlinkedWrap.hidden = true
@@ -2716,12 +3132,42 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       for (const node of unlinkedNodes) {
         const opt = document.createElement('option')
         opt.value = node.id
-        opt.textContent = `${node.title}（${NODE_KIND_LABELS[node.kind]}）`
+        opt.textContent = `${getNodeDisplayTitle(node)}（${NODE_KIND_LABELS[node.kind]}）`
         unlinkedSelect.append(opt)
       }
     }
-    unlinkedSelect.value =
-      state.selectedId && currentUnlinkedIds.has(state.selectedId) ? state.selectedId : ''
+    const activeUnlinkedId =
+      state.selectedId && currentUnlinkedIds.has(state.selectedId)
+        ? state.selectedId
+        : state.mode === 'local' && state.focusId && currentUnlinkedIds.has(state.focusId)
+          ? state.focusId
+          : ''
+    unlinkedSelect.value = activeUnlinkedId
+  }
+
+  function restoreFullViewMode(): void {
+    manualStatusNotice = null
+    temporaryLocalNotice = null
+    if (hasTemporaryLocalFilter && savedFullEnabledEdges) {
+      const restoredEdges = { ...savedFullEnabledEdges }
+      const keepSelectedEdge = state.selectedEdgeId
+        ? graph.edges.some(
+            (e) => e.id === state.selectedEdgeId && restoredEdges[e.kind],
+          )
+        : false
+      state = returnToFullModeState({
+        ...state,
+        enabledEdges: restoredEdges,
+        selectedEdgeId: keepSelectedEdge ? state.selectedEdgeId : null,
+      })
+    } else {
+      state = returnToFullModeState(state)
+    }
+    hasTemporaryLocalFilter = false
+    savedFullEnabledEdges = null
+    hasManualTransformOrRestore = true
+    renderAll(false, true)
+    savedFullTransform = null
   }
 
   // Opaque Right Detail Panel
@@ -2767,42 +3213,38 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       'transform',
       `translate(${viewTransform.x.toFixed(2)}, ${viewTransform.y.toFixed(2)}) scale(${viewTransform.scale.toFixed(4)})`,
     )
-    const invScale = 1 / Math.max(isDenseLocal2Mode() ? 0.32 : 0.72, Math.min(1.8, viewTransform.scale))
+    // 全库与局部统一按当前缩放自适应补偿字号，避免全库缩小时文字过小不可读
+    const minScaleFloor = isDenseLocal2Mode() ? 0.3 : 0.36
+    const invScale = 1 / Math.max(minScaleFloor, Math.min(1.5, viewTransform.scale))
     viewportGroup.style.setProperty('--kg-inv-scale', invScale.toFixed(4))
     zoomReadout.textContent = `${Math.round(viewTransform.scale * 100)}%`
     const denseLocal2 = isDenseLocal2Mode()
     viewportGroup.setAttribute('data-kg-dense-local', denseLocal2 ? '1' : '0')
-    if (!denseLocal2) {
+    const wrapRect = canvasWrap.getBoundingClientRect()
+    if (wrapRect.width <= 0 || wrapRect.height <= 0) {
       for (const el of Array.from(viewportGroup.querySelectorAll('.is-collided'))) {
         el.classList.remove('is-collided')
       }
       return
     }
-    const wrapRect = canvasWrap.getBoundingClientRect()
-    if (wrapRect.width <= 0 || wrapRect.height <= 0) return
+
     type Box = { left: number; top: number; right: number; bottom: number }
     const obstacleRects: Box[] = []
-    const collectObstacles = (parent: Element): void => {
-      for (const child of Array.from(parent.children)) {
-        if (child.tagName.toLowerCase() === 'svg') continue
-        const cls = child.getAttribute('class') ?? ''
-        if (cls.includes('watermark')) continue
-        const r = child.getBoundingClientRect()
-        if (r.width <= 0 || r.height <= 0) continue
-        if (r.width >= wrapRect.width * 0.85 || r.height >= wrapRect.height * 0.85) {
-          collectObstacles(child)
-        } else {
-          obstacleRects.push({
-            left: r.left - 4,
-            top: r.top - 4,
-            right: r.right + 4,
-            bottom: r.bottom + 4,
-          })
-        }
-      }
+    for (const obsEl of [legend, controls, statusBanner]) {
+      if (obsEl.hidden) continue
+      const r = obsEl.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) continue
+      obstacleRects.push({
+        left: r.left - 6,
+        top: r.top - 6,
+        right: r.right + 6,
+        bottom: r.bottom + 6,
+      })
     }
-    collectObstacles(canvasWrap)
+
+    const nodeShapeBoxes: Array<{ nodeId: string; box: Box }> = []
     const nodeEntries: Array<{
+      nodeId: string
       label: SVGTextElement
       box: Box
       priority: number
@@ -2811,16 +3253,38 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     }> = []
     let order = 0
     for (const nodeEl of Array.from(canvasWrap.querySelectorAll<SVGGElement>('.kg-node'))) {
+      const nodeId = nodeEl.getAttribute('data-node-id') ?? ''
+      const shape = nodeEl.querySelector<Element>('.kg-node-shape')
+      if (shape && !nodeEl.classList.contains('is-dimmed')) {
+        const sr = shape.getBoundingClientRect()
+        if (sr.width > 0 && sr.height > 0) {
+          nodeShapeBoxes.push({
+            nodeId,
+            box: { left: sr.left - 2, top: sr.top - 2, right: sr.right + 2, bottom: sr.bottom + 2 },
+          })
+        }
+      }
       const label = nodeEl.querySelector<SVGTextElement>('.kg-node-label')
       if (!label || label.classList.contains('is-hidden')) continue
+      // 先重置碰撞态再读取真实包围盒，确保缩放或平移后可及时恢复显示
+      label.classList.remove('is-collided')
       const r = label.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) continue
       const isFocus = nodeEl.querySelector('.kg-node-focus-orbit') !== null
       const isSelected = nodeEl.classList.contains('is-selected')
+      const isEdgeEndpoint = nodeEl.classList.contains('is-edge-endpoint')
       const isNeighbor = nodeEl.classList.contains('is-neighbor')
       const isDimmed = nodeEl.classList.contains('is-dimmed')
-      const priority = isFocus ? 0 : isSelected ? 1 : isNeighbor ? 2 : isDimmed ? 4 : 3
+      const priority =
+        isFocus || isSelected || isEdgeEndpoint
+          ? 0
+          : isNeighbor
+            ? 2
+            : isDimmed
+              ? 5
+              : 4
       nodeEntries.push({
+        nodeId,
         label,
         box: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
         priority,
@@ -2828,7 +3292,15 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         hidden: false,
       })
     }
-    const edgeEntries: Array<{ target: Element; box: Box; hidden: boolean }> = []
+
+    const edgeEntries: Array<{
+      target: Element
+      box: Box
+      priority: number
+      order: number
+      hidden: boolean
+    }> = []
+    let edgeOrder = 0
     for (const textEl of Array.from(viewportGroup.querySelectorAll<SVGTextElement>('text:not(.kg-node-label)'))) {
       if (textEl.classList.contains('is-hidden')) continue
       if (!(textEl.textContent?.trim() ?? '')) continue
@@ -2843,26 +3315,34 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         parent.querySelectorAll('text').length === 1
           ? parent
           : textEl
+      target.classList.remove('is-collided')
       const r = target.getBoundingClientRect()
       if (r.width <= 0 || r.height <= 0) continue
+      const isSelectedEdgeLabel = textEl.classList.contains('is-selected-edge')
+      const isMergedRel = textEl.getAttribute('data-merged-relation') === '1'
+      const isActiveEdge = textEl.classList.contains('is-active')
+      const priority = isSelectedEdgeLabel ? 0 : isMergedRel ? 1 : isActiveEdge ? 3 : 5
       edgeEntries.push({
         target,
         box: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+        priority,
+        order: edgeOrder++,
         hidden: false,
       })
     }
+
     const intersects = (a: Box, b: Box, pad: number): boolean =>
       a.left - pad < b.right &&
       a.right + pad > b.left &&
       a.top - pad < b.bottom &&
       a.bottom + pad > b.top
     const placedBoxes: Box[] = []
-    const fits = (box: Box): boolean => {
+    const fits = (box: Box, ownerNodeId?: string | undefined, checkShapes = true): boolean => {
       if (
-        box.right <= wrapRect.left ||
-        box.left >= wrapRect.right ||
-        box.bottom <= wrapRect.top ||
-        box.top >= wrapRect.bottom
+        box.right <= wrapRect.left + 2 ||
+        box.left >= wrapRect.right - 2 ||
+        box.bottom <= wrapRect.top + 2 ||
+        box.top >= wrapRect.bottom - 2
       ) {
         return false
       }
@@ -2872,30 +3352,32 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       for (const placed of placedBoxes) {
         if (intersects(box, placed, 3)) return false
       }
+      if (checkShapes) {
+        for (const ns of nodeShapeBoxes) {
+          if (ownerNodeId && ns.nodeId === ownerNodeId) continue
+          if (intersects(box, ns.box, 1)) return false
+        }
+      }
       return true
     }
-    nodeEntries.sort((a, b) => a.priority - b.priority || a.order - b.order)
-    for (const entry of nodeEntries) {
-      if (entry.priority > 2) continue
-      if (fits(entry.box)) {
-        placedBoxes.push(entry.box)
+
+    // 优先级顺序：0 焦点/选中/关系端点 -> 1 业务线双向计数 -> 2 直连邻居 -> 3 激活边标签 -> 4 常规节点 -> 5 次要标签
+    type CollisionTask =
+      | { kind: 'node'; entry: (typeof nodeEntries)[number] }
+      | { kind: 'edge'; entry: (typeof edgeEntries)[number] }
+    const tasks: CollisionTask[] = [
+      ...nodeEntries.map((entry): CollisionTask => ({ kind: 'node', entry })),
+      ...edgeEntries.map((entry): CollisionTask => ({ kind: 'edge', entry })),
+    ]
+    tasks.sort((a, b) => a.entry.priority - b.entry.priority || a.entry.order - b.entry.order)
+
+    for (const task of tasks) {
+      const checkShapes = task.entry.priority >= 2
+      const ownerId = task.kind === 'node' ? task.entry.nodeId : undefined
+      if (fits(task.entry.box, ownerId, checkShapes)) {
+        placedBoxes.push(task.entry.box)
       } else {
-        entry.hidden = true
-      }
-    }
-    for (const entry of edgeEntries) {
-      if (fits(entry.box)) {
-        placedBoxes.push(entry.box)
-      } else {
-        entry.hidden = true
-      }
-    }
-    for (const entry of nodeEntries) {
-      if (entry.priority <= 2) continue
-      if (fits(entry.box)) {
-        placedBoxes.push(entry.box)
-      } else {
-        entry.hidden = true
+        task.entry.hidden = true
       }
     }
     for (const entry of nodeEntries) {
@@ -2931,34 +3413,41 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       if (pt.y < minY) minY = pt.y
       if (pt.y > maxY) maxY = pt.y
     }
+    // 为底部图例与缩放控件及顶部提示留出安全边距，避免初始居中即被遮挡或裁切
+    const topSafe = statusBanner.hidden ? 18 : 44
+    const bottomSafe = 58
+    const usableH = Math.max(140, height - topSafe - bottomSafe)
     let scale: number
     if (useFocusFit) {
       const rawW = Math.max(140, maxX - minX)
       const rawH = Math.max(120, maxY - minY)
-      const targetW = Math.min(width * 0.65, Math.max(220, width - 220))
-      const targetH = Math.max(180, height - 144)
+      const targetW = Math.min(width * 0.68, Math.max(220, width - 200))
+      const targetH = Math.max(160, usableH - 72)
       scale = Math.max(0.45, Math.min(1.65, Math.min(targetW / rawW, targetH / rawH)))
     } else {
-      const pad = 88
-      const spanX = Math.max(180, maxX - minX + pad * 2)
-      const spanY = Math.max(160, maxY - minY + pad * 2)
-      const baseScale = Math.max(0.32, Math.min(1.38, Math.min(width / spanX, height / spanY)))
-      const safeW = Math.max(160, width - 128)
-      const safeH = Math.max(120, height - 136)
+      const padX = 84
+      const padY = 64
+      const spanX = Math.max(180, maxX - minX + padX * 2)
+      const spanY = Math.max(160, maxY - minY + padY * 2)
+      const baseScale = Math.max(0.32, Math.min(1.38, Math.min(width / spanX, usableH / spanY)))
+      const safeW = Math.max(160, width - 120)
+      const safeH = Math.max(120, usableH - 68)
       const safeScale = Math.min(safeW / Math.max(1, maxX - minX), safeH / Math.max(1, maxY - minY))
-      scale = state.mode === 'local' ? Math.max(0.16, Math.min(baseScale, safeScale)) : baseScale
+      scale = state.mode === 'local' ? Math.max(0.18, Math.min(baseScale, safeScale)) : baseScale
     }
     const cx = (minX + maxX) / 2
     const cy = (minY + maxY) / 2
+    const centerY = topSafe + usableH / 2
     viewTransform = {
       scale,
       x: width / 2 - cx * scale,
-      y: height / 2 - cy * scale,
+      y: centerY - cy * scale,
     }
     applyTransform()
   }
 
   function zoomAt(factor: number, clientX?: number, clientY?: number): void {
+    hasManualTransformOrRestore = true
     const { width, height } = getCanvasSize()
     const rect = canvasWrap.getBoundingClientRect()
     const anchorX = clientX !== undefined ? clientX - rect.left : width / 2
@@ -2974,6 +3463,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
   }
 
   function panBy(dx: number, dy: number): void {
+    hasManualTransformOrRestore = true
     viewTransform = {
       ...viewTransform,
       x: viewTransform.x + dx,
@@ -3024,7 +3514,10 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       const item = createEl('button', `kg-search-item${idx === searchHighlightedIndex ? ' is-highlighted' : ''}`)
       item.type = 'button'
       const main = createEl('span', 'kg-search-item-main')
-      main.append(createEl('span', `kg-dot kg-dot--${node.kind}`), createEl('span', 'kg-search-item-title', node.title))
+      const displayTitle = getNodeDisplayTitle(node)
+      const titleSpan = createEl('span', 'kg-search-item-title', displayTitle)
+      titleSpan.title = node.title
+      main.append(createEl('span', `kg-dot kg-dot--${node.kind}`), titleSpan)
       const kindTag = createEl(
         'span',
         'kg-search-item-kind',
@@ -3057,7 +3550,324 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     activeCitationAbort = null
 
     detailPanel.innerHTML = ''
-    if (state.mode !== 'full' || !state.selectedId) {
+
+    const syncControlsPlacement = (): void => {
+      const controlsEl = root.querySelector('.kg-controls')
+      root.classList.toggle(
+        'kg-controls-in-stage',
+        Boolean(controlsEl && detailPanel.parentElement && controlsEl.parentElement === detailPanel.parentElement),
+      )
+    }
+
+    const formatEdgeMeta = (edge: GraphEdge, fallback: string): string => {
+      const parts: string[] = []
+      if (edge.label) parts.push(edge.label)
+      if (edge.qualifier) parts.push(edge.qualifier)
+      if (edge.valid_from || edge.valid_to) {
+        if (edge.valid_from) parts.push(`生效：${edge.valid_from}`)
+        if (edge.valid_to) parts.push(edge.valid_to.toLowerCase() === 'open' ? '未设截止' : `截止：${edge.valid_to}`)
+      } else if (edge.effective) {
+        parts.push(`生效：${edge.effective}`)
+      }
+      if (parts.length === 0) parts.push(fallback)
+      else parts.push(fallback)
+      return parts.join(' · ')
+    }
+
+    const renderCitationExcerptAsync = (
+      containerEl: HTMLElement,
+      citationId: string,
+      guardMatch: () => boolean,
+    ): void => {
+      const renderExcerptInto = (box: HTMLElement, snippet: FormattedCitationSnippet): void => {
+        box.classList.remove('is-loading')
+        box.textContent = ''
+        if (snippet.lineLabel) {
+          const lineEl = createEl('div', 'kg-citation-line')
+          lineEl.textContent = snippet.lineLabel
+          box.append(lineEl)
+        }
+        const textEl = createEl('p', 'kg-citation-text')
+        textEl.textContent = snippet.excerpt
+        box.append(textEl)
+      }
+
+      if (citationSnippetCache.has(citationId)) {
+        const cached = citationSnippetCache.get(citationId) ?? null
+        if (cached) {
+          const excerptBox = createEl('div', 'kg-citation-excerpt')
+          renderExcerptInto(excerptBox, cached)
+          containerEl.append(excerptBox)
+        }
+        return
+      }
+      if (!runId || typeof fetch !== 'function') return
+
+      const excerptBox = createEl('div', 'kg-citation-excerpt is-loading')
+      excerptBox.textContent = '正在读取原文依据…'
+      containerEl.append(excerptBox)
+
+      const abortCtrl = new AbortController()
+      activeCitationAbort = abortCtrl
+
+      void fetch(buildCitationSnippetUrl(runId, citationId), { signal: abortCtrl.signal })
+        .then(async (resp) => {
+          if (
+            citationRenderSeq !== citationRequestSeq ||
+            abortCtrl.signal.aborted ||
+            !excerptBox.isConnected ||
+            !guardMatch()
+          ) {
+            return
+          }
+          if (!resp.ok) {
+            citationSnippetCache.set(citationId, null)
+            excerptBox.remove()
+            return
+          }
+          let payload: unknown = null
+          try {
+            payload = await resp.json()
+          } catch {
+            payload = null
+          }
+          if (
+            citationRenderSeq !== citationRequestSeq ||
+            abortCtrl.signal.aborted ||
+            !excerptBox.isConnected ||
+            !guardMatch()
+          ) {
+            return
+          }
+          const formatted = formatCitationSnippet(payload)
+          citationSnippetCache.set(citationId, formatted)
+          if (!formatted) {
+            excerptBox.remove()
+            return
+          }
+          renderExcerptInto(excerptBox, formatted)
+        })
+        .catch(() => {
+          if (citationRenderSeq !== citationRequestSeq || !excerptBox.isConnected) return
+          excerptBox.remove()
+        })
+    }
+
+    // 关系详情视图：支持列表跳转定位及画布点选连线，展示源→关系→目标、同向多条明细及各自引证
+    if (state.selectedEdgeId) {
+      const relDetail = buildRelationDetailModel(graph, state.selectedEdgeId)
+      if (!relDetail) {
+        detailPanel.hidden = true
+        root.classList.remove('has-detail')
+        return
+      }
+      detailPanel.hidden = false
+      root.classList.add('has-detail')
+      syncControlsPlacement()
+
+      const { focusEdge, sourceNode, targetNode, sameDirectionEdges, reverseDirectionEdges } = relDetail
+      const sourceDisplay = getNodeDisplayTitle(sourceNode)
+      const targetDisplay = getNodeDisplayTitle(targetNode)
+      const header = createEl('div', 'kg-detail-header')
+      const headLeft = createEl('div', 'kg-detail-head-left')
+      const badge = createEl('span', 'kg-kind-badge')
+      badge.append(
+        createEl('span', `kg-line-swatch kg-line-swatch--${focusEdge.kind}`),
+        createEl('span', '', EDGE_KIND_LABELS[focusEdge.kind]),
+      )
+      const titleText = `${sourceDisplay} → ${targetDisplay}`
+      const title = createEl('h2', 'kg-detail-title', titleText)
+      title.title = `${sourceNode.title} → ${targetNode.title}`
+      headLeft.append(badge, title)
+      const closeBtn = createEl('button', 'kg-close-btn', '×')
+      closeBtn.type = 'button'
+      closeBtn.title = '关闭关系详情'
+      closeBtn.setAttribute('aria-label', '关闭当前关系详情')
+      closeBtn.addEventListener('click', () => {
+        state = selectEdgeState(state, null)
+        renderAll(false)
+      })
+      header.append(headLeft, closeBtn)
+      detailPanel.append(header)
+
+      // 顶部快捷操作：查看关系知识页、继续沿端点展开链路、返回全库
+      const quickActions = createEl('div', 'kg-detail-actions kg-detail-actions--quick')
+      const focusEdgePageId = focusEdge.page_id?.trim() ?? ''
+      if (focusEdgePageId && canOpenKnowledgePage) {
+        const openPageBtn = createEl('button', 'kg-btn kg-btn--primary', '查看知识页')
+        openPageBtn.type = 'button'
+        openPageBtn.addEventListener('click', () => {
+          openKnowledgePage(focusEdgePageId)
+        })
+        quickActions.append(openPageBtn)
+      }
+      const focusSrcBtn = createEl('button', 'kg-btn', '以源节点为中心')
+      focusSrcBtn.type = 'button'
+      focusSrcBtn.addEventListener('click', () => {
+        captureFullModeSnapshotIfNeeded()
+        state = enterLocalModeState(state, graph, state.hops, sourceNode.id)
+        renderAll(true)
+      })
+      const focusTgtBtn = createEl('button', 'kg-btn', '以目标节点为中心')
+      focusTgtBtn.type = 'button'
+      focusTgtBtn.addEventListener('click', () => {
+        captureFullModeSnapshotIfNeeded()
+        state = enterLocalModeState(state, graph, state.hops, targetNode.id)
+        renderAll(true)
+      })
+      quickActions.append(focusSrcBtn, focusTgtBtn)
+      if (state.mode === 'local') {
+        const backBtn = createEl('button', 'kg-btn', '返回全库云图')
+        backBtn.type = 'button'
+        backBtn.addEventListener('click', () => {
+          restoreFullViewMode()
+        })
+        quickActions.append(backBtn)
+      }
+      detailPanel.append(quickActions)
+
+      // 源 → 关系 → 目标 可点击链路卡
+      const chainSec = createEl('div', 'kg-detail-section')
+      chainSec.append(createEl('h3', 'kg-detail-section-title', '关系链路'))
+      const chainBox = createEl('div', 'kg-relation-chain')
+      const makeEndpointBtn = (epNode: GraphNode, roleLabel: string): HTMLButtonElement => {
+        const epBtn = createEl('button', 'kg-chain-endpoint')
+        epBtn.type = 'button'
+        epBtn.title = `点击查看${roleLabel}：${epNode.title}`
+        const roleEl = createEl('span', 'kg-chain-role', `${roleLabel} · ${NODE_KIND_LABELS[epNode.kind]}`)
+        const nameEl = createEl('span', 'kg-chain-name', getNodeDisplayTitle(epNode))
+        epBtn.append(roleEl, nameEl)
+        epBtn.addEventListener('click', () => {
+          state = selectNodeState(state, epNode.id)
+          renderAll(false)
+          panNodeIntoViewIfNeeded(epNode.id)
+        })
+        return epBtn
+      }
+      const relMid = createEl('div', 'kg-chain-arrow-row')
+      relMid.append(
+        createEl('span', 'kg-chain-arrow-line', '↓'),
+        createEl('span', 'kg-chain-rel-pill', focusEdge.label || EDGE_KIND_LABELS[focusEdge.kind]),
+        createEl('span', 'kg-chain-arrow-line', '↓'),
+      )
+      chainBox.append(makeEndpointBtn(sourceNode, '源节点'), relMid, makeEndpointBtn(targetNode, '目标节点'))
+      chainSec.append(chainBox)
+      detailPanel.append(chainSec)
+
+      // 同向多条业务关系明细及各自引证
+      const listSec = createEl('div', 'kg-detail-section')
+      listSec.append(
+        createEl(
+          'h3',
+          'kg-detail-section-title',
+          focusEdge.kind === 'relation'
+            ? `同向业务关系 (${sameDirectionEdges.length})`
+            : '当前连线明细',
+        ),
+      )
+      const cardsWrap = createEl('div', 'kg-relation-cards')
+      const requestedEdgeId = focusEdge.id
+      for (const edgeItem of sameDirectionEdges) {
+        const isCurrent = edgeItem.id === focusEdge.id
+        const card = createEl('div', `kg-relation-detail-card${isCurrent ? ' is-focused' : ''}`)
+        card.setAttribute('data-edge-id', edgeItem.id)
+        const cardTop = createEl('div', 'kg-relation-card-top')
+        cardTop.append(createEl('span', 'kg-relation-card-label', edgeItem.label || EDGE_KIND_LABELS[edgeItem.kind]))
+        if (isCurrent) {
+          cardTop.append(createEl('span', 'kg-relation-focus-tag', '当前定位'))
+        }
+        card.append(cardTop)
+
+        const metaParts: string[] = []
+        if (edgeItem.qualifier) metaParts.push(edgeItem.qualifier)
+        if (edgeItem.valid_from || edgeItem.valid_to) {
+          if (edgeItem.valid_from) metaParts.push(`生效：${edgeItem.valid_from}`)
+          if (edgeItem.valid_to) {
+            metaParts.push(edgeItem.valid_to.toLowerCase() === 'open' ? '未设截止' : `截止：${edgeItem.valid_to}`)
+          }
+        } else if (edgeItem.effective) {
+          metaParts.push(`生效：${edgeItem.effective}`)
+        }
+        if (metaParts.length > 0) {
+          card.append(createEl('div', 'kg-relation-card-meta', metaParts.join(' · ')))
+        }
+
+        const itemCids =
+          edgeItem.kind === 'source'
+            ? resolveNodeDocumentCitations(
+                isSourceDocumentNode(targetNode) ? sourceNode : targetNode,
+                isSourceDocumentNode(targetNode) ? targetNode : sourceNode,
+                edgeItem,
+              )
+            : (edgeItem.citation_ids ?? []).map((cid) => cid.trim()).filter((cid) => cid.length > 0)
+
+        const firstItemCid = itemCids[0]
+        if (isCurrent && firstItemCid) {
+          renderCitationExcerptAsync(card, firstItemCid, () => state.selectedEdgeId === requestedEdgeId)
+        }
+
+        const cardActions = createEl('div', 'kg-rel-cites')
+        const itemPageId = edgeItem.page_id?.trim() ?? ''
+        if (itemPageId && canOpenKnowledgePage) {
+          const pgBtn = createEl('button', 'kg-cite-chip', '查看知识页')
+          pgBtn.type = 'button'
+          pgBtn.addEventListener('click', () => {
+            openKnowledgePage(itemPageId)
+          })
+          cardActions.append(pgBtn)
+        }
+        if (itemCids.length > 0 && onOpenCitation) {
+          itemCids.forEach((cid, idx) => {
+            const citeBtn = createEl(
+              'button',
+              'kg-cite-chip',
+              itemCids.length > 1 ? `查看原文 #${idx + 1}` : '查看原文',
+            )
+            citeBtn.type = 'button'
+            citeBtn.title = cid
+            citeBtn.addEventListener('click', () => {
+              void onOpenCitation(cid)
+            })
+            cardActions.append(citeBtn)
+          })
+        }
+        if (cardActions.childElementCount > 0) {
+          card.append(cardActions)
+        } else {
+          card.append(createEl('div', 'kg-relation-card-empty', '该条关系暂未登记原文引证'))
+        }
+        cardsWrap.append(card)
+      }
+      listSec.append(cardsWrap)
+      detailPanel.append(listSec)
+
+      // 反向业务关系（便于继续点击双向链路）
+      if (reverseDirectionEdges.length > 0) {
+        const revSec = createEl('div', 'kg-detail-section')
+        revSec.append(createEl('h3', 'kg-detail-section-title', `反向业务关系 (${reverseDirectionEdges.length})`))
+        const revList = createEl('div', 'kg-list')
+        for (const revEdge of reverseDirectionEdges) {
+          const revBtn = createEl('button', 'kg-list-btn')
+          revBtn.type = 'button'
+          const top = createEl('div', 'kg-list-btn-top')
+          top.append(
+            createEl('span', '', revEdge.label || '业务关系'),
+            createEl('span', 'kg-list-btn-sub', `${targetDisplay} → ${sourceDisplay}`),
+          )
+          revBtn.append(top)
+          revBtn.addEventListener('click', () => {
+            state = selectEdgeState(state, revEdge.id)
+            renderAll(false)
+          })
+          revList.append(revBtn)
+        }
+        revSec.append(revList)
+        detailPanel.append(revSec)
+      }
+      return
+    }
+
+    if (!state.selectedId) {
       detailPanel.hidden = true
       root.classList.remove('has-detail')
       return
@@ -3071,17 +3881,14 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     }
     detailPanel.hidden = false
     root.classList.add('has-detail')
-    const controlsEl = root.querySelector('.kg-controls')
-    root.classList.toggle(
-      'kg-controls-in-stage',
-      Boolean(controlsEl && detailPanel.parentElement && controlsEl.parentElement === detailPanel.parentElement),
-    )
+    syncControlsPlacement()
 
+    const nodeSourceInfo = sourceDisplayMap.get(detail.node.id)
     const header = createEl('div', 'kg-detail-header')
     const headLeft = createEl('div', 'kg-detail-head-left')
     const badge = createEl('span', 'kg-kind-badge')
     badge.append(createEl('span', `kg-dot kg-dot--${detail.node.kind}`), createEl('span', '', NODE_KIND_LABELS[detail.node.kind]))
-    const title = createEl('h2', 'kg-detail-title', detail.node.title)
+    const title = createEl('h2', 'kg-detail-title', nodeSourceInfo?.displayName ?? detail.node.title)
     title.title = detail.node.title
     headLeft.append(badge, title)
     const closeBtn = createEl('button', 'kg-close-btn', '×')
@@ -3095,20 +3902,37 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     header.append(headLeft, closeBtn)
     detailPanel.append(header)
 
+    // 来源文档节点保留原文件名可见（去除技术前缀后仍展示原文件名与同名编号）
+    if (nodeSourceInfo) {
+      const fileSec = createEl('div', 'kg-detail-section')
+      fileSec.append(createEl('h3', 'kg-detail-section-title', '来源文件信息'))
+      const metaText =
+        nodeSourceInfo.duplicateCount > 1 && nodeSourceInfo.docId
+          ? `文档编号：${nodeSourceInfo.docId}（共 ${nodeSourceInfo.duplicateCount} 份同名文件）`
+          : null
+      if (metaText) {
+        fileSec.append(createEl('p', 'kg-muted-note', metaText))
+      }
+      const rawLine = createEl('p', 'kg-source-doc-raw', `原文件名：${nodeSourceInfo.rawName}`)
+      rawLine.title = nodeSourceInfo.rawName
+      fileSec.append(rawLine)
+      detailPanel.append(fileSec)
+    }
+
     // Quick view actions
     const actions = createEl('div', 'kg-detail-actions')
     if (state.mode === 'full') {
       const local1Btn = createEl('button', 'kg-btn kg-btn--primary', '局部一层')
       local1Btn.type = 'button'
       local1Btn.addEventListener('click', () => {
-        savedFullTransform = { ...viewTransform }
+        captureFullModeSnapshotIfNeeded()
         state = enterLocalModeState(state, graph, 1, detail.node.id)
         renderAll(true)
       })
       const local2Btn = createEl('button', 'kg-btn', '局部两层')
       local2Btn.type = 'button'
       local2Btn.addEventListener('click', () => {
-        savedFullTransform = { ...viewTransform }
+        captureFullModeSnapshotIfNeeded()
         state = enterLocalModeState(state, graph, 2, detail.node.id)
         renderAll(true)
       })
@@ -3126,30 +3950,32 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       const backBtn = createEl('button', 'kg-btn', '返回全库云图')
       backBtn.type = 'button'
       backBtn.addEventListener('click', () => {
-        state = returnToFullModeState(state)
-        renderAll(false, true)
+        restoreFullViewMode()
       })
       actions.append(backBtn)
     }
     detailPanel.append(actions)
 
-    // Node's own metric block
+    // Node's own metric block（多文档指标严格按节点与文档交集取引证）
     const isMetricNode = detail.node.kind === 'metric' || Boolean(detail.node.metric)
-    const metricSources = isMetricNode ? collectMetricDocumentSources(detail.relations) : []
+    const metricSources = isMetricNode ? collectMetricDocumentSources(detail.relations, detail.node) : []
     const metricAttributionItems = isMetricNode
       ? detail.relations.filter((item) => isRealMetricAttributionEdge(item.edge))
       : []
     const metricAttributionText =
       metricAttributionItems.length > 0
-        ? Array.from(new Set(metricAttributionItems.map((item) => item.neighbor.title))).join('、')
+        ? Array.from(new Set(metricAttributionItems.map((item) => getNodeDisplayTitle(item.neighbor)))).join('、')
         : '暂未明确'
-    const appendMetricSourceList = (container: HTMLElement): void => {
-      container.append(createEl('h3', 'kg-detail-section-title', '文档来源'))
+    const appendMetricSourceList = (targetContainer: HTMLElement): void => {
+      targetContainer.append(createEl('h3', 'kg-detail-section-title', '文档来源'))
       const list = createEl('div', 'kg-source-docs-list')
       for (const src of metricSources) {
+        const srcInfo = sourceDisplayMap.get(src.docNode.id)
         const itemEl = createEl('div', 'kg-source-doc-item')
-        const docBtn = createEl('button', 'kg-source-doc-link', src.docNode.title)
+        const docLabel = srcInfo?.displayName ?? stripTechnicalSourcePrefix(src.docNode.title)
+        const docBtn = createEl('button', 'kg-source-doc-link', docLabel)
         docBtn.type = 'button'
+        docBtn.title = `原文件名：${src.docNode.title}`
         const firstCid = src.citationIds[0]
         if (firstCid) {
           docBtn.addEventListener('click', () => {
@@ -3159,6 +3985,16 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
           docBtn.disabled = true
         }
         itemEl.append(docBtn)
+        // 去技术前缀后仍保留原文件名可见，同名文档标注文档标识以区分
+        if (srcInfo && (srcInfo.rawName !== srcInfo.displayName || srcInfo.duplicateCount > 1)) {
+          const rawMeta =
+            srcInfo.duplicateCount > 1 && srcInfo.docId
+              ? `${srcInfo.docId} · 原文件：${srcInfo.rawName}`
+              : `原文件：${srcInfo.rawName}`
+          const rawEl = createEl('div', 'kg-source-doc-raw', rawMeta)
+          rawEl.title = srcInfo.rawName
+          itemEl.append(rawEl)
+        }
         if (src.citationIds.length > 0) {
           const citesWrap = createEl('div', 'kg-source-doc-citations')
           for (const cid of src.citationIds) {
@@ -3173,7 +4009,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         }
         list.append(itemEl)
       }
-      container.append(list)
+      targetContainer.append(list)
     }
     if (isMetricNode && !detail.node.metric) {
       const attrSec = createEl('div', 'kg-detail-section')
@@ -3230,23 +4066,20 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       detailPanel.append(sec)
     }
 
-    const formatEdgeMeta = (edge: GraphEdge, fallback: string): string => {
-      const parts: string[] = []
-      if (edge.label) parts.push(edge.label)
-      if (edge.qualifier) parts.push(edge.qualifier)
-      if (edge.valid_from || edge.valid_to) {
-        if (edge.valid_from) parts.push(`生效：${edge.valid_from}`)
-        if (edge.valid_to) parts.push(edge.valid_to.toLowerCase() === 'open' ? '未设截止' : `截止：${edge.valid_to}`)
-      } else if (edge.effective) {
-        parts.push(`生效：${edge.effective}`)
-      }
-      if (parts.length === 0) parts.push(fallback)
-      else parts.push(fallback)
-      return parts.join(' · ')
-    }
-
-    const appendEdgeEvidenceButtons = (row: HTMLElement, edge: GraphEdge): void => {
-      const cids = edge.citation_ids
+    const appendEdgeEvidenceButtons = (
+      row: HTMLElement,
+      edge: GraphEdge,
+      neighborNode?: GraphNode,
+    ): void => {
+      // 来源边按节点与文档交集精确取引证，避免多文档指标混用引证
+      const cids =
+        edge.kind === 'source' && neighborNode
+          ? resolveNodeDocumentCitations(
+              isSourceDocumentNode(detail.node) ? neighborNode : detail.node,
+              isSourceDocumentNode(detail.node) ? detail.node : neighborNode,
+              edge,
+            )
+          : edge.citation_ids
       if (!cids || cids.length === 0 || !onOpenCitation) return
       const citeBox = createEl('div', 'kg-rel-cites')
       cids.forEach((cid, idx) => {
@@ -3275,17 +4108,22 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
           ? formatMetricValue(item.neighbor.metric)
           : NODE_KIND_LABELS[item.neighbor.kind]
         top.append(
-          createEl('span', '', item.neighbor.title),
+          createEl('span', '', getNodeDisplayTitle(item.neighbor)),
           createEl('span', 'kg-list-btn-sub kg-metric-val', valLabel),
         )
         const subText = formatEdgeMeta(item.edge, item.neighbor.metric?.period ?? EDGE_KIND_LABELS[item.edge.kind])
         btn.append(top, createEl('div', 'kg-list-btn-sub', subText))
         btn.addEventListener('click', () => {
+          if (isSourceDocumentNode(detail.node) || detail.node.kind === 'document') {
+            const shared = resolveNodeDocumentCitations(item.neighbor, detail.node, item.edge)
+            if (shared.length > 0) _coPref.set(graph, { id: item.neighbor.id, c: shared })
+            else _coPref.delete(graph)
+          }
           state = selectNodeState(state, item.neighbor.id)
           renderAll(false)
         })
         row.append(btn)
-        appendEdgeEvidenceButtons(row, item.edge)
+        appendEdgeEvidenceButtons(row, item.edge, item.neighbor)
         list.append(row)
       }
       sec.append(list)
@@ -3338,7 +4176,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         sec.append(createEl('h3', 'kg-detail-section-title', `同一引证中的实体 (${_ce.length})`), createEl('p', 'kg-muted-note kg-cocited-hint', _h))
         for (const it of _ce) {
           const r = createEl('div', 'kg-rel-row'), b = createEl('button', 'kg-list-btn'), t = createEl('div', 'kg-list-btn-top')
-          b.type = 'button'; t.append(createEl('span', '', it.entityNode.title), createEl('span', 'kg-list-btn-sub', NODE_KIND_LABELS[it.entityNode.kind]))
+          b.type = 'button'; t.append(createEl('span', '', getNodeDisplayTitle(it.entityNode)), createEl('span', 'kg-list-btn-sub', NODE_KIND_LABELS[it.entityNode.kind]))
           b.append(t, createEl('div', 'kg-list-btn-sub', '同引证（非归属关系）'))
           b.addEventListener('click', () => { _coPref.delete(graph); const sw = _sid(state) !== it.entityNode.id; state = selectNodeState(state, it.entityNode.id); renderAll(sw) })
           r.append(b); ls.append(r)
@@ -3354,8 +4192,11 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     if (_hp) provSec.append(createEl('p', 'kg-muted-note kg-cocited-hint', '已优先定位本次共同引证（仅表示同处提及，不表示指标归属）'))
     const hasPage = detail.primaryPageId.length > 0
     const hasCitations = detail.citations.length > 0
+    // 优先取经过交集/共引排序后的首个引证，避免忽略当前文档交集
     const primaryCitationId =
-      (detail.node.citation_ids ?? []).map((id) => id.trim()).find((id) => id.length > 0) ?? ''
+      detail.citations.map((id) => id.trim()).find((id) => id.length > 0) ??
+      (detail.node.citation_ids ?? []).map((id) => id.trim()).find((id) => id.length > 0) ??
+      ''
 
     if (hasPage || hasCitations) {
       if (hasPage) {
@@ -3366,77 +4207,8 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         )
       }
       if (primaryCitationId) {
-        const renderExcerptInto = (box: HTMLElement, snippet: FormattedCitationSnippet): void => {
-          box.classList.remove('is-loading')
-          box.textContent = ''
-          if (snippet.lineLabel) {
-            const lineEl = createEl('div', 'kg-citation-line')
-            lineEl.textContent = snippet.lineLabel
-            box.append(lineEl)
-          }
-          const textEl = createEl('p', 'kg-citation-text')
-          textEl.textContent = snippet.excerpt
-          box.append(textEl)
-        }
-
-        if (citationSnippetCache.has(primaryCitationId)) {
-          const cached = citationSnippetCache.get(primaryCitationId) ?? null
-          if (cached) {
-            const excerptBox = createEl('div', 'kg-citation-excerpt')
-            renderExcerptInto(excerptBox, cached)
-            provSec.append(excerptBox)
-          }
-        } else if (runId && typeof fetch === 'function') {
-          const excerptBox = createEl('div', 'kg-citation-excerpt is-loading')
-          excerptBox.textContent = '正在读取原文依据…'
-          provSec.append(excerptBox)
-
-          const requestedNodeId = detail.node.id
-          const abortCtrl = new AbortController()
-          activeCitationAbort = abortCtrl
-
-          void fetch(buildCitationSnippetUrl(runId, primaryCitationId), { signal: abortCtrl.signal })
-            .then(async (resp) => {
-              if (
-                citationRenderSeq !== citationRequestSeq ||
-                abortCtrl.signal.aborted ||
-                !excerptBox.isConnected ||
-                state.selectedId !== requestedNodeId
-              ) {
-                return
-              }
-              if (!resp.ok) {
-                citationSnippetCache.set(primaryCitationId, null)
-                excerptBox.remove()
-                return
-              }
-              let payload: unknown = null
-              try {
-                payload = await resp.json()
-              } catch {
-                payload = null
-              }
-              if (
-                citationRenderSeq !== citationRequestSeq ||
-                abortCtrl.signal.aborted ||
-                !excerptBox.isConnected ||
-                state.selectedId !== requestedNodeId
-              ) {
-                return
-              }
-              const formatted = formatCitationSnippet(payload)
-              citationSnippetCache.set(primaryCitationId, formatted)
-              if (!formatted) {
-                excerptBox.remove()
-                return
-              }
-              renderExcerptInto(excerptBox, formatted)
-            })
-            .catch(() => {
-              if (citationRenderSeq !== citationRequestSeq || !excerptBox.isConnected) return
-              excerptBox.remove()
-            })
-        }
+        const requestedNodeId = detail.node.id
+        renderCitationExcerptAsync(provSec, primaryCitationId, () => state.selectedId === requestedNodeId)
       }
       const uniqueCitations: string[] = []
       const seenCitations = new Set<string>()
@@ -3449,11 +4221,11 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       const firstCitationId = uniqueCitations[0] ?? ''
       const extraCitations = uniqueCitations.slice(1)
       const provActions = createEl('div', 'kg-detail-actions kg-detail-actions--quick')
-      if (hasPage && onOpenPage) {
+      if (hasPage && canOpenKnowledgePage) {
         const openPageBtn = createEl('button', 'kg-btn kg-btn--primary', '查看知识页')
         openPageBtn.type = 'button'
         openPageBtn.addEventListener('click', () => {
-          void onOpenPage(detail.primaryPageId)
+          openKnowledgePage(detail.primaryPageId)
         })
         provActions.append(openPageBtn)
       }
@@ -3463,7 +4235,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         chip.title = firstCitationId
         chip.addEventListener('click', () => {
           if (onOpenCitation) void onOpenCitation(firstCitationId)
-          else if (hasPage && onOpenPage) void onOpenPage(detail.primaryPageId, firstCitationId)
+          else if (hasPage && canOpenKnowledgePage) openKnowledgePage(detail.primaryPageId, firstCitationId)
         })
         provActions.append(chip)
       }
@@ -3480,7 +4252,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
           chip.title = cid
           chip.addEventListener('click', () => {
             if (onOpenCitation) void onOpenCitation(cid)
-            else if (hasPage && onOpenPage) void onOpenPage(detail.primaryPageId, cid)
+            else if (hasPage && canOpenKnowledgePage) openKnowledgePage(detail.primaryPageId, cid)
           })
           moreList.append(chip)
         })
@@ -3519,17 +4291,51 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         const btn = createEl('button', 'kg-list-btn')
         btn.type = 'button'
         const top = createEl('div', 'kg-list-btn-top')
+        const neighborDisplay = getNodeDisplayTitle(item.neighbor)
         top.append(
-          createEl('span', '', `${item.direction === 'out' ? '→ ' : '← '}${item.neighbor.title}`),
+          createEl('span', '', `${item.direction === 'out' ? '→ ' : '← '}${neighborDisplay}`),
           createEl('span', 'kg-list-btn-sub', EDGE_KIND_LABELS[item.edge.kind]),
         )
         btn.append(top, createEl('div', 'kg-list-btn-sub', formatEdgeMeta(item.edge, NODE_KIND_LABELS[item.neighbor.kind])))
         btn.addEventListener('click', () => {
+          if (item.neighbor.kind === 'metric' && (isSourceDocumentNode(detail.node) || detail.node.kind === 'document')) {
+            const shared = resolveNodeDocumentCitations(item.neighbor, detail.node, item.edge)
+            if (shared.length > 0) _coPref.set(graph, { id: item.neighbor.id, c: shared })
+            else _coPref.delete(graph)
+          }
           state = selectNodeState(state, item.neighbor.id)
           renderAll(false)
         })
         row.append(btn)
-        appendEdgeEvidenceButtons(row, item.edge)
+        if (item.edge.kind === 'relation') {
+          const relInspectRow = createEl('div', 'kg-rel-cites')
+          const inspectBtn = createEl('button', 'kg-cite-chip', '查看关系详情')
+          inspectBtn.type = 'button'
+          inspectBtn.addEventListener('click', () => {
+            state = selectEdgeState(state, item.edge.id)
+            renderAll(false)
+          })
+          relInspectRow.append(inspectBtn)
+          const edgeCids = item.edge.citation_ids ?? []
+          if (edgeCids.length > 0 && onOpenCitation) {
+            edgeCids.forEach((cid, idx) => {
+              const citeBtn = createEl(
+                'button',
+                'kg-cite-chip',
+                edgeCids.length > 1 ? `查看原文 #${idx + 1}` : '查看原文',
+              )
+              citeBtn.type = 'button'
+              citeBtn.title = cid
+              citeBtn.addEventListener('click', () => {
+                void onOpenCitation(cid)
+              })
+              relInspectRow.append(citeBtn)
+            })
+          }
+          row.append(relInspectRow)
+        } else {
+          appendEdgeEvidenceButtons(row, item.edge, item.neighbor)
+        }
         list.append(row)
       }
       relSec.append(list)
@@ -3595,7 +4401,13 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
           }
         }
       }
-      if (visibleEdges.length === 0) {
+      if (manualStatusNotice) {
+        statusBanner.hidden = false
+        statusBanner.textContent = manualStatusNotice
+      } else if (temporaryLocalNotice) {
+        statusBanner.hidden = false
+        statusBanner.textContent = temporaryLocalNotice
+      } else if (visibleEdges.length === 0) {
         statusBanner.hidden = false
         statusBanner.textContent = '当前筛选条件下无关联边'
       } else {
@@ -3630,7 +4442,10 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         !partition.usedFallbackAllNodes
           ? graphNodeMap.get(state.selectedId) ?? null
           : null
-      if (visibleEdges.length === 0 && graph.edges.length > 0) {
+      if (manualStatusNotice) {
+        statusBanner.hidden = false
+        statusBanner.textContent = manualStatusNotice
+      } else if (visibleEdges.length === 0 && graph.edges.length > 0) {
         statusBanner.hidden = false
         statusBanner.textContent = '已隐藏全部关系类型，仅显示节点分布'
       } else if (visibleEdges.length === 0 && graph.nodes.length > 0) {
@@ -3638,7 +4453,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         statusBanner.textContent = '当前图谱暂无连线关系，仅显示独立节点分布'
       } else if (selectedUnlinked) {
         statusBanner.hidden = false
-        statusBanner.textContent = `当前查看未连线节点：${selectedUnlinked.title}（右侧显示详情）`
+        statusBanner.textContent = `当前查看未连线节点：${getNodeDisplayTitle(selectedUnlinked)}（右侧显示详情）`
       } else {
         statusBanner.hidden = true
       }
@@ -3651,9 +4466,32 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
 
     const visibleGraph: KnowledgeGraphPayload = { nodes: visibleNodes, edges: visibleEdges }
     const visibleNodeMap = new Map(visibleNodes.map((n) => [n.id, n]))
+    const selectedEdgeObj = state.selectedEdgeId
+      ? visibleEdges.find((e) => e.id === state.selectedEdgeId) ?? null
+      : null
+    const selectedEdgeEndpoints = new Set<string>(
+      selectedEdgeObj ? [selectedEdgeObj.source, selectedEdgeObj.target] : [],
+    )
     const highlight = computeSelectionHighlight(visibleGraph, state.selectedId, state.enabledEdges)
-    const hasSelection = highlight.selectedId !== null
+    if (selectedEdgeObj) {
+      highlight.activeNodeIds.add(selectedEdgeObj.source)
+      highlight.activeNodeIds.add(selectedEdgeObj.target)
+      highlight.activeEdgeIds.add(selectedEdgeObj.id)
+      // 若选中业务关系边，同向合并的所有关系边也一并激活高亮
+      if (selectedEdgeObj.kind === 'relation') {
+        for (const e of visibleEdges) {
+          if (e.kind === 'relation' && e.source === selectedEdgeObj.source && e.target === selectedEdgeObj.target) {
+            highlight.activeEdgeIds.add(e.id)
+          }
+        }
+      }
+    }
+    const hasSelection = highlight.selectedId !== null || selectedEdgeObj !== null
     const degrees = computeNodeDegrees(visibleGraph)
+    viewportGroup.setAttribute(
+      'data-kg-dense',
+      visibleNodes.length > 24 && !hasSelection ? '1' : '0',
+    )
 
     if (state.mode === 'full') {
       if (activePositions !== lastSnapshotSource) {
@@ -3747,14 +4585,19 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       const ey = p1.y + dy * ratio
 
       const isCoCited = isCoCitedVirtualEdge(edge)
-      const edgeClass = `kg-edge kg-edge--${edge.kind}${isCoCited ? ' kg-edge--cocited' : ''}${isActive ? ' is-active' : isLocalSecondary ? ' is-local-secondary' : isDimmed ? ' is-dimmed' : ''}`
+      const isSelectedEdge =
+        Boolean(selectedEdgeObj) && renderItem.memberEdgeIds.includes(selectedEdgeObj?.id ?? '')
+      const edgeClass = `kg-edge kg-edge--${edge.kind}${isCoCited ? ' kg-edge--cocited' : ''}${isSelectedEdge ? ' is-selected-edge' : ''}${isActive ? ' is-active' : isLocalSecondary ? ' is-local-secondary' : isDimmed ? ' is-dimmed' : ''}`
+      // 知识页链接保持灰色箭头，绝不与橙色激活业务关系混淆
       const markerId = isCoCited
         ? 'kg-arrow-none'
         : edge.kind === 'source'
           ? 'kg-arrow-source'
-          : isActive
-            ? 'kg-arrow-active'
-            : `kg-arrow-${edge.kind}`
+          : edge.kind === 'link'
+            ? 'kg-arrow-link'
+            : isActive
+              ? 'kg-arrow-active'
+              : `kg-arrow-${edge.kind}`
 
       const labelRatio = hasSelection && highlight.selectedId === edge.source ? 0.58 : hasSelection && highlight.selectedId === edge.target ? 0.42 : 0.5
       let labelX = p1.x + (ex - p1.x) * labelRatio
@@ -3767,6 +4610,13 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       const arcNy = edgeNy * pairSign
       let arcOffset = 0
 
+      let edgeVisualEl: SVGElement
+      let edgeHitEl: SVGElement | null = null
+      const clickEdgeId =
+        selectedEdgeObj && renderItem.memberEdgeIds.includes(selectedEdgeObj.id)
+          ? selectedEdgeObj.id
+          : edge.id
+
       if (total > 1) {
         const slot = idx % 2 === 0 ? idx / 2 : total - 1 - (idx - 1) / 2
         const offset = (slot - (total - 1) / 2) * 30
@@ -3775,13 +4625,23 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         const cy = (p1.y + ey) / 2 + arcNy * offset
         labelX = 0.25 * p1.x + 0.5 * cx + 0.25 * ex
         labelY = 0.25 * p1.y + 0.5 * cy + 0.25 * ey
-        const path = createSvgEl('path', {
+        const dPath = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`
+        edgeVisualEl = createSvgEl('path', {
           class: `${edgeClass} kg-edge-arc`,
           fill: 'none',
-          d: `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+          d: dPath,
           'marker-end': `url(#${markerId})`,
+          'data-edge-id': clickEdgeId,
         })
-        edgesLayer.append(path)
+        if (!isCoCited) {
+          edgeHitEl = createSvgEl('path', {
+            class: 'kg-edge-hit',
+            fill: 'none',
+            d: dPath,
+            'data-edge-id': clickEdgeId,
+          })
+        }
+        edgesLayer.append(edgeVisualEl)
       } else if ((isActive || (state.mode === 'local' && !isDimmed)) && dist > 24) {
         const curveSign = edge.source < edge.target ? 1 : -1
         const curveOffset = Math.min(28, Math.max(14, dist * 0.12)) * curveSign
@@ -3789,23 +4649,44 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         const cy = (p1.y + ey) / 2 + edgeNy * curveOffset
         labelX = 0.25 * p1.x + 0.5 * cx + 0.25 * ex
         labelY = 0.25 * p1.y + 0.5 * cy + 0.25 * ey
-        const path = createSvgEl('path', {
+        const dPath = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`
+        edgeVisualEl = createSvgEl('path', {
           class: `${edgeClass} kg-edge-arc`,
           fill: 'none',
-          d: `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+          d: dPath,
           'marker-end': `url(#${markerId})`,
+          'data-edge-id': clickEdgeId,
         })
-        edgesLayer.append(path)
+        if (!isCoCited) {
+          edgeHitEl = createSvgEl('path', {
+            class: 'kg-edge-hit',
+            fill: 'none',
+            d: dPath,
+            'data-edge-id': clickEdgeId,
+          })
+        }
+        edgesLayer.append(edgeVisualEl)
       } else {
-        const line = createSvgEl('line', {
+        edgeVisualEl = createSvgEl('line', {
           class: edgeClass,
           x1: p1.x.toFixed(1),
           y1: p1.y.toFixed(1),
           x2: ex.toFixed(1),
           y2: ey.toFixed(1),
           'marker-end': `url(#${markerId})`,
+          'data-edge-id': clickEdgeId,
         })
-        edgesLayer.append(line)
+        if (!isCoCited) {
+          edgeHitEl = createSvgEl('line', {
+            class: 'kg-edge-hit',
+            x1: p1.x.toFixed(1),
+            y1: p1.y.toFixed(1),
+            x2: ex.toFixed(1),
+            y2: ey.toFixed(1),
+            'data-edge-id': clickEdgeId,
+          })
+        }
+        edgesLayer.append(edgeVisualEl)
       }
       if (
         edge.kind !== 'relation' &&
@@ -3813,13 +4694,30 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
         (pairTotals.get(key) ?? 1) > 1 &&
         (pairSeen.get(key) ?? 1) > 1
       ) {
-        edgesLayer.lastElementChild?.classList.add('is-parallel-secondary')
+        edgeVisualEl.classList.add('is-parallel-secondary')
+      }
+      if (edgeHitEl) {
+        edgeHitEl.addEventListener('click', (event) => {
+          event.stopPropagation()
+          manualStatusNotice = null
+          state = selectEdgeState(state, clickEdgeId)
+          renderAll(false)
+        })
+        edgesLayer.append(edgeHitEl)
       }
 
-      const rawEdgeLabel = edge.label?.trim() ?? ''
-      const shortEdgeLabel = renderItem.isMergedRelation
-        ? rawEdgeLabel
-        : formatShortEdgeLabel(rawEdgeLabel, 8)
+      const selectedSpecificLabel =
+        isSelectedEdge && selectedEdgeObj ? selectedEdgeObj.label?.trim() ?? '' : ''
+      const rawEdgeLabel =
+        isSelectedEdge && renderItem.isMergedRelation && selectedSpecificLabel
+          ? `${selectedSpecificLabel}（同向共 ${renderItem.mergedCount} 条业务关系）`
+          : edge.label?.trim() ?? ''
+      const shortEdgeLabel =
+        isSelectedEdge && renderItem.isMergedRelation && selectedSpecificLabel
+          ? `${formatShortEdgeLabel(selectedSpecificLabel, 7)}（共${renderItem.mergedCount}条）`
+          : renderItem.isMergedRelation
+            ? rawEdgeLabel
+            : formatShortEdgeLabel(rawEdgeLabel, 8)
       const directedLabelKey = JSON.stringify([
         edge.source,
         edge.target,
@@ -3916,10 +4814,16 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
 
         if (chosenX !== null && chosenY !== null) {
           const labelEl = createSvgEl('text', {
-            class: `kg-edge-label${isActive ? ' is-active' : isDimmed ? ' is-dimmed' : ''}`,
+            class: `kg-edge-label kg-edge-label--${edge.kind}${isSelectedEdge ? ' is-selected-edge' : ''}${isActive ? ' is-active' : isDimmed ? ' is-dimmed' : ''}`,
             x: chosenX.toFixed(1),
             y: chosenY.toFixed(1),
           })
+          if (renderItem.isMergedRelation) {
+            labelEl.setAttribute('data-merged-relation', '1')
+          }
+          if (isSelectedEdge && selectedEdgeObj) {
+            labelEl.setAttribute('data-selected-edge-id', selectedEdgeObj.id)
+          }
           labelEl.textContent = shortEdgeLabel
           if (rawEdgeLabel !== shortEdgeLabel) {
             const titleEl = createSvgEl('title', {})
@@ -3945,7 +4849,13 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     // Draw nodes (dimmed first, active on top)
     const orderedNodes = [...visibleNodes].sort((a, b) => {
       const rank = (id: string): number =>
-        id === highlight.selectedId ? 3 : highlight.neighborIds.has(id) ? 2 : overviewLabelIds.has(id) ? 1 : 0
+        id === highlight.selectedId || selectedEdgeEndpoints.has(id)
+          ? 3
+          : highlight.neighborIds.has(id)
+            ? 2
+            : overviewLabelIds.has(id)
+              ? 1
+              : 0
       return rank(a.id) - rank(b.id)
     })
 
@@ -3955,19 +4865,20 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       if (!pt) continue
       const deg = degrees.get(node.id) ?? 0
       const isSelected = highlight.selectedId === node.id
-      const isNeighbor = highlight.neighborIds.has(node.id)
+      const isEdgeEndpoint = selectedEdgeEndpoints.has(node.id)
+      const isNeighbor = highlight.neighborIds.has(node.id) || isEdgeEndpoint
       const isDimmed = state.mode === 'full' && hasSelection && !isSelected && !isNeighbor
       const isLocalFocus = state.mode === 'local' && localFocusId === node.id
       const isHop2 = state.mode === 'local' && (localSub?.distances.get(node.id) ?? 0) >= 2
       const baseR = nodeRadius(node, deg)
-      const r = isSelected || isLocalFocus ? 11 : isNeighbor ? (node.kind === 'metric' ? 6.5 : 7) : isDimmed || isHop2 ? 6 : Math.min(8.5, Math.max(6.5, Math.round(baseR * 0.84) / 2))
+      const r = isSelected || isLocalFocus ? 11 : isEdgeEndpoint ? 9.5 : isNeighbor ? (node.kind === 'metric' ? 6.5 : 7) : isDimmed || isHop2 ? 6 : Math.min(8.5, Math.max(6.5, Math.round(baseR * 0.84) / 2))
 
       const group = createSvgEl('g', {
-        class: `kg-node kg-node--${node.kind}${isSelected ? ' is-selected' : isNeighbor ? ' is-neighbor' : ''}${isHop2 ? ' is-hop2' : ''}${isDimmed ? ' is-dimmed' : ''}`,
+        class: `kg-node kg-node--${node.kind}${isSelected ? ' is-selected' : isNeighbor ? ' is-neighbor' : ''}${isEdgeEndpoint ? ' is-edge-endpoint' : ''}${isHop2 ? ' is-hop2' : ''}${isDimmed ? ' is-dimmed' : ''}`,
         transform: `translate(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})`,
         tabindex: '0',
         role: 'button',
-        'aria-label': `${NODE_KIND_LABELS[node.kind]}：${node.title}`,
+        'aria-label': `${NODE_KIND_LABELS[node.kind]}：${getNodeDisplayTitle(node)}`,
         'data-node-id': node.id,
       })
 
@@ -4022,11 +4933,15 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       }
 
       const placement = labelPlacements.get(node.id)
-      const showLabel = placement?.visible ?? false
+      const showLabel = (placement?.visible ?? false) || isEdgeEndpoint
       const labelAnchor = placement?.anchor ?? 'middle'
       if (!group.querySelector('title')) {
         const tooltip = document.createElementNS(SVG_NS, 'title')
-        tooltip.textContent = node.title
+        const srcInfo = sourceDisplayMap.get(node.id)
+        tooltip.textContent =
+          srcInfo && srcInfo.rawName !== srcInfo.displayName
+            ? `${srcInfo.displayName}\n原文件：${srcInfo.rawName}`
+            : node.title
         group.append(tooltip)
       }
       group.setAttribute('data-full-title', node.title)
@@ -4040,10 +4955,33 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       group.classList.toggle('kg-node-metric-hollow', node.kind === 'metric')
       group.classList.toggle('kg-node-focus-ring', isSelected || isLocalFocus)
       label.style.textAnchor = labelAnchor
-      label.textContent = sanitizeGraphNodeLabel(node.title, nodeLabelMap.get(node.id) || formatGraphLabel(node.title.trim()))
+      const baseTitleForSanitize = sourceDisplayMap.get(node.id)?.cleanName ?? node.title
+      label.textContent = sanitizeGraphNodeLabel(
+        baseTitleForSanitize,
+        nodeLabelMap.get(node.id) || formatGraphLabel(baseTitleForSanitize.trim()),
+      )
       const _hit = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
       _hit.setAttribute('class', 'kg-node-hit'); _hit.setAttribute('r', String(Math.max(r + 10, 18))); group.prepend(_hit); group.append(label)
-      const _sel = () => { const sw = _sid(state) !== node.id; if (sw) { const p = _sid(state) ? graph.nodes.find((n) => n.id === _sid(state)) : null; const sh = node.kind === 'metric' && p && isCoEnt(p.kind) ? (node.citation_ids ?? []).map((x) => x.trim()).filter((x) => (p.citation_ids ?? []).some((y) => y.trim() === x)) : []; if (sh.length) _coPref.set(graph, { id: node.id, c: sh }); else _coPref.delete(graph) } state = selectNodeState(state, node.id); renderAll(sw) }
+      const _sel = () => {
+        manualStatusNotice = null
+        const sw = _sid(state) !== node.id || Boolean(state.selectedEdgeId)
+        if (sw) {
+          const p = _sid(state) ? graph.nodes.find((n) => n.id === _sid(state)) : null
+          const sh =
+            node.kind === 'metric' && p && (isSourceDocumentNode(p) || p.kind === 'document')
+              ? resolveNodeDocumentCitations(node, p)
+              : node.kind === 'metric' && p && isCoEnt(p.kind)
+                ? (node.citation_ids ?? [])
+                    .map((x) => x.trim())
+                    .filter((x) => (p.citation_ids ?? []).some((y) => y.trim() === x))
+                : []
+          if (sh.length) _coPref.set(graph, { id: node.id, c: sh })
+          else _coPref.delete(graph)
+        }
+        state = selectNodeState(state, node.id)
+        // 局部模式下单击仅更新右侧详情，不重排跳动画布；全库模式维持原有聚焦行为
+        renderAll(state.mode === 'full' ? sw : false)
+      }
 
       group.addEventListener('click', (event) => {
         event.stopPropagation()
@@ -4052,9 +4990,8 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
 
       group.addEventListener('dblclick', (event) => {
         event.stopPropagation()
-        if (state.mode === 'full') {
-          savedFullTransform = { ...viewTransform }
-        }
+        manualStatusNotice = null
+        captureFullModeSnapshotIfNeeded()
         state = enterLocalModeState(state, graph, state.hops, node.id)
         renderAll(true)
       })
@@ -4069,8 +5006,9 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       nodesLayer.append(group)
     }
 
-    const shouldRefit = refit || (state.mode === 'full' && pendingFullRefit)
+    const shouldRefit = !suppressNextRefit && (refit || (state.mode === 'full' && pendingFullRefit))
     pendingFullRefit = false
+    suppressNextRefit = false
     if (restoreFullView && savedFullTransform) {
       viewTransform = { ...savedFullTransform }
       applyTransform()
@@ -4094,7 +5032,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     if (state.mode === 'local' && state.focusId) {
       const focusNode = graphNodeMap.get(state.focusId)
       focusChip.hidden = false
-      focusChipText.textContent = `中心：${focusNode?.title ?? state.focusId}`
+      focusChipText.textContent = `中心：${focusNode ? getNodeDisplayTitle(focusNode) : state.focusId}`
     } else {
       focusChip.hidden = true
     }
@@ -4169,23 +5107,23 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
 
   function renderAll(refit: boolean, restoreFullView = false): void {
     syncToolbar()
-    renderGraphSvg(refit, restoreFullView)
+    // 先更新右侧详情显隐，确保后续画布适配与屏幕碰撞检测获取准确的可用宽度
     renderDetailPanel()
     pruneEmptyDetailSections()
     wrapDetailPanelBody()
+    renderGraphSvg(refit, restoreFullView)
     onStateChange?.({ ...state, enabledEdges: { ...state.enabledEdges } })
   }
 
   // Toolbar interactions
   fullModeBtn.addEventListener('click', () => {
     if (state.mode === 'full') return
-    state = returnToFullModeState(state)
-    renderAll(false, true)
+    restoreFullViewMode()
   })
 
   localModeBtn.addEventListener('click', () => {
     if (state.mode === 'local') return
-    savedFullTransform = { ...viewTransform }
+    captureFullModeSnapshotIfNeeded()
     state = enterLocalModeState(state, graph, state.hops)
     renderAll(true)
   })
@@ -4259,7 +5197,7 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
 
   svg.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return
-    if ((event.target as Element | null)?.closest('.kg-node')) return
+    if ((event.target as Element | null)?.closest('.kg-node, .kg-edge-hit')) return
     isPanning = true
     didDragPan = false
     panPointerId = event.pointerId
@@ -4272,7 +5210,10 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     if (!isPanning || panPointerId !== event.pointerId) return
     const dx = event.clientX - panStart.x
     const dy = event.clientY - panStart.y
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) didDragPan = true
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      didDragPan = true
+      hasManualTransformOrRestore = true
+    }
     viewTransform = { ...viewTransform, x: panStart.tx + dx, y: panStart.ty + dy }
     applyTransform()
   })
@@ -4291,9 +5232,10 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
       didDragPan = false
       return
     }
-    if ((event.target as Element | null)?.closest('.kg-node')) return
-    if (state.mode === 'full' && state.selectedId !== null) {
-      state = selectNodeState(state, null)
+    if ((event.target as Element | null)?.closest('.kg-node, .kg-edge-hit')) return
+    if (state.selectedId !== null || state.selectedEdgeId) {
+      manualStatusNotice = null
+      state = { ...state, selectedId: null, selectedEdgeId: null }
       renderAll(false)
     }
   })
@@ -4330,33 +5272,128 @@ export function createKnowledgeGraphView(options: KnowledgeGraphViewOptions): Kn
     } else if (event.key === 'ArrowDown') {
       event.preventDefault()
       panBy(0, -64)
-    } else if (event.key === 'Escape' && state.mode === 'full' && state.selectedId !== null) {
+    } else if (event.key === 'Escape' && (state.selectedId !== null || state.selectedEdgeId)) {
       event.preventDefault()
-      state = selectNodeState(state, null)
+      manualStatusNotice = null
+      state = { ...state, selectedId: null, selectedEdgeId: null }
       renderAll(false)
     }
   })
 
-  renderAll(true)
-  requestAnimationFrame(() => {
-    if (root.isConnected) fitToView()
-  })
+  renderAll(!initialSnapshot)
+  if (!initialSnapshot && typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (root.isConnected && !hasManualTransformOrRestore) fitToView()
+    })
+  }
 
   return {
     getState: () => ({ ...state, enabledEdges: { ...state.enabledEdges } }),
+    getViewSnapshot: () => ({
+      state: { ...state, enabledEdges: { ...state.enabledEdges } },
+      viewTransform: { ...viewTransform },
+      savedFullTransform: savedFullTransform ? { ...savedFullTransform } : null,
+      savedFullEnabledEdges: savedFullEnabledEdges ? { ...savedFullEnabledEdges } : null,
+      hasTemporaryLocalFilter,
+      temporaryLocalNotice,
+      manualStatusNotice,
+    }),
     selectNode: (nodeId) => {
+      manualStatusNotice = null
       state = selectNodeState(state, nodeId)
       renderAll(false)
       if (nodeId) panNodeIntoViewIfNeeded(nodeId)
     },
+    selectEdge: (edgeId) => {
+      manualStatusNotice = null
+      state = selectEdgeState(state, edgeId)
+      renderAll(false)
+    },
+    focusEntityByPageId: (pageId) => {
+      const entityNode = findUniqueEntityNodeByPageId(graph, pageId)
+      if (!entityNode) {
+        manualStatusNotice = '未在当前图谱中定位到唯一对应实体'
+        renderAll(false)
+        return false
+      }
+      manualStatusNotice = null
+      captureFullModeSnapshotIfNeeded()
+      const hasVisibleDirectEdge = graph.edges.some(
+        (edge) =>
+          state.enabledEdges[edge.kind] &&
+          (edge.source === entityNode.id || edge.target === entityNode.id),
+      )
+      let nextEnabledEdges: EnabledEdgeKinds = state.enabledEdges
+      if (!hasVisibleDirectEdge) {
+        const temp = computeTemporaryUnlinkedEdgeFilter(graph, entityNode.id, state.enabledEdges)
+        if (temp.hasDirectEdges && temp.temporarilyEnabledKinds.length > 0) {
+          if (!savedFullEnabledEdges) {
+            savedFullEnabledEdges = { ...state.enabledEdges }
+          }
+          hasTemporaryLocalFilter = true
+          temporaryLocalNotice = temp.temporarilyEnabledKinds.includes('link')
+            ? '已临时展开直接关联（灰色虚线为知识页链接，返回全库恢复原筛选）'
+            : '已临时展开直接关联（返回全库恢复原筛选）'
+          nextEnabledEdges = temp.enabledEdges
+        } else if (!temp.hasDirectEdges) {
+          temporaryLocalNotice = '该实体暂无直接连线，可在右侧查看详情与原文依据'
+        } else {
+          temporaryLocalNotice = null
+        }
+      } else {
+        temporaryLocalNotice = null
+      }
+      state = enterLocalModeState(
+        { ...state, enabledEdges: nextEnabledEdges, selectedEdgeId: null },
+        graph,
+        1,
+        entityNode.id,
+      )
+      renderAll(true)
+      return true
+    },
+    focusRelation: (edgeId) => {
+      const relEdge = findRelationEdgeById(graph, edgeId)
+      if (!relEdge) {
+        manualStatusNotice = '未在当前图谱中定位到对应业务关系'
+        renderAll(false)
+        return false
+      }
+      manualStatusNotice = null
+      temporaryLocalNotice = null
+      captureFullModeSnapshotIfNeeded()
+      // 无论当前处于全库还是局部模式，若需要临时开启业务关系或全库原本关闭了业务关系，均保留原全库筛选待返回恢复
+      if (!state.enabledEdges.relation || (savedFullEnabledEdges && !savedFullEnabledEdges.relation)) {
+        if (!savedFullEnabledEdges) {
+          savedFullEnabledEdges = { ...state.enabledEdges }
+        }
+        hasTemporaryLocalFilter = true
+      }
+      const nextEnabledEdges: EnabledEdgeKinds = state.enabledEdges.relation
+        ? state.enabledEdges
+        : { ...state.enabledEdges, relation: true }
+      const entered = enterLocalModeState(
+        { ...state, enabledEdges: nextEnabledEdges },
+        graph,
+        1,
+        relEdge.source,
+      )
+      state = { ...entered, selectedId: null, selectedEdgeId: relEdge.id }
+      renderAll(true)
+      return true
+    },
+    showStatusNotice: (message) => {
+      manualStatusNotice = message
+      renderAll(false)
+    },
     enterLocal: (hops, focusId) => {
-      if (state.mode === 'full') savedFullTransform = { ...viewTransform }
+      manualStatusNotice = null
+      captureFullModeSnapshotIfNeeded()
       state = enterLocalModeState(state, graph, hops ?? state.hops, focusId)
       renderAll(true)
     },
     returnToFull: () => {
-      state = returnToFullModeState(state)
-      renderAll(false, true)
+      restoreFullViewMode()
     },
     setHops: (hops) => {
       state = setLocalHopsState(state, hops)
@@ -4438,16 +5475,31 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
     wrap.append(graphHost)
   }
 
+  type PendingFocusRequest =
+    | { kind: 'metric'; metricId: string; seq: number; enteredFromList: boolean }
+    | { kind: 'record'; detail: WikiFocusRecordDetail; seq: number; enteredFromList: boolean }
+
   let activeMode: 'list' | 'graph' = 'list'
   let controller: KnowledgeGraphController | null = null
   let loadedGraph: KnowledgeGraphPayload | null = null
   let inflightAbort: AbortController | null = null
   let inflightLoad: Promise<void> | null = null
   let focusRequestSeq = 0
+  let pendingFocusRequest: PendingFocusRequest | null = null
+  let disposed = false
 
   const hideableElements = [search, tabs, content].filter(
     (el) => el !== wrap && el !== target && !el.contains(graphHost) && !el.contains(modeBar),
   )
+
+  function invalidatePendingFocus(): void {
+    focusRequestSeq += 1
+    pendingFocusRequest = null
+  }
+
+  function isHostActive(): boolean {
+    return !disposed && graphHost.isConnected && activeMode === 'graph'
+  }
 
   function setReadingHidden(hidden: boolean): void {
     if (hidden) preview.hide()
@@ -4459,7 +5511,8 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
   }
 
   function exitGraphMode(): void {
-    focusRequestSeq += 1
+    invalidatePendingFocus()
+    inflightAbort?.abort()
     activeMode = 'list'
     listTabBtn.classList.add('is-active')
     graphTabBtn.classList.remove('is-active')
@@ -4480,7 +5533,9 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
       const retryBtn = createEl('button', 'kg-btn kg-btn--primary', '重试加载')
       retryBtn.type = 'button'
       retryBtn.addEventListener('click', () => {
-        void loadAndMountGraph(true)
+        if (!isHostActive()) return
+        // 重试时保留最新有效定位请求；若已无待定位请求则按常规图谱加载
+        void loadAndMountGraph(true, !pendingFocusRequest)
       })
       actions.append(retryBtn)
     }
@@ -4534,9 +5589,9 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
         (): RunDocumentItem[] => [],
       )
       const payload = await fetchRunKnowledgeGraph(runId, abortController.signal)
-      if (abortController.signal.aborted || !graphHost.isConnected || activeMode !== 'graph') return
+      if (abortController.signal.aborted || !isHostActive()) return
       const runDocuments: RunDocumentItem[] = []
-      if (abortController.signal.aborted || !graphHost.isConnected || activeMode !== 'graph') return
+      if (abortController.signal.aborted || !isHostActive()) return
       const pageLabels = options.getPageLabels?.() ?? []
       const basePayload = applyPageLabelsToGraph(payload, pageLabels)
       const localizedPayload = enrichGraphWithSourceDocuments(
@@ -4552,36 +5607,18 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
           nextGraph: KnowledgeGraphPayload,
           preserveState: boolean,
         ): KnowledgeGraphController => {
-          const prevState = preserveState ? controller?.getState() ?? null : null
+          // 异步来源文档重挂时完整保留全库原筛选、平移缩放、临时局部态与选中关系
+          const prevSnapshot = preserveState ? controller?.getViewSnapshot() ?? null : null
           const doc = graphHost.ownerDocument
           const prevActive = activeMode !== 'graph' ? doc?.activeElement ?? null : null
           loadedGraph = nextGraph
           if (preserveState) controller?.destroy()
-          const nextController = createKnowledgeGraphView({ ...viewOptions, graph: nextGraph })
+          const nextController = createKnowledgeGraphView({
+            ...viewOptions,
+            graph: nextGraph,
+            initialSnapshot: prevSnapshot ?? undefined,
+          })
           controller = nextController
-          if (prevState) {
-            const nextState = nextController.getState()
-            for (const kind of EDGE_KINDS) {
-              const enabled = prevState.enabledEdges[kind]
-              if (typeof enabled === 'boolean' && nextState.enabledEdges[kind] !== enabled) {
-                nextController.setEdgeFilter(kind, enabled)
-              }
-            }
-            const localFocusId = prevState.focusId ?? prevState.selectedId
-            if (prevState.mode === 'local' && localFocusId) {
-              nextController.enterLocal(prevState.hops, localFocusId)
-              if (nextController.getState().selectedId !== prevState.selectedId) {
-                nextController.selectNode(prevState.selectedId)
-              }
-            } else {
-              if (nextState.hops !== prevState.hops) {
-                nextController.setHops(prevState.hops)
-              }
-              if (prevState.selectedId) {
-                nextController.selectNode(prevState.selectedId)
-              }
-            }
-          }
           if (activeMode !== 'graph' && doc) {
             const currentActive = doc.activeElement
             if (currentActive && typeof graphHost.contains === 'function' && graphHost.contains(currentActive)) {
@@ -4605,6 +5642,7 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
         void documentsPromise
           .then((nextDocuments) => {
             if (
+              disposed ||
               nextDocuments.length === 0 ||
               abortController.signal.aborted ||
               (inflightAbort !== null && inflightAbort !== abortController) ||
@@ -4626,7 +5664,17 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
         runId,
         pageLabels,
         watermarkUrl: '/assets/wiki.png',
+        onOpenPageDialog:
+          typeof options.openPageDialog === 'function'
+            ? (pageId: string) => {
+                void options.openPageDialog?.(pageId)
+              }
+            : undefined,
         onOpenPage: (pageId, anchor) => {
+          if (typeof options.openPageDialog === 'function' && !anchor) {
+            void options.openPageDialog(pageId)
+            return
+          }
           exitGraphMode()
           void openPage(pageId, anchor)
         },
@@ -4634,8 +5682,10 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
           void openCitation(cid)
         },
       })
+      // 首次加载或失败重试成功后，自动消费最新有效的待定位请求
+      consumePendingFocus()
     } catch (error) {
-      if (abortController.signal.aborted || !graphHost.isConnected) return
+      if (abortController.signal.aborted || disposed || !graphHost.isConnected) return
       const message = error instanceof Error ? error.message : '请求失败，请检查后端图谱服务是否可用'
       renderStatusPanel('知识图谱加载失败', message, true)
     }
@@ -4652,7 +5702,7 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
   }
 
   function applyMetricFocus(metricId: string, seq: number, enteredFromList: boolean): void {
-    if (seq !== focusRequestSeq || activeMode !== 'graph' || !graphHost.isConnected) return
+    if (seq !== focusRequestSeq || !isHostActive()) return
     if (!loadedGraph || !controller) return
     const targetMetric = loadedGraph.nodes.find(
       (node) => node.id === metricId && node.kind === 'metric',
@@ -4665,23 +5715,74 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
     controller.selectNode(targetMetric.id)
   }
 
+  function applyRecordFocus(
+    detail: WikiFocusRecordDetail,
+    seq: number,
+    enteredFromList: boolean,
+  ): void {
+    if (seq !== focusRequestSeq || !isHostActive()) return
+    if (!loadedGraph || !controller) return
+    const ok =
+      detail.kind === 'entity'
+        ? controller.focusEntityByPageId(detail.pageId)
+        : controller.focusRelation(detail.edgeId)
+    if (!ok && enteredFromList) {
+      controller.fitToView()
+    }
+  }
+
+  function consumePendingFocus(): void {
+    const req = pendingFocusRequest
+    if (!req) return
+    if (!isHostActive() || req.seq !== focusRequestSeq) {
+      pendingFocusRequest = null
+      return
+    }
+    if (!loadedGraph || !controller) return
+    pendingFocusRequest = null
+    if (req.kind === 'metric') {
+      applyMetricFocus(req.metricId, req.seq, req.enteredFromList)
+    } else {
+      applyRecordFocus(req.detail, req.seq, req.enteredFromList)
+    }
+  }
+
   function focusMetricInGraph(metricId: string): void {
+    if (disposed || !graphHost.isConnected) return
     const seq = ++focusRequestSeq
     const enteredFromList = activeMode !== 'graph'
+    pendingFocusRequest = { kind: 'metric', metricId, seq, enteredFromList }
     if (enteredFromList) {
       activateGraphMode()
     }
     if (loadedGraph && controller) {
-      applyMetricFocus(metricId, seq, enteredFromList)
+      consumePendingFocus()
       return
     }
     void loadAndMountGraph(false, false).then(() => {
-      applyMetricFocus(metricId, seq, enteredFromList)
+      consumePendingFocus()
+    })
+  }
+
+  function focusRecordInGraph(detail: WikiFocusRecordDetail): void {
+    if (disposed || !graphHost.isConnected) return
+    const seq = ++focusRequestSeq
+    const enteredFromList = activeMode !== 'graph'
+    pendingFocusRequest = { kind: 'record', detail, seq, enteredFromList }
+    if (enteredFromList) {
+      activateGraphMode()
+    }
+    if (loadedGraph && controller) {
+      consumePendingFocus()
+      return
+    }
+    void loadAndMountGraph(false, false).then(() => {
+      consumePendingFocus()
     })
   }
 
   function enterGraphMode(): void {
-    focusRequestSeq += 1
+    invalidatePendingFocus()
     activeMode = 'graph'
     listTabBtn.classList.remove('is-active')
     graphTabBtn.classList.add('is-active')
@@ -4692,7 +5793,20 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
     void loadAndMountGraph(false)
   }
 
-  const focusWrap = wrap as EventTarget & { __kgFocusMetricListener?: EventListener }
+  const focusWrap = wrap as EventTarget & {
+    __kgFocusMetricListener?: EventListener
+    __kgFocusRecordListener?: EventListener
+    __kgDisposeReadingGraph?: () => void
+  }
+  // 切库或同容器重挂时主动失效旧实例的在途请求与待定位状态
+  focusWrap.__kgDisposeReadingGraph?.()
+  focusWrap.__kgDisposeReadingGraph = () => {
+    disposed = true
+    invalidatePendingFocus()
+    inflightAbort?.abort()
+    controller?.destroy()
+    controller = null
+  }
   const prevFocusListener = focusWrap.__kgFocusMetricListener
   if (prevFocusListener && typeof wrap.removeEventListener === 'function') {
     wrap.removeEventListener('wiki-focus-metric', prevFocusListener)
@@ -4704,6 +5818,18 @@ export function mountKnowledgeGraphInReading(options: ReadingGraphMountOptions):
   }
   focusWrap.__kgFocusMetricListener = onFocusMetric
   wrap.addEventListener('wiki-focus-metric', onFocusMetric)
+
+  const prevRecordListener = focusWrap.__kgFocusRecordListener
+  if (prevRecordListener && typeof wrap.removeEventListener === 'function') {
+    wrap.removeEventListener('wiki-focus-record', prevRecordListener)
+  }
+  const onFocusRecord: EventListener = (event) => {
+    const parsed = parseWikiFocusRecordDetail((event as CustomEvent<unknown>).detail)
+    if (!parsed) return
+    focusRecordInGraph(parsed)
+  }
+  focusWrap.__kgFocusRecordListener = onFocusRecord
+  wrap.addEventListener('wiki-focus-record', onFocusRecord)
 
   listTabBtn.addEventListener('click', () => {
     if (activeMode !== 'list') exitGraphMode()

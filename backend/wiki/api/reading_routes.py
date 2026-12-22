@@ -7,6 +7,7 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
+from ..application.issue_reader import RunIssues
 from ..application.knowledge_graph import KnowledgeGraph
 from ..application.reader import Evidence, Gap, Language, MaterialText, Page, PageLink, ReadingService
 from ..domain.materials import BuildError
@@ -55,5 +56,9 @@ def reading_router(getter: Callable[[], ReadingService]) -> APIRouter:
     @router.get("/{run_id}/gaps", response_model=None)
     def gaps(run_id: str) -> list[Gap]:
         return getter().gaps(run_id)
+
+    @router.get("/{run_id}/issues", response_model=None)
+    def issues(run_id: str) -> RunIssues:
+        return getter().issues(run_id)
 
     return router

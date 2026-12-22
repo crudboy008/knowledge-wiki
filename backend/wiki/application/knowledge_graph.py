@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from ..domain.page_names import markup_view
+from ..runtime.markdown_edit import PageTextError, frontmatter
 
 if TYPE_CHECKING:
     from .reader import PublishedPage
@@ -26,6 +27,7 @@ class GraphNode(TypedDict):
     title: str  # 页面标题或发布行中的指标名称。
     kind: Literal["entity", "metric", "document", "page"]  # 实体、指标、文档或普通知识页。
     page_id: str  # 同版本详情入口的页面编号。
+    entity_type: NotRequired[str]  # 实体页首登记的类型，未登记时省略。
     citation_ids: NotRequired[list[str]]  # 页节点为页内引用，指标节点为本指标行引用。
     metric: NotRequired[GraphMetric]  # 有据指标的结构化详情。
 
@@ -77,6 +79,15 @@ _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _PIPE = re.compile(r"(?<!\\)\|")
 _BULLET = re.compile(r"^[-+*]\s+")
 
+def _entity_type(page: PublishedPage) -> str | None:
+    """沿用知识页写入与继承读取的页首校验，只交付 metadata.type。"""
+    lines = page.markdown.removeprefix("\ufeff").splitlines()
+    try:
+        metadata = frontmatter(lines, page.page_id).get("metadata")
+    except PageTextError:
+        return None
+    value = metadata.get("type") if isinstance(metadata, dict) else None
+    return (value.strip() or None) if isinstance(value, str) else None
 
 def _visible_lines(lines: list[str], start: int) -> Iterator[tuple[int, str]]:
     fence = ""
@@ -202,6 +213,8 @@ def build_graph(pages: tuple[PublishedPage, ...]) -> KnowledgeGraph:
     for page in pages:
         kind: Literal["entity", "document", "page"] = _PAGE_KINDS.get(page.category, "page")
         node: GraphNode = {"id": page.page_id, "title": page.title, "kind": kind, "page_id": page.page_id}
+        if kind == "entity" and (entity_type := _entity_type(page)):
+            node["entity_type"] = entity_type
         if page.citations:
             node["citation_ids"] = list(page.citations)
         nodes[page.page_id] = node

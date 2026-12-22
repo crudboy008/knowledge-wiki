@@ -994,6 +994,27 @@ paths:
           $ref: '#/components/responses/E422'
         '500':
           $ref: '#/components/responses/E500'
+  /runs/{run_id}/issues:
+    get:
+      summary: 查询已发布版本各轮集中解疑与当前疑问状态
+      description: 从复验后的发布物读取最终处置，沿同库继承登记查祖先版本，沿续接登记核对该轮范围。缺少证据的计数为空。会话缺口通过 gaps（origin=chat）读取。
+      parameters:
+      - {name: run_id, in: path, description: 已发布版本编号, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: 轮次从早到晚，含当前轮；顶层 items 为当前版本去重后的最新有效状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunIssues'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '422':
+          $ref: '#/components/responses/E422'
+        '500':
+          $ref: '#/components/responses/E500'
   /runs/{run_id}/graph:
     get:
       summary: 查看已发布知识图谱
@@ -2894,6 +2915,10 @@ components:
           type: string
           minLength: 1
           description: 跳转知识详情时使用的同版知识页编号
+        entity_type:
+          type: string
+          minLength: 1
+          description: 实体知识页首 metadata.type 登记值，缺失时省略
         citation_ids:
           type: array
           uniqueItems: true
@@ -3856,6 +3881,62 @@ components:
               properties:
                 mode:
                   const: raw
+    RunIssues:
+      type: object
+      description: 已发布版本的疑问轮次与当前疑问一览
+      additionalProperties: false
+      required: [run_id, rounds, items, warnings]
+      properties:
+        run_id: {type: string, description: 已发布版本编号}
+        rounds:
+          type: array
+          description: 从早到晚的已发布轮次，含当前轮
+          items: {$ref: '#/components/schemas/IssueRound'}
+        items:
+          type: array
+          description: 当前版本全部疑问去重后的最新有效状态
+          items: {$ref: '#/components/schemas/IssueItem'}
+        warnings:
+          type: array
+          description: 历史缺失或无法还原时的提示
+          items: {type: string}
+    IssueRound:
+      type: object
+      description: 该版本所对应的一轮集中解疑
+      additionalProperties: false
+      required: [run_id, label, candidate_count, selected_count, checked_count, items]
+      properties:
+        run_id: {type: string, description: 该轮可打开的已发布版本编号}
+        label: {type: string, description: 中文轮次名称}
+        candidate_count: {type: [integer, 'null'], minimum: 0, description: 冻结候选条数，未知为空}
+        selected_count: {type: [integer, 'null'], minimum: 0, description: 实际入选条数，未知为空}
+        checked_count: {type: [integer, 'null'], minimum: 0, description: 得出处置结论的条数，未知为空}
+        items:
+          type: array
+          description: 仅本轮有入选依据的问题快照
+          items: {$ref: '#/components/schemas/IssueItem'}
+    IssueItem:
+      type: object
+      description: 疑问在某一已发布版本中的处置快照
+      additionalProperties: false
+      required: [issue_id, doc_id, question, status, selected, reason, needed, page_id, anchor, citations]
+      properties:
+        issue_id: {type: string, description: 疑问编号}
+        doc_id: {type: string, description: 发现来源资料编号，无法还原时为空字符串}
+        question: {type: string, description: 疑问原文}
+        status:
+          type: string
+          enum: [resolved, unresolvable, unselected, added, unknown, still_open]
+          description: 已解决、材料不足、未入选、核查新增、资料不足以还原、仍待查证
+        selected: {type: boolean, description: 是否在本轮确实入选}
+        reason: {type: [string, 'null'], description: 发布视图中的处置依据或未处理说明}
+        needed: {type: [string, 'null'], description: 处置后仍待补齐或登记时的待核事项}
+        page_id: {type: [string, 'null'], description: 已核实存在的同版知识页编号}
+        anchor: {type: [string, 'null'], description: 已核实存在于该页的 fact- 锚名}
+        citations:
+          type: array
+          items: {type: string}
+          description: 同版可定位的处置证据编号
     TraceDocument:
       description: 追溯资料
       type: object

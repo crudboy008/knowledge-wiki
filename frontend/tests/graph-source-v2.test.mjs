@@ -286,4 +286,144 @@ test('css defines solid green source edge, warm gray cocited edge, and solid par
   assert.match(css, /\.kg-edge\.kg-edge--source[\s\S]*#16816e/)
   assert.match(css, /\.kg-edge\.kg-edge--cocited[\s\S]*#a69b8e/)
   assert.match(css, /\.kg-edge\.kg-edge--relation\.is-parallel-secondary[\s\S]*stroke-dasharray:\s*none/)
+  // 知识页链接激活态仍保持灰色虚线，不与橙色业务关系混淆
+  assert.match(css, /\.kg-edge\.kg-edge--link\.is-active[\s\S]*stroke:\s*#68707a[\s\S]*stroke-dasharray:\s*5 4/)
+  // 桌面端 1264x600 视口高度自适应，防止底部图例与缩放控件被裁切
+  assert.match(css, /\.kg-reading-host\s*\{[\s\S]*clamp\(390px/)
+})
+
+test('来源名先去技术前缀再截断，保留原文件名并区分同名来源文档', async () => {
+  const mod = await loadGraphModule()
+  assert.equal(
+    mod.stripTechnicalSourcePrefix('20260418a91b2c3ddoc-惠民消费季补贴实施细则.pdf'),
+    '惠民消费季补贴实施细则.pdf',
+  )
+  assert.equal(
+    mod.stripTechnicalSourcePrefix('20260418a91b2c3d-@ops-batch01-补贴补充办法.docx'),
+    '补贴补充办法.docx',
+  )
+  assert.equal(mod.stripTechnicalSourcePrefix('docs/raw/d0003_财政资金管理办法.pdf'), '财政资金管理办法.pdf')
+
+  const nodes = [
+    { id: 'source-doc:d0001', title: '20260401aaaa1111doc-关于开展惠民消费季财政补贴实施方案.pdf', kind: 'document', page_id: '' },
+    { id: 'source-doc:d0002', title: '20260402bbbb2222doc-关于开展惠民消费季财政补贴实施方案.pdf', kind: 'document', page_id: '' },
+    { id: 'source-doc:d0003', title: '20260403cccc3333doc-补充通知.pdf', kind: 'document', page_id: '' },
+  ]
+  const displayMap = mod.buildSourceDocumentDisplayMap(nodes)
+  const info1 = displayMap.get('source-doc:d0001')
+  const info2 = displayMap.get('source-doc:d0002')
+  const info3 = displayMap.get('source-doc:d0003')
+  assert.ok(info1 && info2 && info3)
+  assert.equal(info1.rawName, '20260401aaaa1111doc-关于开展惠民消费季财政补贴实施方案.pdf')
+  assert.equal(info1.cleanName, '关于开展惠民消费季财政补贴实施方案.pdf')
+  assert.equal(info1.displayName, '关于开展惠民消费季财政补贴实施方案.pdf（同名 1）')
+  assert.equal(info2.displayName, '关于开展惠民消费季财政补贴实施方案.pdf（同名 2）')
+  assert.equal(info3.displayName, '补充通知.pdf')
+
+  const labels = mod.buildDisambiguatedNodeLabels(nodes, null)
+  const l1 = labels.get('source-doc:d0001') ?? ''
+  const l2 = labels.get('source-doc:d0002') ?? ''
+  const l3 = labels.get('source-doc:d0003') ?? ''
+  assert.ok(!l1.startsWith('20260401'), '截断前须已去除日期哈希技术前缀')
+  assert.ok(l1.startsWith('关于开展'), `期望从正文开头截断，实际：${l1}`)
+  assert.notEqual(l1, l2, '同名来源文档在画布标签上也必须可区分')
+  assert.ok(l1.endsWith('（#1）') && l2.endsWith('（#2）'))
+  assert.equal(l3, '补充通知.pdf')
+})
+
+test('多文档指标按节点与文档交集精确取引证，绝不混用跨文档或非节点引证', async () => {
+  const mod = await loadGraphModule()
+  const metricNode = {
+    id: 'm-multi',
+    title: '单户补贴限额',
+    kind: 'metric',
+    page_id: 'p-metric',
+    citation_ids: ['d0001-c0002', 'd0001-c0005', 'd0002-c0009'],
+    metric: { value: '5000 元' },
+  }
+  const doc1 = { id: 'source-doc:d0001', title: '实施细则A', kind: 'document', page_id: '' }
+  const doc2 = { id: 'source-doc:d0002', title: '实施细则B', kind: 'document', page_id: '' }
+  const docWithOwnCids = {
+    id: 'doc-regular',
+    title: '常规制度节点',
+    kind: 'document',
+    page_id: 'p-doc',
+    citation_ids: ['d0001-c0005', 'd0001-c0099'],
+  }
+
+  // 即使来源边意外混入其他文档引证或非本节点引证，交集算法也会严格过滤
+  const dirtyEdgeD1 = {
+    id: 'source-edge:m-multi:d0001',
+    source: 'm-multi',
+    target: 'source-doc:d0001',
+    kind: 'source',
+    label: '来源',
+    citation_ids: ['d0001-c0002', 'd0001-c0088', 'd0002-c0009'],
+  }
+  const cleanEdgeD2 = {
+    id: 'source-edge:m-multi:d0002',
+    source: 'm-multi',
+    target: 'source-doc:d0002',
+    kind: 'source',
+    label: '来源',
+    citation_ids: ['d0002-c0009', 'd0001-c0002'],
+  }
+
+  assert.deepEqual(mod.resolveNodeDocumentCitations(metricNode, doc1, dirtyEdgeD1), ['d0001-c0002'])
+  assert.deepEqual(mod.resolveNodeDocumentCitations(metricNode, doc2, cleanEdgeD2), ['d0002-c0009'])
+  assert.deepEqual(mod.resolveNodeDocumentCitations(metricNode, docWithOwnCids), ['d0001-c0005'])
+
+  const summaries = mod.collectMetricDocumentSources(
+    [
+      { edge: dirtyEdgeD1, neighbor: doc1 },
+      { edge: cleanEdgeD2, neighbor: doc2 },
+    ],
+    metricNode,
+  )
+  assert.equal(summaries.length, 2)
+  assert.deepEqual(summaries[0].citationIds, ['d0001-c0002'])
+  assert.deepEqual(summaries[1].citationIds, ['d0002-c0009'])
+
+  const detailDoc1 = mod.buildNodeDetailModel(
+    { nodes: [metricNode, doc1, doc2], edges: [dirtyEdgeD1, cleanEdgeD2] },
+    'source-doc:d0001',
+    mod.createDefaultEnabledEdges(),
+  )
+  assert.ok(detailDoc1)
+  assert.deepEqual(detailDoc1.citations, ['d0001-c0002'])
+
+  // 空集场景：节点自身无引证时绝不从来源边补入不存在于节点的引证
+  const emptyMetricUndef = { id: 'm-empty-1', title: '无引证指标A', kind: 'metric', page_id: 'p-m1' }
+  const emptyMetricArr = { id: 'm-empty-2', title: '无引证指标B', kind: 'metric', page_id: 'p-m2', citation_ids: [] }
+  const edgeWithExtraCids = {
+    id: 'source-edge:m-empty:d0001',
+    source: 'm-empty-1',
+    target: 'source-doc:d0001',
+    kind: 'source',
+    label: '来源',
+    citation_ids: ['d0001-c0001', 'd0001-c0002'],
+  }
+  assert.deepEqual(mod.resolveNodeDocumentCitations(emptyMetricUndef, doc1, edgeWithExtraCids), [])
+  assert.deepEqual(mod.resolveNodeDocumentCitations(emptyMetricArr, doc1, edgeWithExtraCids), [])
+  // 节点与非 source-doc 普通文档节点交集为空或文档无引证时返回空集
+  const regularDocEmpty = { id: 'doc-empty', title: '空引证文档', kind: 'document', page_id: 'p-de', citation_ids: [] }
+  const regularDocDisjoint = { id: 'doc-disjoint', title: '无交集文档', kind: 'document', page_id: 'p-dd', citation_ids: ['d0009-c0001'] }
+  assert.deepEqual(mod.resolveNodeDocumentCitations(metricNode, regularDocEmpty, edgeWithExtraCids), [])
+  assert.deepEqual(mod.resolveNodeDocumentCitations(metricNode, regularDocDisjoint, edgeWithExtraCids), [])
+  // 指标仅含 d0001 引证时与 source-doc:d0002 交集为空，即便来源边带有 d0002 引证也不泄露
+  const d1OnlyMetric = { id: 'm-d1-only', title: '单文档指标', kind: 'metric', page_id: 'p-d1', citation_ids: ['d0001-c0002'] }
+  assert.deepEqual(mod.resolveNodeDocumentCitations(d1OnlyMetric, doc2, cleanEdgeD2), [])
+  const emptySummaries = mod.collectMetricDocumentSources(
+    [{ edge: edgeWithExtraCids, neighbor: doc1 }],
+    emptyMetricUndef,
+  )
+  assert.equal(emptySummaries.length, 1)
+  assert.deepEqual(emptySummaries[0].citationIds, [])
+  const emptyDocDetail = mod.buildNodeDetailModel(
+    { nodes: [emptyMetricUndef, doc1], edges: [edgeWithExtraCids] },
+    'source-doc:d0001',
+    mod.createDefaultEnabledEdges(),
+  )
+  assert.ok(emptyDocDetail)
+  assert.deepEqual(emptyDocDetail.citations, [])
 })

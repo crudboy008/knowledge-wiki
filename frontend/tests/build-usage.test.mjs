@@ -665,7 +665,11 @@ test('取消后的旧详情在途时收到终态，随后只补读一次最终�
 })
 
 test('并行批次独立更新，重连保留补跑和报告，非法终态启动不会进入时间线', async context => {
-  const { connections, timer } = browser(context, false)
+  const { connections, timer, reduceMotion } = browser(context, false)
+  const scrollCalls = []
+  context.mock.method(Element.prototype, 'scrollIntoView', function (...args) {
+    scrollCalls.push({ target: this, args })
+  })
   const target = new Element('main')
   const view = new Builds({ runs: () => [], refresh: async () => {}, update() {}, showRun() {}, showVersion() {} }, {})
   const batch = (seq, batch, batch_state, attempt, extra = {}) => ({
@@ -723,6 +727,47 @@ test('并行批次独立更新，重连保留补跑和报告，非法终态启�
   assert.equal(target.querySelector('.build-live-event').textContent, '读取修订公告')
   assert.match(fold(b1).textContent, /第 1 次尝试 · 本次失败.*第 2 次尝试 · 执行中.*读取修订公告/)
   assert.match(fold(b4).textContent, /批次 b4 · 已完成/)
+  const batchCards = target.querySelectorAll('.build-batch-card')
+  assert.equal(batchCards.length, 4)
+  for (const card of batchCards) {
+    assert.equal(find(card, el => el.tag === 'button' && el.textContent === '筛选记录'), undefined)
+  }
+  assert.match(fold(b1).textContent, /第 1 次尝试 · 本次失败 · 2 条.*异常 \d+/)
+  assert.match(fold(b1).textContent, /第 2 次尝试 · 执行中 · 2 条.*读取修订公告/)
+  assert.equal(scrollCalls.length, 0)
+
+  const logPanel = () => target.querySelector('.build-log-panel')
+  const batchSelect = () => find(logPanel(), el => el.tag === 'select' && el.attributes['aria-label'] === '按批次筛选')
+  const attemptSelect = () => find(logPanel(), el => el.tag === 'select' && el.attributes['aria-label'] === '按尝试筛选')
+  const anomalyBtn = () => find(logPanel(), el => el.tag === 'button' && /^仅看异常（\d+）$/.test(el.textContent))
+  assert.ok(batchSelect())
+  assert.ok(attemptSelect())
+  assert.ok(anomalyBtn())
+  attemptSelect().value = '2'
+  attemptSelect().callbacks.change()
+  assert.equal(attemptSelect().value, '2')
+  assert.equal(scrollCalls.length, 0)
+
+  const b1Action = fold(b1).querySelector('.build-batch-action')
+  assert.equal(b1Action.textContent, '查看本批记录（4）')
+  b1Action.callbacks.click()
+  assert.equal(batchSelect().value, 'b1')
+  assert.equal(attemptSelect().value, '')
+  assert.ok(anomalyBtn())
+  assert.ok(find(logPanel(), el => el.tag === 'button' && el.textContent === '重置筛选'))
+  assert.equal(scrollCalls.length, 1)
+  assert.equal(scrollCalls[0].target, logPanel())
+  assert.notEqual(scrollCalls[0].target, target.querySelector('.build-log-viewport'))
+  assert.ok(scrollCalls[0].target.querySelector('.build-log-head'))
+  assert.ok(scrollCalls[0].target.querySelector('.build-log-filters'))
+  assert.equal(scrollCalls[0].target.style.scrollMarginTop, '68px')
+  assert.deepEqual(scrollCalls[0].args, [{ behavior: 'smooth', block: 'start', inline: 'nearest' }])
+
+  b1Action.callbacks.click()
+  assert.equal(batchSelect().value, 'b1')
+  assert.equal(attemptSelect().value, '')
+  assert.equal(scrollCalls.length, 2)
+  assert.equal(scrollCalls[1].target, logPanel())
   await timer()
   assert.match(connections[1].url, /after=9$/)
   latest = snapshot(12, 'incomplete')
@@ -739,6 +784,25 @@ test('并行批次独立更新，重连保留补跑和报告，非法终态启�
   assert.doesNotMatch(target.textContent, /不能出现的启动/)
   assert.equal(fold(b1).open, true)
   assert.equal(connections.length, 2)
+  assert.equal(scrollCalls.length, 2)
+  for (const card of target.querySelectorAll('.build-batch-card')) {
+    assert.equal(find(card, el => el.tag === 'button' && el.textContent === '筛选记录'), undefined)
+  }
+  const existingToc = target.querySelector('.build-run-toc')
+  const toc = existingToc ?? Object.assign(new Element('nav'), { className: 'build-run-toc' })
+  if (!existingToc) target.prepend(toc)
+  toc.getBoundingClientRect = () => ({ height: 84 })
+  reduceMotion(true)
+  assert.equal(scrollCalls.length, 2)
+  const b1FinalAction = fold(b1).querySelector('.build-batch-action')
+  assert.equal(b1FinalAction.textContent, '查看本批记录（5）')
+  b1FinalAction.callbacks.click()
+  assert.equal(batchSelect().value, 'b1')
+  assert.equal(attemptSelect().value, '')
+  assert.equal(scrollCalls.length, 3)
+  assert.equal(scrollCalls[2].target, logPanel())
+  assert.equal(scrollCalls[2].target.style.scrollMarginTop, '100px')
+  assert.deepEqual(scrollCalls[2].args, [{ behavior: 'auto', block: 'start', inline: 'nearest' }])
 })
 
 test('历史事件即使登记批次，仍按原序只展示已知轨迹', async context => {

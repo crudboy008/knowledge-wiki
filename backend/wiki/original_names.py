@@ -18,9 +18,10 @@ from starlette.responses import JSONResponse
 from .domain.materials import BuildError
 from .domain.page_names import URL_PATTERN, replace_markers
 from .infrastructure.knowledge_store import KnowledgeStore
-from .infrastructure.library_repository import require_active_run
+from .infrastructure.library_repository import require_active_run, run_library
 from .infrastructure.material_files import SourceManifest, read_verified
 from .infrastructure.page_manifest import PageManifest
+from .infrastructure.resume_history import _head
 from .runtime.knowledge_editor import safe_label
 from .runtime.knowledge_files import open_verified
 from .runtime.protocol import RuntimeFailure
@@ -75,6 +76,92 @@ def _load_table(path: Path) -> tuple[str, dict[str, OriginalName]] | None:
     return run_id, result
 
 
+def effective_entries(
+    store: KnowledgeStore, connection: sqlite3.Connection, run_id: str,
+    table: tuple[str, dict[str, OriginalName]] | None,
+) -> dict[str, OriginalName]:
+    """沿已发布重建的有序保留清单恢复实名，新增件不参与继承。"""
+    if table is None:
+        return {}
+    if table[0] == run_id:
+        return dict(table[1])
+    try:
+        library_id = run_library(connection, run_id)
+    except BuildError:
+        return {}
+    seen = {run_id}
+    chain: list[tuple[str, str, list[str], list[str]]] = []
+    current = run_id
+    parent: dict[str, OriginalName] | None = None
+    while True:
+        if len(chain) >= 64:
+            return {}
+        try:
+            head = _head(store.path(current), limit=256 * 1024)
+        except (OSError, RuntimeFailure, ValueError, TypeError, KeyError, RecursionError):
+            return {}
+        base = head.get("base_run_id")
+        keep_ids = head.get("keep_ids")
+        files = head.get("files")
+        if (head.get("confirmed") is not True or head.get("sample_id") is not None
+                or head.get("resume_run_id") is not None or head.get("operation") is not None
+                or not isinstance(base, str) or not base or base in seen
+                or not isinstance(keep_ids, list) or not keep_ids or not isinstance(files, list)
+                or any(not isinstance(item, str) or not item for item in keep_ids + files)
+                or len(keep_ids) != len(set(keep_ids))):
+            return {}
+        try:
+            if run_library(connection, base) != library_id:
+                return {}
+        except BuildError:
+            return {}
+        published = connection.execute(
+            "SELECT 1 FROM wiki_versions JOIN runs USING(run_id) WHERE run_id=? AND runs.status='ready'", (base,),
+        ).fetchone()
+        if published is None:
+            return {}
+        seen.add(base)
+        chain.append((current, base, keep_ids, files))
+        if base == table[0]:
+            parent = dict(table[1])
+            break
+        current = base
+    if parent is None:
+        return {}
+    for child, parent_id, keep_ids, files in reversed(chain):
+        p_row = connection.execute("SELECT sources_sha256 FROM run_packages WHERE run_id=?", (parent_id,)).fetchone()
+        c_row = connection.execute("SELECT sources_sha256 FROM run_packages WHERE run_id=?", (child,)).fetchone()
+        if not p_row or not p_row[0] or not c_row or not c_row[0]:
+            return {}
+        try:
+            p_root, c_root = store.path(parent_id), store.path(child)
+            p_man = SourceManifest.model_validate_json(read_verified(p_root, "sources.json", p_row[0]))
+            c_man = SourceManifest.model_validate_json(read_verified(c_root, "sources.json", c_row[0]))
+        except (OSError, ValueError):
+            return {}
+        if (p_man.run_id != parent_id or not p_man.confirmed
+                or c_man.run_id != child or not c_man.confirmed):
+            return {}
+        if len(c_man.documents) != len(keep_ids) + len(files):
+            return {}
+        if [d.name for d in c_man.documents[len(keep_ids):]] != files:
+            return {}
+        p_by_id = {d.doc_id: d for d in p_man.documents}
+        result: dict[str, OriginalName] = {}
+        for idx, doc_id in enumerate(keep_ids):
+            p_doc = p_by_id.get(doc_id)
+            c_doc = c_man.documents[idx]
+            entry = parent.get(doc_id)
+            if p_doc is None or (c_doc.name, c_doc.snapshot.sha256) != (p_doc.name, p_doc.snapshot.sha256):
+                return {}
+            if entry is not None:
+                if (entry.name, entry.sha256) != (p_doc.name, p_doc.snapshot.sha256):
+                    return {}
+                result[c_doc.doc_id] = entry.model_copy(update={"run_id": child, "doc_id": c_doc.doc_id})
+        parent = result
+    return parent
+
+
 @dataclass(frozen=True)
 class _Display:
     documents: dict[str, OriginalName]
@@ -110,12 +197,15 @@ class _Display:
 
 
 def _read_display(
-    store: KnowledgeStore, run_id: str, entries: dict[str, OriginalName], *, pages: bool,
+    store: KnowledgeStore, run_id: str, table: tuple[str, dict[str, OriginalName]], *, pages: bool,
     citation_id: str | None = None,
 ) -> _Display:
     with store.transaction() as connection:
         require_active_run(connection, run_id)
         if store.find_run(connection, run_id).status != "ready":
+            return _Display({}, None, {})
+        entries = effective_entries(store, connection, run_id, table)
+        if not entries:
             return _Display({}, None, {})
         root = store.path(run_id)
         registered = connection.execute("SELECT sources_sha256 FROM run_packages WHERE run_id=?", (run_id,)).fetchone()
@@ -306,7 +396,6 @@ def original_names_middleware(audit: Path, get_store: Callable[[], KnowledgeStor
         database = get_store()
         if not table or database is None:
             return response
-        target_run, entries = table
         item = None
         try:
             if route:
@@ -316,10 +405,10 @@ def original_names_middleware(audit: Path, get_store: Callable[[], KnowledgeStor
                     return response
             else:
                 run_id, section = await run_in_threadpool(_chat_run, database, chat[1]), "chat"
-            if run_id != target_run:
+            if run_id is None:
                 return response
             display = await run_in_threadpool(
-                _read_display, database, run_id, entries, pages=section in {"pages", "page", "graph"},
+                _read_display, database, run_id, table, pages=section in {"pages", "page", "graph"},
                 citation_id=item if section == "citation" else None,
             )
         except (BuildError, OSError, ValueError, sqlite3.Error):

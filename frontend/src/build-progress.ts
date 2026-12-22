@@ -846,6 +846,35 @@ export class BuildProgress {
     if (historyViewport) this.historyState.scrollTop = historyViewport.scrollTop
   }
 
+  private findStickyToc(): HTMLElement | null {
+    let ancestor: HTMLElement | null = this.element.parentElement
+    while (ancestor) {
+      const toc = ancestor.querySelector?.<HTMLElement>('.build-run-toc')
+      if (toc) return toc
+      if (ancestor.className?.split(/\s+/).includes('content')) break
+      ancestor = ancestor.parentElement
+    }
+    return typeof document !== 'undefined' && typeof document.querySelector === 'function'
+      ? document.querySelector<HTMLElement>('.build-run-toc')
+      : null
+  }
+
+  private stageLogScrollMargin(): number {
+    const toc = this.findStickyToc()
+    const height = Math.ceil(toc?.getBoundingClientRect?.().height ?? toc?.offsetHeight ?? 0)
+    return Number.isFinite(height) && height > 0 ? Math.max(68, height + 16) : 68
+  }
+
+  private scrollStageLogIntoView(host: HTMLElement): void {
+    const target = host.querySelector<HTMLElement>('.build-log-panel') ?? host
+    if (target.style) target.style.scrollMarginTop = `${this.stageLogScrollMargin()}px`
+    target.scrollIntoView?.({
+      behavior: this.quiet.matches ? 'auto' : 'smooth',
+      block: 'start',
+      inline: 'nearest',
+    })
+  }
+
   private syncStream(state: StreamState, events: Event[], pageSize: number): { total: number; totalPages: number; slice: Event[] } {
     const total = events.length
     const totalPages = Math.max(1, Math.ceil(total / pageSize))
@@ -1204,7 +1233,7 @@ export class BuildProgress {
     const seenAttempts = new Set<number>()
     const badAttempts = new Set<string>()
     const batchCards: BatchCardInfo[] = []
-    let onSelectBatch: (batch: string, attempt: number | null) => void = () => {}
+    let onSelectBatch: (batch: string) => void = () => {}
     const byBatch = new Map<string, Event[]>()
     for (const event of events) {
       if (!event.batch) continue
@@ -1236,7 +1265,7 @@ export class BuildProgress {
         cardBody.append(sources)
       }
       cardBody.append(attemptRows, node('div', 'build-batch-actions',
-        button(`查看本批记录（${attemptEventTotal}）`, () => onSelectBatch(batch, null), 'build-batch-action')))
+        button(`查看本批记录（${attemptEventTotal}）`, () => onSelectBatch(batch), 'build-batch-action')))
       group.append(cardBody)
       const batchInfo: BatchCardInfo = { batch, card: group, events: [], anomalies: 0 }
       batchCards.push(batchInfo)
@@ -1251,8 +1280,7 @@ export class BuildProgress {
         const attemptNum = attempt.number
         attemptRows.append(node('div', 'build-attempt-row',
           node('span', 'build-attempt-meta', node('strong', '', `第 ${attemptNum} 次尝试`), ` · ${stateText} · ${attempt.events.length} 条`,
-            errCount > 0 && node('span', 'build-anomaly-pill', `异常 ${errCount}`)),
-          button('筛选记录', () => onSelectBatch(batch, attemptNum), 'link')))
+            errCount > 0 && node('span', 'build-anomaly-pill', `异常 ${errCount}`))))
         const lastMsg = attempt.events[attempt.events.length - 1]?.message.trim()
         if (lastMsg) {
           const msgEl = node('div', 'build-attempt-msg', lastMsg)
@@ -1306,10 +1334,10 @@ export class BuildProgress {
     const renderLog = () => {
       this.renderStageLog(logHost, stage.name, stage.title, batchCards, other, badAttempts, emptyStageMessage, syncBatchSelection)
     }
-    onSelectBatch = (batch: string, attempt: number | null) => {
+    onSelectBatch = (batch: string) => {
       const state = this.stageLogState(stage.name)
       state.batch = batch
-      state.attempt = attempt
+      state.attempt = null
       state.paused = false
       state.pendingNew = 0
       state.scrollTop = null
@@ -1317,6 +1345,7 @@ export class BuildProgress {
       state.lastMaxSeq = 0
       state.page = 1
       renderLog()
+      this.scrollStageLogIntoView(logHost)
     }
     renderLog()
 

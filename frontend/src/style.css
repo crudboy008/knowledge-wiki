@@ -313,13 +313,32 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
   }
   .knowledge-reader .v2-table-entity .v2-table-head,
   .knowledge-reader .v2-table-entity .v2-table-row {
-    grid-template-columns: minmax(110px, 0.85fr) minmax(280px, 3.6fr) minmax(120px, 1fr) minmax(88px, 0.7fr);
+    grid-template-columns: minmax(96px, 0.85fr) minmax(0, 3.3fr) minmax(96px, 0.95fr) minmax(116px, 1.05fr);
   }
   .knowledge-reader .v2-table-relation .v2-table-head,
   .knowledge-reader .v2-table-relation .v2-table-row {
-    grid-template-columns: minmax(160px, 1.6fr) minmax(150px, 1.25fr) minmax(160px, 1.5fr) minmax(120px, 1fr) minmax(120px, 1.1fr);
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 2.05fr) minmax(0, 1.35fr) minmax(0, 1.05fr) minmax(0, 0.9fr);
+    gap: 12px;
+    padding: 12px 18px;
   }
-  .knowledge-reader .v2-cell { min-width: 0; }
+  .knowledge-reader .v2-table-relation .v2-cell {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .knowledge-reader .v2-table-relation .v2-cell-source {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .knowledge-reader .v2-table-relation .v2-source-btn,
+  .knowledge-reader .v2-table-relation .v2-action-btn {
+    font-size: 14px;
+    line-height: 1.35;
+    padding: 2px 0;
+  }
+  .knowledge-reader .v2-cell { min-width: 0; overflow-wrap: anywhere; }
   .knowledge-reader .v2-cell-metric-name,
   .knowledge-reader .v2-cell-entity-info { display: grid; gap: 4px; }
   .knowledge-reader .v2-cell-link {
@@ -339,8 +358,27 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
   .knowledge-reader .v2-metric-def,
   .knowledge-reader .v2-entity-desc { font-size: 14px; color: #706d66; line-height: 1.45; overflow-wrap: anywhere; }
   .knowledge-reader .v2-metric-value { font-size: 20px; font-weight: 700; color: #1f1e1b; }
-  .knowledge-reader .v2-metric-period,
-  .knowledge-reader .v2-rel-validity { font-size: 15px; color: #64625b; }
+  .knowledge-reader .v2-metric-period { font-size: 15px; color: #64625b; overflow-wrap: anywhere; word-break: break-word; }
+  .knowledge-reader .v2-rel-validity {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    max-width: 100%;
+    font-size: 14px;
+    line-height: 1.4;
+    color: #64625b;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .knowledge-reader .v2-rel-validity-line {
+    display: block;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
   .knowledge-reader .v2-source-btn {
     background: transparent;
     border: 0;
@@ -350,8 +388,17 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
     font-weight: 600;
     cursor: pointer;
     text-align: left;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .knowledge-reader .v2-source-btn:hover { text-decoration: underline; }
+  .knowledge-reader .v2-action-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+  }
   .knowledge-reader .v2-action-btn {
     background: transparent;
     border: 0;
@@ -360,14 +407,40 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
     font-size: 15px;
     font-weight: 700;
     cursor: pointer;
+    text-align: left;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .knowledge-reader .v2-action-btn:hover { text-decoration: underline; }
   .knowledge-reader .v2-muted { color: #8c887f; font-size: 14px; }
-  .knowledge-reader .v2-rel-node { font-size: 15px; font-weight: 600; color: #242320; }
-  .knowledge-reader .v2-rel-cell { display: flex; align-items: center; gap: 6px; }
-  .knowledge-reader .v2-rel-track { flex: 1; min-width: 14px; height: 1.5px; background: #aeaaa1; }
-  .knowledge-reader .v2-rel-arrow { color: #aeaaa1; font-size: 15px; font-weight: 700; line-height: 1; }
+  .knowledge-reader .v2-rel-node {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    font-size: 15px;
+    font-weight: 600;
+    color: #242320;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  /* 关系列保留右箭头并去除装饰线，长关系在本列内完整换行，绝不截断或跨列溢出。 */
+  .knowledge-reader .v2-rel-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .knowledge-reader .v2-rel-arrow { flex: 0 0 auto; color: #aeaaa1; font-size: 15px; font-weight: 700; line-height: 1; }
   .knowledge-reader .v2-rel-pill {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: calc(100% - 20px);
+    height: auto;
     background: #fae9de;
     color: #8c3d23;
     border: 0;
@@ -375,8 +448,11 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
     padding: 5px 10px;
     font-size: 14px;
     font-weight: 600;
-    line-height: 1.3;
-    white-space: nowrap;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    text-align: left;
     cursor: pointer;
   }
   .knowledge-reader .v2-rel-pill:hover { filter: brightness(0.96); }
@@ -384,11 +460,15 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
     display: inline-flex;
     align-items: center;
     padding: 4px 10px;
-    border-radius: 999px;
+    border-radius: 12px;
     font-size: 13px;
     font-weight: 700;
-    line-height: 1.3;
+    line-height: 1.35;
     width: fit-content;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .knowledge-reader .v2-tone-teal { background: #e3f3ef; color: #167365; }
   .knowledge-reader .v2-tone-amber { background: #fae9de; color: #a5492a; }
@@ -459,7 +539,29 @@ button.chip[aria-pressed="true"] { background: var(--accent-soft); border-color:
     border: 1px solid #ece8df;
     border-radius: 8px;
   }
+  .knowledge-reader .v2-issue-filter {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .knowledge-reader .v2-issue-filter .reading-filter-input {
+    flex: 1 1 220px;
+    min-width: 0;
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    font-size: 14px;
+  }
   .v2-citation-dialog { display: grid; gap: 8px; }
+  /* 图谱知识页弹窗：桌面端提供宽裕阅读宽度，不改动站点整体布局。 */
+  dialog:has(.v2-page-dialog) { width: min(820px, 92vw); }
+  .v2-page-dialog { display: grid; gap: 10px; min-width: 0; }
+  .v2-page-dialog-actions { margin-bottom: 0; }
+  .v2-page-dialog-article { min-width: 0; }
+  .v2-page-dialog-article > h1 { font-size: 23px; margin: 2px 0 8px; }
 }
 .knowledge-reader .page-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; }
 .page-row-text { min-width: 0; display: grid; gap: 2px; }

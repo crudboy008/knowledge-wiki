@@ -1,6 +1,25 @@
 import type { PageLink } from './api/contracts'
 import { node } from './dom'
 
+export {
+  WIKI_LINK_RE,
+  WIKI_LINK_START_RE,
+  toHalfwidthAscii,
+  decodeKnowledgeLinkTarget,
+  parseKnowledgeLinkInner,
+  parseKnowledgeLinkMarker,
+  isSafeChineseKnowledgeAlias,
+  createKnowledgePageIndex,
+  resolveKnowledgeLinkDisplay,
+  replaceKnowledgeLinksInText,
+} from './dom'
+export type {
+  KnowledgeLinkDisplayOptions,
+  KnowledgePageEntry,
+  KnowledgePageIndex,
+  KnowledgePageLookupResult,
+} from './dom'
+
 export function pageDescription(page: PageLink) {
   const description = page.description?.trim()
   return description && description !== page.title.trim() ? description : undefined
