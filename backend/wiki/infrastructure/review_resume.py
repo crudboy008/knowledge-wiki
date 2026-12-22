@@ -438,7 +438,9 @@ def review_source(db: sqlite3.Connection, root: Path, run: PreparedRun) -> Resto
         if edits is None:
             raise denied()
         edits = _sealed_candidate(root, state, edits, run.run_id, sealed, pages)
-    initial = {k: i for k, i in issues.items() if i.stage == "extractor"}
+    inherited_base, retained = run.derived_base.start_issues(root.name) if run.derived_base else ({}, frozenset())
+    initial = {k: i for k, i in issues.items()
+               if k not in retained and (i.stage == "extractor" or k in inherited_base)}
     if not initial and joined and frozen is None:
         frozen = []  # 已完成空队列的本地汇合，旧实现没有另记空冻结清单。
     successful = {key for key, event in events.items() if event["batch_state"] == "succeeded"}
@@ -451,7 +453,11 @@ def review_source(db: sqlite3.Connection, root: Path, run: PreparedRun) -> Resto
     start = json.loads(first[0]) if first else {}
     inherited = start["after"] if start.get("operation") == "复用已提交候选" else {}
     for issue in issues.values():
-        if issue.stage == "analyzer" and issue.batch_id not in passed:
+        if issue.id in retained:
+            if issue != inherited_base[issue.id]:
+                raise denied()
+            continue
+        if issue.id not in inherited_base and issue.stage == "analyzer" and issue.batch_id not in passed:
             entry = "issue:" + issue.id
             if (issue.outcome != "still_open" or issue.id in discovered
                     or issue.fragment_id not in batches.get(issue.batch_id, set())

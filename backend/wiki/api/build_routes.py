@@ -42,8 +42,10 @@ def build_router(get_service: Callable[[], BuildService]) -> APIRouter:
     async def accept(request: Request) -> JSONResponse:
         try:
             selection, action_key = await _read_selection(request)
-            run = await get_service().accept(selection, action_key)
-            return JSONResponse(asdict(run), status_code=202)
+            service = get_service()
+            run = await service.accept(selection, action_key)
+            receipt = await service.accept_receipt(run) if selection.operation == "append" or selection.resume_run_id else asdict(run)
+            return JSONResponse(receipt, status_code=202)
         except BuildError as error:
             return _error_response(error)
 

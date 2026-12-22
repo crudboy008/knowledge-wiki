@@ -27,6 +27,7 @@ from .knowledge_store import KnowledgeStore
 from .legacy_delivery import historical_proof
 from .library_repository import require_active_library, run_library
 from .material_files import json_bytes
+from .maintenance import append_metadata, copy_derivation, restore_append
 from .request_journal import active_source, verify_dispatches
 from .review_resume import review_source
 from .interrupted_build import interruption
@@ -264,7 +265,15 @@ def _inspect(
     local_route = retry_ledger.protocol(db, source)
     local = local_route is not None
     info = _empty(source)
+    derivation = append_metadata(db, source)
+    if derivation:
+        info.update(derivation)
     check = "原任务的进度与受理登记"
+
+    def restored_input() -> tuple[Any, PreparedRun]:
+        manifest, raw = store._sources(db, source)
+        restored = restore_append(store, db, library, source, target, manifest, raw) if derivation else None
+        return manifest, restored if restored is not None else prepare(target, raw)
 
     def blocked(reason: str) -> tuple[dict[str, Any], None]:
         info.update(eligible=False, preview_digest=None, reasons=[reason])
@@ -407,9 +416,9 @@ def _inspect(
             if latest or trial_resume:
                 return blocked("请从原提取任务重新预览。")
             check = "原件、分批、规划和提取提交"
-            manifest, raw = store._sources(db, source)
+            manifest, prepared = restored_input()
             early, completed_batches, proof = previous_steps(
-                db, root, replace(prepare(target, raw), interruption=stopped), events,
+                db, root, replace(prepared, interruption=stopped), events,
             )
             reused_count = len(completed_batches)
             early_confirmation = ["extractor", library, source, state.finished_at, proof, evidence]
@@ -433,11 +442,11 @@ def _inspect(
         if info["mode"] != "resolver_restart":
             info["mode"] = "resolver"
         check = "原件、登记摘要或分片清单"
-        manifest, raw = store._sources(db, source)
+        manifest, prepared = restored_input()
         check = "历次续接的来源与同库归属"
         ancestors = _ancestors(store, db, library, source)
         check = "按现行规则重新分片"
-        run = replace(prepare(target, raw), resume_run_id=source, resume_stage="resolver",
+        run = replace(prepared, resume_run_id=source, resume_stage="resolver",
                       resume_ancestors=ancestors, review_origin=handoff, interruption=stopped)
         check = "提取汇合的目录、计划、有效回执、修订链或冻结疑问"
         interrupted = None
@@ -459,8 +468,10 @@ def _inspect(
         saved, _, issues = load_extraction(root, None, run, general_materials=True,
                                            committed=checkpoint.entries if checkpoint else None, local_tools=local_tools)
         if checkpoint:
-            count = checked_count(resolution_groups(issues, frozenset(issues)))
-            goal = len(issues) if saved.resolution_target is None else saved.resolution_target
+            retained = run.derived_base.start_issues(run.run_id)[1] if run.derived_base else frozenset()
+            frozen = frozenset(issues.keys() - retained)
+            count = checked_count(resolution_groups(issues, frozen))
+            goal = len(frozen) if saved.resolution_target is None else saved.resolution_target
             run = replace(run, resume_complete=count >= goal and not saved.resolution_started_issues)
             if run.resume_complete and not recent:
                 info["restart_stages"] = ["analyzer", "organizer"]
@@ -581,7 +592,7 @@ class ResolverResume:
 
     def accept(
         self, selection: BuildSelection, key: str, fingerprint: str, prepare: Prepare,
-        *, expected_run_id: str | None = None,
+        *, expected_run_id: str | None = None, check_append: Callable[[PreparedRun], None] | None = None,
     ) -> tuple[AcceptedBuild, PreparedRun | None]:
         library, source = selection.library_id, selection.resume_run_id
         if not source or not selection.preview_digest:
@@ -624,9 +635,12 @@ class ResolverResume:
                             raise ChainMismatch
                         expected = info.get("extra_rounds", [])
                         retry_ledger.check_authorization(extra_rounds, expected)
+                        if early.derived_base is not None and check_append is not None:
+                            check_append(early)
                         result = self.store._register_prepared(
                             db, early, library, None, legacy_baseline=info.get("_legacy_baseline"),
                         )
+                        copy_derivation(db, source, result.run_id, action, fingerprint)
                         retry_ledger.authorize(db, result.run_id, action, selection.preview_digest, expected)
                         db.execute("INSERT INTO extraction_resumes VALUES(?,?,?,?)",
                                    (source, library, selection.preview_digest, result.run_id))
@@ -669,10 +683,13 @@ class ResolverResume:
                         raise BuildError(409, "STATE_CHANGED", _CONFLICT)
                     expected = info.get("extra_rounds", [])
                     retry_ledger.check_authorization(extra_rounds, expected)
+                    if run.derived_base is not None and check_append is not None:
+                        check_append(run)
                     result = self.store._register_prepared(
                         db, run, library, None, recovery_predecessor=info["successor_run_id"],
                         legacy_baseline=info.get("_legacy_baseline"),
                     )
+                    copy_derivation(db, source, result.run_id, action, fingerprint)
                     retry_ledger.authorize(db, result.run_id, action, selection.preview_digest, expected)
                     db.execute(
                         "INSERT INTO resolver_resumes(run_id,library_id,source_id,predecessor,preview_digest,"

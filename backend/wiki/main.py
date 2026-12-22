@@ -16,6 +16,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .api.build_routes import build_router
 from .api.chat_routes import chat_router
 from .api.library_routes import library_router
+from .api.maintenance_routes import maintenance_router
 from .api.material_routes import catalog_router
 from .api.reading_routes import reading_router
 from .api.trace_routes import trace_router
@@ -171,7 +172,10 @@ def _assemble_app(
             model, destination_digest = model_factory()
             generic_recovery = destination_digest is not None and getattr(model, "destination_digest", None) == destination_digest
             application.state.destination_digest = destination_digest
-            store = KnowledgeStore(data_dir, recovery_destination=destination_digest if generic_recovery else None)
+            store = KnowledgeStore(
+                data_dir, recovery_destination=destination_digest if generic_recovery else None,
+                original_names_table=private_web.audit / "original-names.json" if private_web is not None else None,
+            )
             try:
                 database = store
                 model_ready = model.ready
@@ -287,6 +291,11 @@ def _assemble_app(
             raise HTTPException(status_code=503, detail="构建登记库尚未初始化。")
         return store.list_runs()
 
+    def maintenance_store() -> KnowledgeStore:
+        if store is None:
+            raise HTTPException(status_code=503, detail="知识库维护服务尚未初始化。")
+        return store
+
     def libraries() -> LibraryRepository:
         if store is None:
             raise HTTPException(status_code=503, detail="知识库目录尚未初始化。")
@@ -322,6 +331,7 @@ def _assemble_app(
         application.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1"])
     application.include_router(catalog_router(samples, runs, lambda: registered_archives))
     application.include_router(library_router(libraries))
+    application.include_router(maintenance_router(maintenance_store))
     application.include_router(chat_router(chat_service, check_model))
     application.include_router(build_router(build_service))
     application.include_router(reading_router(reading_service))

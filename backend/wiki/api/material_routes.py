@@ -15,7 +15,7 @@ from ..application.material_intake import AcceptedBuild, MaterialIntake
 from ..domain.materials import BuildError, BuildSelection, RunRecord, SourceInput
 
 _FIELDS = frozenset({"confirmed", "sample_id", "base_run_id", "keep_ids", "files", "version_name", "resume_run_id",
-                     "resume_stage", "preview_digest", "extra_rounds"})
+                     "resume_stage", "preview_digest", "extra_rounds", "operation", "allow_same_name"})
 
 
 def _error_response(error: BuildError) -> JSONResponse:
@@ -61,6 +61,12 @@ async def _selection(form: FormData) -> BuildSelection:
         raise BuildError(403, "ACCESS_DENIED", "请先确认本批资料可以发送至指定模型渠道。")
     if set(form) - _FIELDS:
         raise BuildError(422, "INVALID_INPUT", "表单包含未定义的字段。")
+    operation = _text(form, "operation")
+    same_name = _text(form, "allow_same_name")
+    if operation not in (None, "append") or (
+        same_name is not None and (operation != "append" or same_name not in ("true", "false"))
+    ):
+        raise BuildError(422, "INVALID_INPUT", "操作类型或同名确认字段无效。")
     sample_id = _text(form, "sample_id")
     base_run_id = _text(form, "base_run_id")
     version_name = _text(form, "version_name")
@@ -85,7 +91,8 @@ async def _selection(form: FormData) -> BuildSelection:
             raise BuildError(422, "INVALID_INPUT", "无法读取上传的文件。") from None
     return BuildSelection(True, sample_id, base_run_id, keep_ids, tuple(files), version_name,
                           resume_run_id=_text(form, "resume_run_id"), resume_stage=_text(form, "resume_stage"),
-                          preview_digest=_text(form, "preview_digest"), extra_rounds=tuple(extra_rounds))
+                          preview_digest=_text(form, "preview_digest"), extra_rounds=tuple(extra_rounds),
+                          operation=operation, allow_same_name=same_name == "true")
 
 
 async def _read_selection(request: Request) -> tuple[BuildSelection, str]:
@@ -97,6 +104,8 @@ async def _read_selection(request: Request) -> tuple[BuildSelection, str]:
     except HTTPException:
         raise BuildError(422, "INVALID_INPUT", "无法解析多段表单。") from None
     library_ids = request.headers.getlist("X-Library-Id")
+    if selection.operation == "append" and not library_ids:
+        raise BuildError(422, "INVALID_INPUT", "追加必须明确目标知识库。")
     if selection.resume_stage is not None and not library_ids:
         raise BuildError(422, "INVALID_INPUT", "解疑续接必须明确目标库。")
     if library_ids:

@@ -16,6 +16,7 @@ from ..domain.page_names import WIKI_MARKER, is_deferred_link_name, markup_view,
 from ..domain.wiki_layout import QUESTION_READ_BODY, QUESTION_READ_ENTRY, QUESTION_READ_PAGE, catalog_entries
 from ..domain.plan import validate_plan
 from .material_files import SourceManifest, read_verified
+from .append_base import DerivedBase
 
 _SYSTEM = frozenset({"wiki/_schema.md", "wiki/_index.md", "wiki/SKILL.md", "wiki/escalations.md"})
 _CONTENT = re.compile(r"wiki/(entities|metrics|relations|open_questions)/[a-zA-Z0-9_-]+\.md")
@@ -57,12 +58,23 @@ class PageManifest(_Entry):
     url_marker_version: Annotated[int, Field(ge=2, le=2)] | None = None  # 网址标记版本。旧档没有此字段。
 
 
+class _AppendReport(_Entry):
+    base_run_id: Identifier
+    inherited_doc_ids: tuple[Identifier, ...]
+    new_doc_ids: tuple[Identifier, ...]
+    inherited_unchecked: tuple[UncheckedRange, ...]
+    organizer_available_pages: tuple[Identifier, ...]
+    organizer_read_pages: tuple[Identifier, ...]
+    organizer_written_pages: tuple[Identifier, ...]
+
+
 class _Report(_Entry):
     expected: int  # 全部正文片段数。
     covered: int  # 已完整提取与核查的不同片段数。
     failures: list[str]  # 尚未解决的执行错误。
     issues: list[str]  # 业务疑问及处置摘要。
     checks: list[str]  # 实际执行的检查。
+    append: _AppendReport | None = None
     unchecked: list[UncheckedRange] = Field(default_factory=list)  # 旧报告无此字段，表示无部分核查发布。
 
 
@@ -287,6 +299,7 @@ def validate_pages(
 
 def verify_release(
     root: Path, sources: SourceManifest, batches: bytes, proof: ReleaseEvidence,
+    *, base: DerivedBase | None = None,
 ) -> tuple[UncheckedRange, ...]:
     """用登记过的批次清单复算范围，校验内容与审核时的摘要是否一致。"""
     value = json.loads(batches)
@@ -314,6 +327,15 @@ def verify_release(
     report = _Report.model_validate_json(read_verified(root, "report.json", paths.pop("report.json")))
     if (report.failures or not report.checks or report.expected != len(expected)
             or report.covered != len(checked) or tuple(report.unchecked) != unchecked):
+        raise ValueError("构建报告未通过发布核验。")
+    if base is not None:
+        inherited = tuple(doc.doc_id for doc in base.documents)
+        append = report.append
+        if (append is None or append.base_run_id != base.run_id or append.inherited_doc_ids != inherited
+                or append.new_doc_ids != tuple(doc.doc_id for doc in sources.documents if doc.doc_id not in inherited)
+                or append.inherited_unchecked != base.unchecked):
+            raise ValueError("构建报告的继承范围不一致。")
+    elif report.append is not None:
         raise ValueError("构建报告未通过发布核验。")
     pages = read_verified(root, "pages.json", paths.pop("pages.json"))
     validate_pages(root, sources, pages, paths, publishing=True)

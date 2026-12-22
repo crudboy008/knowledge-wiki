@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from ..domain.build_usage import BuildUsage
-from ..domain.materials import PreparedRun
+from ..domain.materials import PreparedRun, UncheckedRange
 from ..domain.plan import Stage as Stage
 
 
@@ -62,6 +62,17 @@ class GraphRunner(Protocol):
 
 
 @dataclass(frozen=True)
+class AppendEvidence:
+    base_run_id: str
+    inherited_doc_ids: tuple[str, ...]
+    new_doc_ids: tuple[str, ...]
+    inherited_unchecked: tuple[UncheckedRange, ...]
+    organizer_available_pages: tuple[str, ...] = ()
+    organizer_read_pages: tuple[str, ...] = ()
+    organizer_written_pages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class CandidateAudit:
     extracted: frozenset[str]  # 提取已完整处理的不同正文片段编号。
     checked: frozenset[str]  # 核查已复核的不同正文片段编号。
@@ -70,6 +81,7 @@ class CandidateAudit:
     failures: tuple[str, ...]  # 未通过的产物校验，不含仍待补材料的业务疑问。
     pages: bytes  # 页清单的 UTF-8 编码内容，未生成时为空字节串。
     digests: dict[str, str]  # 已回读的知识文件，键为含 wiki/ 前缀的相对路径，值为 SHA-256。
+    append: AppendEvidence | None = None
 
 
 class CandidateWorker(StageWorker, Protocol):

@@ -124,7 +124,10 @@ def preparation_bytes(run: PreparedRun) -> tuple[bytes, bytes]:
         ))
     manifest = SourceManifest(run_id=run.run_id, confirmed=True, documents=tuple(entries))
     sources = json_bytes(manifest.model_dump(mode="json"))
-    batches = json_bytes({"run_id": run.run_id, "batches": [asdict(batch) for batch in run.batches]})
+    batch_data = {"run_id": run.run_id, "batches": [asdict(batch) for batch in run.batches]}
+    if run.inherited_batches:
+        batch_data["inherited_batches"] = [asdict(batch) for batch in run.inherited_batches]
+    batches = json_bytes(batch_data)
     return sources, batches
 
 

@@ -146,7 +146,8 @@ class VersionReader:
             if not isinstance(data, dict) or data.get("run_id") != run_id:
                 raise unavailable()
             grouped: dict[str, list[Fragment]] = {}
-            for batch in _BATCHES.validate_python(data.get("batches")):
+            for batch in (*_BATCHES.validate_python(data.get("inherited_batches", [])),
+                          *_BATCHES.validate_python(data.get("batches"))):
                 for fragment in batch.fragments:
                     grouped.setdefault(fragment.doc_id, []).append(fragment)
             return tuple(

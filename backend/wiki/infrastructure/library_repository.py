@@ -22,6 +22,8 @@ class Library:
     run_ids: tuple[str, ...]  # 本库所有构建，按创建时间由新到旧。
     evaluation: bool  # 是否存在可按实际版本核对的既有评测登记。
     evaluation_run_id: str | None  # 原始评测档案对应的已发布版本编号，未匹配时为空。
+    candidate_run_ids: tuple[str, ...] = ()  # 已完成且尚未启用的追加候选。
+    discarded_run_ids: tuple[str, ...] = ()  # 已人工放弃的追加候选。
 
 
 def _row(connection: sqlite3.Connection, library_id: str) -> sqlite3.Row:
@@ -68,9 +70,15 @@ def _library(connection: sqlite3.Connection, row: sqlite3.Row) -> Library:
         "ORDER BY published_at, evaluated.run_id LIMIT 1",
         (row["library_id"],),
     ).fetchone()
+    derived = dict(connection.execute(
+        "SELECT run_id,disposition FROM run_derivations JOIN wiki_versions USING(run_id) WHERE library_id=?",
+        (row["library_id"],),
+    ))
     return Library(row["library_id"], row["name"], row["description"], bool(row["favorite"]),
                    bool(row["archived"]), row["current_run_id"], run_ids, evaluation is not None,
-                   evaluation["run_id"] if evaluation is not None else None)
+                   evaluation["run_id"] if evaluation is not None else None,
+                   tuple(r for r in run_ids if derived.get(r) == "candidate"),
+                   tuple(r for r in run_ids if derived.get(r) == "discarded"))
 
 
 def _name_key(connection: sqlite3.Connection, name: str, library_id: str) -> str:
@@ -110,6 +118,9 @@ class LibraryRepository:
                 "AND status IN ('queued','running')", (library_id,),
             ).fetchone():
                 raise BuildError(409, "BUSY", "有构建正在执行，结束后才能下架。")
+            expected = "expected_current_run_id" in changes
+            if expected and changes["expected_current_run_id"] != row["current_run_id"]:
+                raise BuildError(409, "STATE_CHANGED", "当前版本已变化，请刷新后重新选择。")
             if current != row["current_run_id"]:
                 _active(archived)
                 if current is None:
@@ -118,6 +129,9 @@ class LibraryRepository:
                     raise BuildError(409, "STATE_CHANGED", "当前版本必须属于本知识库。")
                 if self._store.find_run(connection, current).status != "ready":
                     raise BuildError(409, "RUN_NOT_READY", "只有已发布版本可以设为当前。")
+                from .maintenance import activate
+                assert isinstance(current, str)
+                activate(self._store, connection, library_id, current, row["current_run_id"], expected=expected)
             key = _name_key(connection, name, library_id)
             connection.execute(
                 "UPDATE libraries SET name=?,name_key=?,description=?,favorite=?,archived=?,current_run_id=? "

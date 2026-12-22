@@ -22,6 +22,7 @@ from ..domain.materials import BuildError, PreparedRun, RunRecord, digest, doc_s
 from ..runtime.archive import ArchiveFailure, RESTRICTED_EVENT, RoundStart, current_request
 from ..runtime.protocol import ModelReply
 from . import candidate_journal, request_journal, retry_ledger
+from .maintenance import append_metadata
 from .knowledge_store import KnowledgeStore, mark_preflight_failure, now, unavailable
 from .library_repository import require_active_run
 from .build_records import LocalRecords
@@ -381,7 +382,7 @@ class BuildRepository:
             rows = history_rows(connection, run_id)
             catalog = resume_catalog(connection) if progress_only else None
             detail: dict[str, object] = {
-                "run": asdict(run), "documents": documents, "plan": self._optional_json(root, "plan.json"),
+                "run": {**asdict(run), **(append_metadata(connection, run_id) or {})}, "documents": documents, "plan": self._optional_json(root, "plan.json"),
                 "report": self._optional_json(root, "report.json"), "events": events, "last_seq": last_seq,
                 "usage": None if usage is None else usage.model_dump(mode="json"),
             }

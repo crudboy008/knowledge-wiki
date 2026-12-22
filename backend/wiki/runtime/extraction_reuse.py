@@ -117,7 +117,7 @@ def _page(text: str, system: dict[str, PageSnapshot], name: str) -> PageSnapshot
         info = page_info(base, lines)
     except PageTextError as failure:
         raise ValueError("档案页首与候选路径不一致。") from failure
-    if key in system and lines[:len(header(base))] == header(base):
+    if key in system and (lines == system[key].lines or lines[:len(header(base))] == header(base)):
         info = base  # 旧系统页可能曾以固定标题生成用途，保留旧快照元数据。
     _require(name == "wiki/" + path_for(info, source).as_posix())
     return PageSnapshot(info, lines, () if info.category == "schema" else references(lines), source)
@@ -236,6 +236,9 @@ def load_extraction(
     evidence = {c.cid: d.doc_id for d in run.documents for c in d.citations}
     plan = validate_plan(read_bytes(root / "plan.json").decode(), tuple(batches))
     system = initial_pages(general_materials=general_materials)
+    inherited, retained = run.derived_base.start_issues(run.run_id) if run.derived_base else ({}, frozenset())
+    if run.derived_base:
+        system.update({page.info.id: page for page in run.derived_base.pages if page.info.id != "_schema"})
     pages: dict[str, PageSnapshot] = {}
     revisions: dict[str, int] = {}
     has_local_proof = local_tools is not None and local_candidate is not None
@@ -268,7 +271,7 @@ def load_extraction(
 
         replay = ResolutionReplay(run)
     verified_issues: dict[str, Issue] = {}
-    issues: dict[str, Issue] = {}
+    issues: dict[str, Issue] = inherited.copy()
     discoveries: dict[str, tuple[str, int]] = {}  # 本次新建草稿的归集回执，旧档或继承项不在此列。
     touched: dict[str, list[str]] = {name: [] for name in batches}
     hashes: dict[str, str] = {}
@@ -295,11 +298,11 @@ def load_extraction(
 
     def restore_resolution_scope(data: dict[str, Any]) -> None:
         nonlocal resolution_started, resolution_target
-        _require(not resolution_started and data["issue_ids"] == sorted(issues))
+        _require(not resolution_started and data["issue_ids"] == sorted(issues.keys() - retained))
         resolution_started = True
         if "target" in data:
             target = data["target"]
-            _require(type(target) is int and target == min(RESOLUTION_LIMIT, len(issues)))
+            _require(type(target) is int and target == min(RESOLUTION_LIMIT, len(issues.keys() - retained)))
             carried = data.get("started_issue_ids", [])
             _require(isinstance(carried, list) and all(isinstance(key, str) for key in carried)
                      and len(carried) == len(set(carried)) and set(carried) <= issues.keys())
@@ -320,6 +323,7 @@ def load_extraction(
         issues[issue_id] = Issue(issue_id, run.run_id, args.fragment_id, doc, owner, "extractor",
                                  question, tuple(args.citations), args.needed)
 
+    seed_logged = False
     for row in _rows(root, "records/trace.jsonl"):
         kind, data = row["kind"], row["data"]
         batch, attempt = data.get("batch"), data.get("attempt")
@@ -331,7 +335,8 @@ def load_extraction(
             prior = data.get("resume_run_id")
             if resolving:
                 _require(data.get("confirmed") is True and data.get("resume_stage") in (None, "extractor")
-                         and not data.get("base_run_id") and not data.get("keep_ids"))
+                         and data.get("base_run_id") in (None, run.derived_base.run_id if run.derived_base else None)
+                         and not data.get("keep_ids"))
             continue
         if resolving:
             _require(kind != "受限记录缺口")
@@ -443,7 +448,15 @@ def load_extraction(
                 terminal = data["status"]
                 resolution = 5
             continue
-        if kind == "规划通过":
+        if kind == "继承边界":
+            base = run.derived_base
+            _require(base is not None and not seed_logged and prior is None
+                     and data["base_run_id"] == base.run_id
+                     and data["documents"] == [doc.doc_id for doc in base.documents]
+                     and data["issue_ids"] == sorted(inherited) and data["retained"] == sorted(retained))
+            _require(all(pages.get(key) == page for key, page in system.items() if key != "_schema"))
+            seed_logged = True
+        elif kind == "规划通过":
             _require(not confirmed_plan and data["plan"] == plan.as_payload())
             if resolving or prior is not None:
                 _require(data.get("source") == prior)
@@ -537,6 +550,7 @@ def load_extraction(
         elif kind == "构建终态":
             terminal = data["status"]
 
+    _require(not run.derived_base or seed_logged or prior is not None)
     _require(all(succeeded.get(owner) == number for owner, number in discoveries.values()))
     crashed = bool(run.interruption)
     if crashed:
@@ -551,7 +565,7 @@ def load_extraction(
         _require(crashed and not resolving and run.resume_stage == "extractor")
     _require((resolving or crashed and not audit or audit["snapshot"] == hashes) and system.keys() <= pages.keys()
              and recognized_schema(pages["_schema"], system["_schema"]))
-    frozen = frozenset(issues) if resolving else frozenset()
+    frozen = frozenset(issues.keys() - retained) if resolving else frozenset()
     effective_target = len(frozen) if resolution_target is None else resolution_target
     if committed is not None:
         from .knowledge_pages import unlocatable_resolutions
@@ -573,7 +587,9 @@ def load_extraction(
             ))
             if key in submissions:
                 _require(submissions[key] == item.payload())
-            if item.outcome != "still_open":
+            if key in retained:
+                _require(replace(item, version_id=run.run_id) == inherited[key])
+            elif item.outcome != "still_open":
                 _require(bool(item.reason and item.resolution_calls and item.resolution_trace))
                 if item.outcome == "unresolvable":
                     _require(bool(item.resolution_needed))

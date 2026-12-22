@@ -1,5 +1,9 @@
 """版本内资料、证据行段与待处理批次。"""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -15,6 +19,10 @@ class BuildError(Exception):
         self.status = status  # HTTP 状态码。
         self.code = code  # 接口稳定错误码。
         self.items = items  # 字段或资料的问题说明，可为空。
+
+
+if TYPE_CHECKING:
+    from ..infrastructure.append_base import DerivedBase
 
 
 @dataclass(frozen=True)
@@ -86,6 +94,8 @@ class BuildSelection:
     resume_stage: str | None = None  # 专用网页显式请求的续接阶段，缺省沿用提取续接。
     preview_digest: str | None = None  # 用户本次确认的预览摘要，不能作为授权。
     extra_rounds: tuple[str, ...] = ()  # 明确同意新增一次发送的逻辑轮次摘要。
+    operation: str | None = None  # 同库追加的显式操作。
+    allow_same_name: bool = False  # 确认同名原件分别登记。
 
 
 @dataclass(frozen=True)
@@ -149,6 +159,9 @@ class PreparedRun:
     resume_segment: str = ""  # 已核实的最近执行段，空值表示只复用原任务。
     segment_stamp: str = ""  # 执行段候选、冻结清单和核查覆盖的联合摘要。
     resumed_checks: tuple[str, ...] = ()  # 原计划中可按批本地复核的核查批次。
+
+    derived_base: DerivedBase | None = None  # 已验证的在用基版。
+    inherited_batches: tuple[Batch, ...] = ()  # 只供查证，排除在执行批次之外。
 
     def planning_batches(self) -> list[dict[str, str | int]]:
         """为规划角色提供清单摘要，无资料正文。"""

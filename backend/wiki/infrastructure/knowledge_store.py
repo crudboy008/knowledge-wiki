@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -17,8 +17,10 @@ from ..domain.materials import (
     DEFAULT_LIBRARY_ID, BuildError, PreparedRun, RunRecord, SourceInput, UncheckedRange, digest, doc_summary,
 )
 from .library_repository import require_active_library, require_active_run, run_library
+from .append_base import DerivedBase, load_append_base, restore_original_names
+from .maintenance import append_metadata, require_base, require_chat_version, require_derivation_inputs
 from . import retry_ledger
-from .candidate_journal import verify_candidate
+from .candidate_journal import replay, verify_candidate
 from .request_journal import active_source, denied, require_clear, verify_dispatches
 from .resume_history import resume_catalog, resume_paths
 from .page_manifest import verify_release
@@ -101,8 +103,9 @@ class KnowledgeStore:
     """单进程复用一条业务连接，写事务在同一把锁下串行执行。"""
 
     def __init__(self, data_dir: Path, *, audit: Path | None = None,
-                 recovery_destination: str | None = None) -> None:
+                 recovery_destination: str | None = None, original_names_table: Path | None = None) -> None:
         self.recovery_destination = recovery_destination
+        self.original_names_table = original_names_table
         self.audit = audit  # 专用网页注入的本机回执目录，普通入口为空。
         self.data_dir = data_dir.resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -128,6 +131,7 @@ class KnowledgeStore:
                 raise RuntimeError("SQLite 业务连接未启用外键检查。")
             connection.executescript((_SCHEMAS / "knowledge_schema.sql").read_text(encoding="utf-8"))
             connection.executescript((_SCHEMAS / "conversation_schema.sql").read_text(encoding="utf-8"))
+            connection.executescript((_SCHEMAS / "maintenance.sql").read_text(encoding="utf-8"))
             self._recover()
         except BaseException:
             self.close()
@@ -301,6 +305,81 @@ class KnowledgeStore:
         with self._lock:
             require_active_library(self._connection, library_id)
 
+    def derivation(self, run_id: str) -> dict[str, object] | None:
+        with self._lock:
+            return append_metadata(self._connection, run_id)
+
+    def derived_base(self, connection: sqlite3.Connection, run_id: str) -> DerivedBase:
+        manifest, sources = self.published_sources(connection, run_id)
+        digests = dict(connection.execute(
+            "SELECT relative_path,sha256 FROM published_files WHERE run_id=?", (run_id,),
+        ))
+        digests["batches.json"] = connection.execute(
+            "SELECT batches_sha256 FROM run_packages WHERE run_id=?", (run_id,),
+        ).fetchone()[0]
+        base = load_append_base(self.path(run_id), manifest, sources, digests)
+        if base.issues:
+            from ..runtime.operation_journal import unpack
+            _, stored, _, _ = unpack(replay(connection, run_id).entries)
+            declared = {item.id for item in base.issues}
+            if stored and (stored.keys() != declared or any(item.version_id != run_id for item in stored.values())):
+                raise ValueError("基础版的疑问视图与有效提交不一致。")
+            if stored:
+                # 正文可见状态和有效处置仍由发布视图确认。日志补回真实的查读与调用号。
+                base = replace(base, issues=tuple(
+                    replace(item, resolution_calls=stored[item.id].resolution_calls,
+                            resolution_facts=stored[item.id].resolution_facts)
+                    for item in base.issues
+                ))
+        return restore_original_names(base, self.original_names_table)
+
+    def reserve_append(
+        self, version_name: str | None, prepare: Callable[[DerivedBase], PreparedRun],
+        *, library_id: str, base_run_id: str, action_key: str, fingerprint: str,
+    ) -> tuple[RunRecord, PreparedRun | None]:
+        try:
+            with self.transaction() as db:
+                require_active_library(db, library_id)
+                action_key = "append:" + digest(action_key.encode())
+                previous = db.execute(
+                    "SELECT run_id,fingerprint FROM run_derivations WHERE library_id=? AND action_key=?",
+                    (library_id, action_key),
+                ).fetchone()
+                if previous is not None:
+                    if previous["fingerprint"] != fingerprint:
+                        raise BuildError(409, "KEY_CONFLICT", "该动作去重键已经用于其他内容。")
+                    return self.find_run(db, previous["run_id"]), None
+                require_base(db, library_id, base_run_id)
+                if db.execute("SELECT 1 FROM runs WHERE status IN ('queued','running')").fetchone():
+                    raise BuildError(409, "BUSY", "已有构建占用执行名额。")
+                try:
+                    base = self.derived_base(db, base_run_id)
+                except (BuildError, OSError, ValueError) as error:
+                    raise BuildError(409, "BASE_UNAVAILABLE", "无法核实基版资料，未受理追加。") from error
+                last = db.execute(
+                    "SELECT MAX(CAST(substr(doc_id,2) AS INTEGER)) FROM documents "
+                    "JOIN library_run_index USING(run_id) WHERE library_id=?", (library_id,),
+                ).fetchone()[0]
+                # 已受理但未写入 documents 的中断任务仍占用其已分配编号。
+                reserved = db.execute(
+                    "SELECT MAX(CAST(substr(json_extract(item.value,'$[0]'),2) AS INTEGER)) "
+                    "FROM run_derivations, json_each(selection) AS item WHERE library_id=?", (library_id,),
+                ).fetchone()[0]
+                prepared = prepare(replace(base, next_doc_number=max(last or 0, reserved or 0) + 1))
+                run = self._register_prepared(db, prepared, library_id, version_name)
+                new = prepared.documents[len(base.documents):]
+                db.execute(
+                    "INSERT INTO run_derivations(run_id,library_id,base_run_id,origin_run_id,action_key,"
+                    "fingerprint,inherited_count,new_count,selection) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (run.run_id, library_id, base_run_id, run.run_id, action_key, fingerprint,
+                     len(base.documents), len(new),
+                     json.dumps([(doc.doc_id, doc.source.display_name, digest(doc.source.zh_bytes)) for doc in new],
+                                ensure_ascii=False)),
+                )
+                return run, prepared
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise BuildError(500, "STORAGE_ERROR", "无法准备追加版本，请核对任务列表。") from error
+
     def reserve(
         self, run_id: str, version_name: str | None,
         prepare: Callable[[Callable[[str], dict[str, SourceInput]]], PreparedRun],
@@ -323,12 +402,15 @@ class KnowledgeStore:
                         if connection.execute("SELECT 1 FROM extraction_resumes WHERE source_id=?",
                                               (base_run_id,)).fetchone():
                             raise denied()
+                        if append_metadata(connection, base_run_id) is not None:
+                            raise BuildError(409, "STATE_CHANGED", "追加续接必须先核对原任务的恢复预览。")
                         active_source(connection, base_run_id)
                         if verify_dispatches(connection, base_run_id, self.path(base_run_id), self.audit, apply=True) is None:
                             raise denied()
                         require_clear(connection, base_run_id)
                         manifest, sources = self._sources(connection, base_run_id)
                     else:
+                        require_chat_version(connection, base_run_id)
                         manifest, sources = self.published_sources(connection, base_run_id)
                     return {entry.doc_id: source for entry, source in zip(manifest.documents, sources, strict=True)}
 
@@ -468,7 +550,10 @@ class KnowledgeStore:
                 content = read_verified(self.data_dir, f"runs/{run_id}/{relative}", expected)
                 if relative == "report.json" and run_id not in self._unchecked:
                     report = json.loads(content)
-                    self._unchecked[run_id] = tuple(UncheckedRange(**part) for part in report.get("unchecked", []))
+                    self._unchecked[run_id] = tuple(
+                        UncheckedRange(**part)
+                        for part in (*report.get("append", {}).get("inherited_unchecked", []), *report.get("unchecked", []))
+                    )
                 if retained is not None and retain_file is not None and retain_file(relative):
                     retained[relative] = content
         except (OSError, ValueError):
@@ -516,11 +601,19 @@ class KnowledgeStore:
             require_clear(connection, run_id)
             retry_ledger.require_complete(connection, run_id)
             manifest, _ = self._sources(connection, run_id)
+            derived = append_metadata(connection, run_id)
             row = connection.execute("SELECT batches_sha256 FROM run_packages WHERE run_id=?", (run_id,)).fetchone()
             try:
                 root = self.path(run_id)
                 verify_candidate(connection, run_id, proof.digests)
-                unchecked = verify_release(root, manifest, read_verified(root, "batches.json", row[0]), proof)
+                batches = read_verified(root, "batches.json", row[0])
+                base = None
+                if derived is not None:
+                    base = self.derived_base(connection, derived["base_run_id"])
+                    require_derivation_inputs(connection, manifest, batches, base)
+                unchecked = verify_release(root, manifest, batches, proof, base=base)
+                if base:
+                    unchecked = (*base.unchecked, *unchecked)
                 records = [(run_id, path, expected) for path, expected in proof.digests.items()]
             except OSError:
                 raise unavailable() from None
@@ -534,9 +627,10 @@ class KnowledgeStore:
             if row is None:
                 raise BuildError(409, "STATE_CHANGED", "构建状态已经改变，无法提交发布。")
             self._register_keys(connection, run_id)
-            connection.execute(
-                "UPDATE libraries SET current_run_id=? WHERE library_id=? AND current_run_id IS NULL",
-                (run_id, run_library(connection, run_id)),
-            )
+            if derived is None:
+                connection.execute(
+                    "UPDATE libraries SET current_run_id=? WHERE library_id=? AND current_run_id IS NULL",
+                    (run_id, run_library(connection, run_id)),
+                )
             self._unchecked[run_id] = unchecked
             return _run_record(row, unchecked)

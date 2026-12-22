@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import PurePath
 from threading import RLock
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
 from ..domain.materials import (
@@ -15,6 +15,9 @@ from ..domain.materials import (
 from ..domain.preparation import (
     DEFAULT_FRAGMENT_CHARS, INPUT_SUFFIXES, prepare_batches, prepare_document,
 )
+
+if TYPE_CHECKING:
+    from ..infrastructure.append_base import DerivedBase
 
 SourceLookup = Callable[[str], dict[str, SourceInput]]  # 在同一受理事务内读取旧版资料。
 
@@ -26,6 +29,13 @@ class IntakeRepository(Protocol):
         self, run_id: str, version_name: str | None, prepare: Callable[[SourceLookup], PreparedRun],
         *, library_id: str, resume_run_id: str | None = None,
     ) -> tuple[RunRecord, PreparedRun]: ...
+
+    def reserve_append(
+        self, version_name: str | None, prepare: Callable[["DerivedBase"], PreparedRun],
+        *, library_id: str, base_run_id: str, action_key: str, fingerprint: str,
+    ) -> tuple[RunRecord, PreparedRun | None]: ...
+
+    def derivation(self, run_id: str) -> dict[str, object] | None: ...
 
     def require_active_library(self, library_id: str) -> None: ...
 
@@ -46,7 +56,7 @@ class ResumePort(Protocol):
 
     def accept(self, selection: BuildSelection, key: str, fingerprint: str,
                prepare: Callable[[str, tuple[SourceInput, ...]], PreparedRun],
-               *, expected_run_id: str | None = None,
+               *, expected_run_id: str | None = None, check_append: Callable[[PreparedRun], None] | None = None,
                ) -> tuple[AcceptedBuild, PreparedRun | None]: ...
 
 
@@ -85,6 +95,8 @@ class MaterialIntake:
             "keep_ids": selection.keep_ids, "version_name": selection.version_name,
             "files": [(item.display_name, digest(item.zh_bytes)) for item in selection.files],
         }
+        if selection.operation == "append":
+            fields.update(operation="append", allow_same_name=selection.allow_same_name)
         # 旧动作的空授权沿用原摘要。新增授权按集合核对，多值字段换序仍是同一动作。
         if selection.extra_rounds:
             fields["extra_rounds"] = sorted(selection.extra_rounds)
@@ -117,11 +129,11 @@ class MaterialIntake:
             raise BuildError(422, "INVALID_INPUT", "保留资料编号不属于所选旧版。")
         return tuple(indexed[key] for key in keep) + files
 
-    def _prepare(self, run_id: str, sources: tuple[SourceInput, ...], *, local: bool = False) -> PreparedRun:
+    def _prepare(self, run_id: str, sources: tuple[SourceInput, ...], *, local: bool = False, first_doc: int = 1) -> PreparedRun:
         documents: list[PreparedDocument] = []
         errors: list[str] = []
         unsupported = False
-        for index, source in enumerate(sources, 1):
+        for index, source in enumerate(sources, first_doc):
             try:
                 documents.append(prepare_document(f"d{index:04d}", source, batch_chars=self._batch_chars))
             except ValueError as error:
@@ -143,6 +155,19 @@ class MaterialIntake:
         except ValueError as error:
             raise BuildError(422, "INVALID_INPUT", "所选资料无法按预算定位和分批。", (str(error),)) from None
 
+    def _append(self, run_id: str, selection: BuildSelection, base: "DerivedBase") -> PreparedRun:
+        from .append_intake import prepare_append
+
+        candidate = prepare_append(
+            selection, base, lambda first: self._prepare(run_id, selection.files, local=True, first_doc=first),
+        )
+        try:
+            if self._check_manifest is not None:
+                self._check_manifest(candidate)
+        except ValueError as error:
+            raise BuildError(422, "INVALID_INPUT", "新件无法按预算定位和分批。", (str(error),)) from None
+        return candidate
+
     def _local(self, run_id: str, sources: tuple[SourceInput, ...]) -> PreparedRun:
         return self._prepare(run_id, sources, local=True)
 
@@ -156,6 +181,16 @@ class MaterialIntake:
             raise BuildError(403, "ACCESS_DENIED", "请先确认本批资料可以发送至指定模型渠道。")
         if not action_key.strip():
             raise BuildError(422, "INVALID_INPUT", "构建请求缺少动作去重键。")
+        append = selection.operation == "append"
+        if selection.operation not in (None, "append") or selection.allow_same_name and not append:
+            raise BuildError(422, "INVALID_INPUT", "操作类型或同名确认字段无效。")
+        if append and (
+            not selection.base_run_id or not selection.base_run_id.strip() or selection.sample_id is not None
+            or selection.keep_ids is not None or selection.resume_run_id is not None
+            or selection.resume_stage is not None or selection.preview_digest is not None or selection.extra_rounds
+            or not selection.files or selection.version_name is not None and not selection.version_name.strip()
+        ):
+            raise BuildError(422, "INVALID_INPUT", "追加必须指定当前基版和本轮至少一份新原件。")
         resume = selection.resume_run_id
         if resume is not None and (
             not self._allow_resume or not re.fullmatch(r"r-[0-9a-f]{32}", resume) or selection.files or selection.sample_id is not None
@@ -185,6 +220,17 @@ class MaterialIntake:
                 if not resolving:
                     self.store.require_active_library(selection.library_id)
                     return AcceptedBuild(prior[1], False)
+            if append:
+                assert selection.base_run_id is not None
+                run, prepared = self.store.reserve_append(
+                    selection.version_name, lambda base: self._append(run_id, selection, base),
+                    library_id=selection.library_id, base_run_id=selection.base_run_id,
+                    action_key=action_key, fingerprint=fingerprint,
+                )
+                self._accepted[action_key] = (fingerprint, run)
+                if prepared is not None:
+                    self._pending[run.run_id] = prepared
+                return AcceptedBuild(run, prepared is not None)
             if resolving and self._resolver_resume is not None:
                 def checked(target: str, raw: tuple[SourceInput, ...]) -> PreparedRun:
                     candidate = replace(self._local(target, raw), resume_run_id=resume, resume_stage=selection.resume_stage)
@@ -195,7 +241,7 @@ class MaterialIntake:
                 # 解疑重放也核实持久登记。缓存只能用于比对和返回原快照。
                 accepted, restored = self._resolver_resume.accept(
                     selection, action_key, fingerprint, checked,
-                    expected_run_id=prior[1].run_id if prior else None,
+                    expected_run_id=prior[1].run_id if prior else None, check_append=self._check_manifest,
                 )
                 if prior:
                     return AcceptedBuild(prior[1], False)

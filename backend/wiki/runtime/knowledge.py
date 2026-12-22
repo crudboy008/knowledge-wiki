@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..infrastructure.review_resume import RestoredReview
 
-from ..application.build_ports import CandidateAudit, EventSink, Progress, Stage, StageTask
+from ..application.build_ports import AppendEvidence, CandidateAudit, EventSink, Progress, Stage, StageTask
 from ..application.build_records import record
 from ..domain.materials import PreparedRun, digest
 from ..model_route import BANK_EVAL
@@ -347,6 +347,9 @@ class KnowledgeWorker:
         self._pages: dict[str, PageSnapshot] = {}  # 已写盘并回读的候选快照。
         self._serialized_pages: dict[str, _SerializedPage] = {}  # 只保留各页当前提交，不累积历史修订。
         self._issues: dict[str, Issue] = {}  # 成功合入的疑问，按发现次序保存。
+        self._inherited_issues, self._inherited_resolved = (
+            run.derived_base.start_issues(run.run_id) if run.derived_base else ({}, frozenset())
+        )
         self._new_discoveries: set[str] = set()  # 仅本轮草稿首次登记的编号，排除继承条目和既有处置。
         self._selected: frozenset[str] = frozenset()  # 集中解疑实际选中的疑问编号。
         self._resolved_counts: tuple[int, int, int] = (0, 0, 0)  # 集中解疑结束时三类处置数量。
@@ -358,6 +361,8 @@ class KnowledgeWorker:
         self._resolver_frozen: frozenset[str] = frozenset()  # 解疑阶段开始时的完整逐号对账范围。
         self._organizer_started = False  # 整理不重复进入。
         self._before_organizing: dict[str, PageSnapshot] = {}  # 整理开始时的不可变快照，供拆分查证。
+        self._organizer_read: set[str] = set()
+        self._organizer_written: set[str] = set()
         self._organized = False  # 整理已通过工具及文件核验。
         self._organizer_handoff: OrganizerHandoff | None = None  # 仅同一任务的中断整理可消耗一次此交接。
         self._extracted: set[str] = set()  # 成功完整提取的不同正文片段编号。
@@ -375,7 +380,7 @@ class KnowledgeWorker:
                 or draft_root.is_relative_to(self._raw_root)):
             raise RuntimeFailure("FORBIDDEN")
         self._drafts = QuestionDraftFiles(draft_root, tuple(self._issue_sources.values()))
-        self._expected = frozenset(part.id for doc in self._documents for part in doc.fragments)
+        self._expected = frozenset(part for parts in self._batches.values() for part in parts)
         self.saved: SavedExtraction | None = None  # 当前任务核验通过的提取快照。
         self.review_overlay: RestoredReview | None = None  # 只由服务端受理时核准。
         self.resume_committed: dict[str, str] | None = None  # 当前事务核实的原段逐题提交副本。
@@ -410,7 +415,7 @@ class KnowledgeWorker:
             {"id": issue.id, "batch": issue.batch_id, "arguments": {
                 "fragment_id": issue.fragment_id, "question": issue.question,
                 "citations": list(issue.citations), "needed": issue.needed,
-            }} for issue in issues.values()
+            }} for issue in issues.values() if issue.id not in self._inherited_issues
         ])
         self.saved = saved
         return saved
@@ -488,10 +493,14 @@ class KnowledgeWorker:
         fragments: defaultdict[str, list[Fragment]] = defaultdict(list)
         identifiers: set[str] = set()
         assigned_citations: set[str] = set()
-        for batch in self._run.batches:
-            if not IDENTIFIER.fullmatch(batch.batch_id) or batch.batch_id in self._batches or not batch.fragments:
+        batch_ids: set[str] = set()
+        active_batches = {batch.batch_id for batch in self._run.batches}
+        for batch in (*self._run.inherited_batches, *self._run.batches):
+            if not IDENTIFIER.fullmatch(batch.batch_id) or batch.batch_id in batch_ids or not batch.fragments:
                 raise RuntimeFailure("INVALID_RESULT")
-            self._batches[batch.batch_id] = frozenset(part.fragment_id for part in batch.fragments)
+            batch_ids.add(batch.batch_id)
+            if batch.batch_id in active_batches:
+                self._batches[batch.batch_id] = frozenset(part.fragment_id for part in batch.fragments)
             for part in batch.fragments:
                 span = Span(part.start, part.end)
                 context = tuple(Span(*position) for position in part.context)
@@ -604,6 +613,12 @@ class KnowledgeWorker:
         for label, value in replacements.items():
             instruction = instruction.replace("{" + label + "}", value)
         task: dict[str, object] = {"任务": instruction, "知识库目录": "wiki/"}
+        if base := self._run.derived_base:
+            task["维护范围"] = {
+                "基版": base.run_id, "继承原件": [doc.doc_id for doc in base.documents],
+                "本轮新增原件": [doc.doc_id for doc in self._run.documents[len(base.documents):]],
+                "说明": "继承原件供查证。提取与核查只交付本轮新件，集中解疑和整理覆盖整个候选。",
+            }
         if stage.batch is not None or stage.agent == "resolver":
             task["原文目录"] = directory
         if stage.agent == "resolver":
@@ -689,6 +704,8 @@ class KnowledgeWorker:
         following = _candidate_file_bytes(serialized)
         if len(following) != len(next_pages):
             raise RuntimeFailure("INVALID_RESULT")
+        if ("organizer", None) in self._active and call_id is not None:
+            self._organizer_written.update(key for key in changes if self._pages.get(key) != next_pages.get(key))
         group = stage_operation(self._pages, self._issues, next_pages, next_issues, self._revisions,
                                 self._issue_revisions, operation, call_id, reads, evidence)
         action = current_action.get()
@@ -829,6 +846,14 @@ class KnowledgeWorker:
             self._extracted.update(expected)
             return
         self._check_raw()
+        if not self._pages and self._run.derived_base is not None:
+            base = self._run.derived_base
+            starting = {page.info.id: page for page in base.pages}
+            starting["_schema"] = initial_pages(general_materials=self._loop.general_materials)["_schema"]
+            self._files.initialize()
+            self._commit(starting, self._inherited_issues, "装入已核实的基础版")
+            record("继承边界", base_run_id=base.run_id, documents=[doc.doc_id for doc in base.documents],
+                   issue_ids=sorted(self._inherited_issues), retained=sorted(self._inherited_resolved))
         if not self._pages:
             starting = (render_pages if self._public_file_tools else legacy_render_pages)(
                 initial_pages(general_materials=self._loop.general_materials), {}, frozenset(), self._source_names,
@@ -846,8 +871,11 @@ class KnowledgeWorker:
         started_issues: tuple[str, ...] = ()
         if stage.agent == "resolver":
             try:
-                frozen = freeze({k: item for k, item in self._issues.items() if item.stage == "extractor"}
-                                if self.review_overlay else self._issues).pending
+                eligible = {key: item for key, item in self._issues.items()
+                            if key not in self._inherited_resolved and (
+                                not self.review_overlay or item.stage == "extractor" or key in self._inherited_issues
+                            )}
+                frozen = freeze(eligible).pending
             except ValueError as error:
                 raise RuntimeFailure("INVALID_RESULT") from error
             self._resolver_frozen = frozenset(frozen)
@@ -859,7 +887,7 @@ class KnowledgeWorker:
                         self._resolver_target = self.review_overlay.resolution_target
                     elif self.saved and self.saved.resolution_started:
                         self._resolver_target = self.saved.resolution_target
-                    elif product.ACTIVE_PROMPTS.version != "v1.0.0":
+                    elif self._run.derived_base or product.ACTIVE_PROMPTS.version != "v1.0.0":
                         self._resolver_target = min(RESOLUTION_LIMIT, len(frozen))
             prior_segment = self.review_overlay or self.saved
             started_issues = tuple(key for key in (prior_segment.resolution_started_issues if prior_segment else ())
@@ -1002,6 +1030,8 @@ class KnowledgeWorker:
                 raise RuntimeFailure("INVALID_RESULT")
             reasons = {(stage.agent, gap.fragment_id): gap.reason for gap in result.no_facts}
         if stage.agent == "organizer":
+            self._organizer_read.update(read.target for read in attempt.changes.reads if read.scope == "wiki")
+            self._organizer_read.update(key for key, _, _ in sharing._observed_pages)
             removed = attempt.changes.deleted_pages
             moves = {k: editor.merged_into[k] for k in removed}
             if self._public_file_tools and not BANK_EVAL:
@@ -1064,8 +1094,8 @@ class KnowledgeWorker:
             review = []
             for key in lost:
                 item = self._issues[key]
-                if not (item.resolution_trace and item.resolution_calls and item.resolution_citations
-                        and set(item.resolution_citations) <= self._evidence_text.keys()):
+                if not (item.resolution_trace and (item.resolution_calls or key in self._inherited_resolved)
+                        and item.resolution_citations and set(item.resolution_citations) <= self._evidence_text.keys()):
                     raise RuntimeFailure("INVALID_RESULT")
                 if not item.review_required:
                     review.append(replace(item, review_required=True))
@@ -1119,7 +1149,8 @@ class KnowledgeWorker:
                           f"材料不足 {len(actual['unresolvable'])} 项，未处理 {len(actual['still_open'])} 项。")
         if self._run.resumed_checks:
             checks.append("已复用并核对的核查批次为 " + "、".join(self._run.resumed_checks) + "。")
-        analyzer_issues = sum(issue.stage == "analyzer" for issue in self._issues.values())
+        analyzer_issues = sum(issue.stage == "analyzer" and issue.id not in self._inherited_issues
+                              for issue in self._issues.values())
         checks.append(f"核查新增有效疑问 {analyzer_issues} 项")
         failures: list[str] = []
         if self._unsafe:
@@ -1140,9 +1171,14 @@ class KnowledgeWorker:
             try:
                 files = _candidate_file_bytes(self._serialized_pages)
                 self._files.check(files)
+                splits = observed_splits(self._before_organizing, self._pages)
+                if base := self._run.derived_base:
+                    for source, targets in base.page_splits:
+                        if source in self._pages:
+                            splits.setdefault(source, set()).update(set(targets) & self._pages.keys())
                 pages = manifest(self._pages, self._run.run_id,
                                  {key: value[0] for key, value in self._evidence_text.items()},
-                                 observed_splits(self._before_organizing, self._pages), model_catalog=self._public_file_tools)
+                                 splits, model_catalog=self._public_file_tools)
                 digests = {f"wiki/{path.as_posix()}": digest(content) for path, content in files.items()}
                 from ..domain.wiki_layout import catalog_entries
                 entries = catalog_entries(self._pages["_index"].lines, notes=checks)
@@ -1170,5 +1206,13 @@ class KnowledgeWorker:
             failures.append("候选知识尚无可回读文件")
         summaries = issue_summaries(self._issues, self._selected,
                                     pending_selection=self._resolver_target is not None and not self._resolver_finished)
+        append = None
+        if base := self._run.derived_base:
+            append = AppendEvidence(
+                base.run_id, tuple(doc.doc_id for doc in base.documents),
+                tuple(doc.doc_id for doc in self._run.documents[len(base.documents):]), base.unchecked,
+                tuple(sorted(self._before_organizing)), tuple(sorted(self._organizer_read)),
+                tuple(sorted(self._organizer_written)),
+            )
         return CandidateAudit(frozenset(self._extracted), frozenset(self._checked),
-                              summaries, tuple(checks), tuple(failures), pages, digests)
+                              summaries, tuple(checks), tuple(failures), pages, digests, append)

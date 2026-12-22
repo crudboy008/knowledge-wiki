@@ -12,7 +12,7 @@ from ..application.reader import Evidence
 from ..domain.materials import BuildError, SourceInput, doc_summary
 from ..domain.preparation import normalize, text_lines
 from .knowledge_store import KnowledgeStore, now, unavailable
-from .library_repository import require_active_run
+from .maintenance import require_chat_version
 from .material_files import CitationEntry, SourceManifest
 from .version_reader import _locator_from_lines
 
@@ -106,14 +106,14 @@ class ChatTransaction:
         return self._versions[run_id]
 
     def chats(self, run_id: str) -> list[Chat]:
-        require_active_run(self._db, run_id)
+        require_chat_version(self._db, run_id)
         self.version(run_id)
         return [_chat(row) for row in self._db.execute(
             "SELECT * FROM temp.chats WHERE run_id=? ORDER BY updated_at DESC, chat_id DESC", (run_id,),
         )]
 
     def create(self, chat_id: str, run_id: str) -> Chat:
-        require_active_run(self._db, run_id)
+        require_chat_version(self._db, run_id)
         self.version(run_id)
         self._db.execute("INSERT INTO temp.chats VALUES (?, ?, NULL, ?)", (chat_id, run_id, now()))
         return self.chat(chat_id, verify=False)
@@ -123,12 +123,12 @@ class ChatTransaction:
         if row is None:
             raise BuildError(404, "CHAT_NOT_FOUND", "会话已失效，请新建会话。")
         if verify:
-            require_active_run(self._db, row["run_id"])
+            require_chat_version(self._db, row["run_id"])
             self.version(row["run_id"])
         return _chat(row)
 
     def require_access(self, chat_id: str) -> None:
-        require_active_run(self._db, self.chat(chat_id, verify=False)["run_id"])
+        require_chat_version(self._db, self.chat(chat_id, verify=False)["run_id"])
 
     def rename(self, chat_id: str, title: str) -> Chat:
         self.chat(chat_id)

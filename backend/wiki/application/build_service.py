@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 from ..domain.build_usage import BuildUsage
 from ..domain.materials import BuildError, BuildSelection, PreparedRun, RunRecord, UncheckedRange
 from ..domain.plan import validate_plan
-from .build_ports import CandidateAudit, GraphRunner, Progress, ReleaseEvidence, WorkerFactory
+from .build_ports import AppendEvidence, CandidateAudit, GraphRunner, Progress, ReleaseEvidence, WorkerFactory
 from .material_intake import MaterialIntake
 from .build_records import RecordSink, record, recording
 from .build_trail import BuildTrail
@@ -42,12 +42,15 @@ class BuildReport:
     checks: tuple[str, ...] = ()  # 实际执行的完整性检查结果。
     unchecked: tuple[UncheckedRange, ...] = ()  # 本次已提取但未成功核查的片段，按装批顺序列出。
 
+    append: AppendEvidence | None = None  # 派生版本的继承和整理范围。
+
     def payload(self) -> dict[str, object]:
         return {
             "expected": self.expected, "covered": self.covered,
             "failures": [failure.reason for failure in self.failures],
             "issues": list(self.issues), "checks": list(self.checks),
             **({"unchecked": [asdict(part) for part in self.unchecked]} if self.unchecked else {}),
+            **({"append": asdict(self.append)} if self.append else {}),
         }
 
 
@@ -160,6 +163,10 @@ class BuildService:
     async def preview(self, library_id: str, run_id: str) -> dict[str, object]:
         return await asyncio.to_thread(self._intake.preview, library_id, run_id)
 
+    async def accept_receipt(self, run: RunRecord) -> dict[str, object]:
+        metadata = await asyncio.to_thread(self._intake.store.derivation, run.run_id)
+        return {**asdict(run), **(metadata or {})}
+
     async def detail(self, run_id: str, *, progress_only: bool = False) -> dict[str, object]:
         if progress_only:
             return await asyncio.to_thread(self._repository.detail, run_id, progress_only=True)
@@ -246,6 +253,11 @@ class BuildService:
             self._signal()
             expected = frozenset(fragment.fragment_id for batch in run.batches for fragment in batch.fragments)
             active.report = replace(active.report, expected=len(expected))
+            if base := run.derived_base:
+                active.report = replace(active.report, append=AppendEvidence(
+                    base.run_id, tuple(doc.doc_id for doc in base.documents),
+                    tuple(doc.doc_id for doc in run.documents[len(base.documents):]), base.unchecked,
+                ))
             if active.stop.is_set():
                 await self._stop(run_id, active)
                 return
@@ -293,7 +305,7 @@ class BuildService:
                 ) if result.status == "candidate" else ()
                 active.report = replace(
                     active.report, covered=len(expected & audit.extracted & audit.checked),
-                    issues=audit.issues, unchecked=unchecked,
+                    issues=audit.issues, unchecked=unchecked, append=audit.append or active.report.append,
                     checks=(*_execution_checks(run, trajectory), *result.warnings, *trail.summaries(), *audit.checks),
                 )
                 record("程序核对", extracted=sorted(audit.extracted), checked=sorted(audit.checked),
